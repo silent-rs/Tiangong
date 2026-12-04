@@ -524,6 +524,83 @@ async fn need_more_work_marker_continues_model_loop() {
     }));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_react_replies_retry_until_valid_answer_in_same_turn() {
+    let server = MockServer::builder().start().await;
+    for _ in 0..5 {
+        mount_sse(&server, vec![usage_chunk(10, 1)]).await;
+    }
+    let mut reasoning = text_delta_chunk("");
+    reasoning["choices"][0]["delta"]["reasoning_content"] = "只有思考，没有正文。".into();
+    mount_sse(&server, vec![reasoning, usage_chunk(10, 2)]).await;
+    mount_completion(&server, "达到输出上限的片段", "length", 10, 2, None).await;
+
+    // 有可见片段但没有 finish_reason/[DONE]，应由 ReAct 恢复，而不是传输层重发。
+    let mut interrupted = sse_body(&[text_delta_chunk("连接中断前的片段"), usage_chunk(10, 2)]);
+    interrupted.truncate(interrupted.len() - b"data: [DONE]\n\n".len());
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(interrupted, "text/event-stream"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_sse(
+        &server,
+        vec![text_delta_chunk("完整答复。"), usage_chunk(10, 3)],
+    )
+    .await;
+
+    let mut harness = TestHarness::new(&server, Vec::new(), HashMap::new());
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        execute_turn(&mut harness.ctx, &mut harness.cmd_rx),
+    )
+    .await
+    .expect("本轮应在收到完整答复后结束");
+    assert!(matches!(result.outcome, TurnExecutionOutcome::Success));
+    assert_eq!(server.received_requests().await.unwrap().len(), 9);
+    assert_eq!(result.usage.total_tokens, 104);
+    let final_id = result.finalized_candidate_id.expect("应有最终答复候选");
+    let messages = &harness.ctx.session.messages;
+    assert!(!messages.iter().any(|m| m.role == MessageRole::Notice));
+    assert!(messages.iter().any(|m| {
+        m.id == final_id && m.content.as_slice() == [ContentBlock::text("完整答复。")]
+    }));
+    for partial in ["达到输出上限的片段", "连接中断前的片段"] {
+        assert!(messages.iter().any(|m| {
+            m.id != final_id && m.content.as_slice() == [ContentBlock::text(partial)]
+        }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuous_empty_react_replies_can_be_cancelled() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_body(&[usage_chunk(10, 1)]), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let mut harness = TestHarness::new(&server, Vec::new(), HashMap::new());
+    let cmd_tx = harness.cmd_tx.clone();
+    let cancel = async {
+        while server.received_requests().await.unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cmd_tx.send(Command::Cancel).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(execute_turn(&mut harness.ctx, &mut harness.cmd_rx), cancel)
+    })
+    .await
+    .expect("连续收到空回复后仍应响应取消");
+    assert!(matches!(result.outcome, TurnExecutionOutcome::Cancelled));
+    assert!(result.finalized_candidate_id.is_none());
+}
+
 /// 请求前压缩保留模型可见的续接消息：上一 turn 观测压力超阈值，下一 turn
 /// 在发起模型请求前压缩（ALR-303），摘要与 resume 持久化到磁盘。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
