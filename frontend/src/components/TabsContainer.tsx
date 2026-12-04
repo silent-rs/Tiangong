@@ -5,6 +5,7 @@ import type { PluginInstanceEntry, SandboxKind, TabKind, TabState } from '@/api/
 import { useStore } from '@/store/useStore';
 import { PluginAppTabContent } from './PluginAppTabContent';
 import { runPluginBeforeClose } from './PluginSandbox';
+import { TabPresentationButton, tabPresentationKey } from './tabPresentation';
 import { Button } from './ui/button';
 import {
   ContextMenu,
@@ -187,6 +188,9 @@ export function TabsContainer({
     [activeTabId, tabs],
   );
 
+  const activePresentationKey = activeTab?.kind === 'plugin' && activeTab.plugin_id && activeTab.contribution_id
+    ? tabPresentationKey(activeTab.plugin_id, activeTab.contribution_id, terminalSessionId, activeTab.id)
+    : null;
   const syncMountedBrowserTabs = useCallback((sessionId: string, tabIds: string[]) => {
     const sync = mountedTabsSyncRef.current
       .catch(() => {})
@@ -860,6 +864,9 @@ export function TabsContainer({
         </div>
 
         <div className="flex shrink-0 items-center">
+          {activePresentationKey && mode === 'app' && isVisible && (
+            <TabPresentationButton key={activePresentationKey} presentationKey={activePresentationKey} />
+          )}
           <Button
             size="sm"
             variant="ghost"

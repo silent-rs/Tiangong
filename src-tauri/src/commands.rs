@@ -4774,9 +4774,11 @@ pub async fn bridge_call(
     // webview.*：协作原语同步等待页面加载（可达数十秒），webview 原语需要
     // 获取浏览器状态锁并可能同步等待主线程——放到阻塞线程，避免并发调用
     // 占满 tokio 工作线程拖垮整个 app。
+    // window-anchor.* 也需要同步等待桌面主线程。
     if method.starts_with("plugin-dev.")
         || method.starts_with("dialog.")
         || method.starts_with("webview.")
+        || method.starts_with("window-anchor.")
     {
         return tokio::task::spawn_blocking(move || {
             tiangong_plugin_runtime::bridge_call_with_workspace(

@@ -489,6 +489,20 @@ fn run_gui() {
                 ));
             }
 
+            {
+                let handle = app.handle().clone();
+                tiangong_plugin_runtime::register_bridge_namespace(
+                    tiangong_plugin_runtime::BridgeNamespace {
+                        prefix: "window-anchor.",
+                        permission: "app.use",
+                        description: "获取应用标签的原生窗口锚点",
+                    },
+                    Arc::new(move |_, method, payload| {
+                        anyhow::ensure!(method == "window-anchor.sample", "未知窗口锚点操作");
+                        tiangong_app::plugin_window_anchor::sample(&handle, payload)
+                    }),
+                )?;
+            }
             // app.* 原语：打开/关闭声明 extension.tab 贡献的插件 App（前端
             // open-plugin / close-plugin 通道执行）。工具调用无插件 UI 接应
             // 时宿主内部经同一处理器拉起实例（官方与三方插件一致）；插件
