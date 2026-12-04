@@ -32,14 +32,20 @@ async fn anthropic_continuations_truncation_compression_and_reload_keep_usage_ba
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         let (uncached, read, created, output) = [
             (10000,0,0,20), (20,10000,0,30), (10,10020,20,10),
-            (5,10050,0,3), (15,10050,0,25),
+            (5,10050,0,3), (8,10055,0,7), (15,10050,0,25),
         ][index];
         let usage = json!({"input_tokens":uncached,"cache_read_input_tokens":read,"cache_creation_input_tokens":created,"output_tokens":output});
+        let text = match index {
+            3 => "中断前的片段",
+            4 => "重试后的完整答复",
+            5 => "[[SUMMARY]]\n第三轮流中断后重试成功，保留部分内容与完整答复。",
+            _ => "完成",
+        };
         if body["stream"] != true {
-            assert_eq!(index,4);
-            return ResponseTemplate::new(200).set_body_json(json!({"id":"summary","type":"message","role":"assistant","model":"glm-5.3-flash","content":[{"type":"text","text":"[[SUMMARY]]\n已完成前两轮，第三轮流中断后按截断内容收尾。"}],"stop_reason":"end_turn","usage":usage}));
+            assert_eq!(index,5);
+            return ResponseTemplate::new(200).set_body_json(json!({"id":"summary","type":"message","role":"assistant","model":"glm-5.3-flash","content":[{"type":"text","text":text}],"stop_reason":"end_turn","usage":usage}));
         }
-        let block = if index==0 { json!({"type":"tool_use","id":"probe-call","name":"usage-probe__probe","input":{}}) } else { json!({"type":"text","text":if index==4 {"[[SUMMARY]]\n已完成前两轮，第三轮流中断后保留部分内容。"} else {"完成"}}) };
+        let block = if index==0 { json!({"type":"tool_use","id":"probe-call","name":"usage-probe__probe","input":{}}) } else { json!({"type":"text","text":text}) };
         let mut events = vec![
             json!({"type":"message_start","message":{"id":format!("m{index}"),"model":"glm-5.3-flash","role":"assistant","content":[],"usage":{"input_tokens":0,"output_tokens":0}}}),
             json!({"type":"content_block_start","index":0,"content_block":block}),
@@ -58,7 +64,7 @@ async fn anthropic_continuations_truncation_compression_and_reload_keep_usage_ba
         }
         ResponseTemplate::new(200).insert_header("content-type","text/event-stream")
             .set_body_string(events.iter().map(|e|format!("event: {}\ndata: {e}\n\n",e["type"].as_str().unwrap())).collect::<String>())
-    }).expect(5).mount(&server).await;
+    }).expect(6).mount(&server).await;
 
     let mut session = Session::new("GLM 用量验证");
     session.id = sid.clone();
@@ -148,10 +154,11 @@ async fn anthropic_continuations_truncation_compression_and_reload_keep_usage_ba
     send_message(&core, "usage-truncated", "再次继续");
     assert_eq!(
         wait_turn_status(&env, &sid, "usage-truncated").await,
-        TurnStatus::Failed
+        TurnStatus::Success
     );
     wait_idle(&sid).await;
-    assert_totals(&[10000, 10020, 10050, 10055], &[20, 30, 10, 3]);
+    assert_eq!(tool.count(), 1);
+    assert_totals(&[10000, 10020, 10050, 10055, 10063], &[20, 30, 10, 3, 7]);
     core.deliver(AgentInputKind::compress_context()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while env.load_session(&sid).context_summary.is_none() {
@@ -161,7 +168,10 @@ async fn anthropic_continuations_truncation_compression_and_reload_keep_usage_ba
     .await
     .unwrap();
     core.shutdown_join().unwrap();
-    assert_totals(&[10000, 10020, 10050, 10055, 10065], &[20, 30, 10, 3, 25]);
+    assert_totals(
+        &[10000, 10020, 10050, 10055, 10063, 10065],
+        &[20, 30, 10, 3, 7, 25],
+    );
     assert_eq!(env.load_session(&sid).current_tokens, 25);
 }
 

@@ -499,10 +499,8 @@ const NEED_MORE_WORK_MARKER: &str = "[NEED_MORE_WORK]";
 enum ReactTextDisposition {
     /// 有效最终答复：提交（PendingFinish）。
     Complete,
-    /// 模型明确声明仍有工作：保留为过程消息并继续请求模型。
+    /// 模型还需继续工作，或空回复、占位符、未完整输出需要重试。
     Continue,
-    /// 无效输出（空回复/合成占位符）：明确失败。
-    InvalidOutput,
 }
 
 /// 与前端展示层保持一致：忽略开头空白、大小写不敏感，并按标记前缀识别。
@@ -522,7 +520,7 @@ fn handle_react_text_response(
 ) -> ReactTextDisposition {
     // 合成占位符不是有效输出，不保存为消息。
     if is_synthetic_tool_call_placeholder(&response.text) {
-        return ReactTextDisposition::InvalidOutput;
+        return ReactTextDisposition::Continue;
     }
 
     upsert_assistant_text_message(
@@ -550,16 +548,21 @@ fn handle_react_text_response(
     );
     ctx.session.persist_to_disk();
 
-    // 保留部分输出与用量，但中断/截断不能冒充正常完成。
-    if response.status != tiangong_llm::CompletionStatus::Complete {
-        return ReactTextDisposition::InvalidOutput;
+    // 保留部分输出与用量，但空正文、中断和截断都不能冒充正常完成。
+    if response.status != tiangong_llm::CompletionStatus::Complete
+        || response.text.trim().is_empty()
+    {
+        tracing::debug!(
+            status = ?response.status,
+            stop_reason = ?response.stop_reason,
+            "模型未返回完整正文，同一轮继续请求"
+        );
+        return ReactTextDisposition::Continue;
     }
     // 附件内容不进入模型请求（模型看不见），自然会调用读取插件处理——
     // 工具使用由模型基于上下文自主决策（Agent 的根基），Loop 不做义务门控。
     if is_need_more_work_text(&response.text) {
         ReactTextDisposition::Continue
-    } else if response.text.trim().is_empty() {
-        ReactTextDisposition::InvalidOutput
     } else {
         ReactTextDisposition::Complete
     }
@@ -590,16 +593,8 @@ fn finish_react_text(
                 state.accumulated_usage.clone(),
             ))
         }
+        // 无次数上限；回到主循环，照常响应取消和注入。
         ReactTextDisposition::Continue => ExecutionPhase::NeedModel,
-        ReactTextDisposition::InvalidOutput => {
-            // 模型未产生有效输出：明确失败，不把空回复发布为最终答复。
-            let reason = "模型未产生有效回复".to_string();
-            persist_error(ctx, &reason);
-            ExecutionPhase::PendingFinish(TurnExecutionResult::failed(
-                state.accumulated_usage.clone(),
-                reason,
-            ))
-        }
     }
 }
 
