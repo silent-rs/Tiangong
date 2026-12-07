@@ -23,7 +23,7 @@ mod page;
 mod polling;
 mod popout;
 use popout::docked;
-pub(crate) use popout::return_popout_page;
+pub(crate) use popout::{hide_popout_page, return_popout_page};
 mod tabs;
 #[cfg(test)]
 mod tests;

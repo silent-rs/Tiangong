@@ -59,7 +59,7 @@ export function PluginAppTabContent({
     setHtml('');
     setError(null);
     if (!tab.plugin_id || !tab.contribution_id) return;
-    api.pluginOpenEntry(tab.plugin_id, tab.contribution_id)
+    api.pluginOpenEntry(tab.plugin_id, tab.contribution_id, tab.id)
       .then((page) => {
         if (active) setHtml(page);
       })
@@ -69,7 +69,7 @@ export function PluginAppTabContent({
     return () => {
       active = false;
     };
-  }, [tab.plugin_id, tab.contribution_id]);
+  }, [tab.plugin_id, tab.contribution_id, tab.id]);
 
   if (!tab.plugin_id || !tab.contribution_id) {
     return (

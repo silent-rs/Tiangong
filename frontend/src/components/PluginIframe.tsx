@@ -110,12 +110,12 @@ export function PluginIframe({
       // 事件订阅/退订（iframe 容器经 postMessage 发起，宿主做能力校验）
       if (data && data.type === 'plugin_subscribe' && typeof data.event === 'string'
         && data.event.length > 0 && data.event.length <= 128 && data.channel === channel) {
-        api.bridgeSubscribe(pluginId, data.event).catch(console.error);
+        api.bridgeSubscribe(pluginId, data.event, instanceId).catch(console.error);
         return;
       }
       if (data && data.type === 'plugin_unsubscribe' && typeof data.event === 'string'
         && data.channel === channel) {
-        api.bridgeUnsubscribe(pluginId, data.event).catch(console.error);
+        api.bridgeUnsubscribe(pluginId, data.event, instanceId).catch(console.error);
         return;
       }
       if (!data || data.type !== 'plugin_call' || data.channel !== channel) return;
@@ -132,7 +132,9 @@ export function PluginIframe({
       const queue = pluginCallQueues.get(pluginId) ?? Promise.resolve();
       pluginCallQueues.set(pluginId, queue.then(async () => {
         try {
-          const result = sessionId
+          const result = instanceId
+            ? await api.bridgeCall(pluginId, method, payload, sessionId, instanceId)
+            : sessionId
             ? await api.bridgeCall(pluginId, method, payload, sessionId)
             : await api.bridgeCall(pluginId, method, payload);
           source.postMessage({ id, channel, result }, '*');
@@ -149,7 +151,7 @@ export function PluginIframe({
     return () => {
       window.setTimeout(() => window.removeEventListener('message', handler), 1000);
     };
-  }, [channel, pluginId, sessionId, sendHostContext]);
+  }, [channel, instanceId, pluginId, sessionId, sendHostContext]);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-1 flex-col overflow-hidden">

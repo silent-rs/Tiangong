@@ -115,17 +115,98 @@ impl BrowserManager {
                 if page.window().label() != label {
                     page.reparent(&window).map_err(|e| e.to_string())?;
                 }
-                page.set_bounds(tauri::Rect {
-                    position: LogicalPosition::new(x, y).into(),
-                    size: LogicalSize::new(width, height).into(),
-                })
-                .map_err(|e| e.to_string())?;
+                set_popout_bounds(app, &label, &page, (x, y, width, height))?;
                 page.show().map_err(|e| e.to_string())?;
             } else if page.window().label() == label {
                 page.hide().map_err(|e| e.to_string())?;
             }
             Ok(())
         })
+    }
+}
+
+// CSS rectangles are relative to the host webview, not the NSWindow content view.
+// Reparenting makes the page a sibling of the host (which can have a different
+// origin and orientation). Convert through AppKit instead of guessing an inset.
+#[cfg(target_os = "macos")]
+fn set_popout_bounds(
+    app: &AppHandle<Wry>,
+    label: &str,
+    page: &Webview<Wry>,
+    (x, y, width, height): (f64, f64, f64, f64),
+) -> Result<(), String> {
+    use objc2_app_kit::NSView;
+
+    let shell = app.get_webview(label).ok_or("插件窗口内容视图不存在")?;
+    let frame = Arc::new(Mutex::new(None));
+    let result = frame.clone();
+    // on_main calls this function on the AppKit thread. Tauri dispatches the
+    // platform callbacks inline on that thread, and no view pointer leaves it.
+    shell
+        .with_webview(move |platform| {
+            let view = unsafe { &*platform.inner().cast::<NSView>() };
+            let mut rect = view.bounds();
+            rect.origin.x += x;
+            rect.origin.y += if view.isFlipped() {
+                y
+            } else {
+                rect.size.height - y - height
+            };
+            rect.size.width = width;
+            rect.size.height = height;
+            *result.lock().unwrap() = Some(view.convertRect_toView(rect, None));
+        })
+        .map_err(|e| e.to_string())?;
+    let rect = frame
+        .lock()
+        .map_err(|e| e.to_string())?
+        .take()
+        .ok_or("无法读取插件窗口内容尺寸")?;
+    page.with_webview(move |platform| {
+        let view = unsafe { &*platform.inner().cast::<NSView>() };
+        if let Some(parent) = unsafe { view.superview() } {
+            view.setFrame(parent.convertRect_fromView(rect, None));
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_popout_bounds(
+    _app: &AppHandle<Wry>,
+    _label: &str,
+    page: &Webview<Wry>,
+    (x, y, width, height): (f64, f64, f64, f64),
+) -> Result<(), String> {
+    page.set_bounds(tauri::Rect {
+        position: LogicalPosition::new(x, y).into(),
+        size: LogicalSize::new(width, height).into(),
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn page_in_window(app: &AppHandle<Wry>, key: &PopoutKey, label: &str) -> Option<Webview<Wry>> {
+    let host = app.state::<crate::webview_host::WebviewHostState>();
+    let scope = format!("webview:{}:{}", key.plugin_id, key.session_id);
+    host.registry
+        .existing_session_state(&scope)
+        .and_then(|state| state.lock().ok()?.webviews.get(&key.instance_id).cloned())
+        .filter(|page| page.window().label() == label)
+}
+
+pub(crate) fn hide_popout_page(app: &AppHandle<Wry>, key: &PopoutKey, label: &str) {
+    let key = key.clone();
+    let label = label.to_owned();
+    if let Err(error) = on_main(app, move |app| {
+        // Another selection may have reactivated this tab while the task was queued.
+        if !crate::plugin_popout::accepts_layout(app, &label, &key) {
+            if let Some(page) = page_in_window(app, &key, &label) {
+                page.hide().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }) {
+        tracing::warn!(%error, "隐藏独立窗口中的插件页面失败");
     }
 }
 
@@ -137,13 +218,7 @@ pub(crate) fn return_popout_page(
     let key = key.clone();
     let label = label.to_owned();
     on_main(app, move |app| {
-        let host = app.state::<crate::webview_host::WebviewHostState>();
-        let scope = format!("webview:{}:{}", key.plugin_id, key.session_id);
-        let page = host
-            .registry
-            .existing_session_state(&scope)
-            .and_then(|state| state.lock().ok()?.webviews.get(&key.instance_id).cloned());
-        if let Some(page) = page.filter(|page| page.window().label() == label) {
+        if let Some(page) = page_in_window(app, &key, &label) {
             let main = app.get_window("main").ok_or("主窗口未找到")?;
             page.set_position(LogicalPosition::new(-10000, -10000))
                 .map_err(|e| e.to_string())?;

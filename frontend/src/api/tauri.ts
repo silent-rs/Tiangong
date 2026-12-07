@@ -110,11 +110,19 @@ export interface PluginPopoutKey {
   session_id: string;
   instance_id: string;
 }
-export interface PluginPopoutContext {
+export interface PluginPopoutTab {
   key: PluginPopoutKey;
   sandbox: SandboxKind;
   title: string;
   workspace: string | null;
+}
+export interface PluginPopoutContext {
+  tabs: PluginPopoutTab[];
+  active: string;
+}
+export interface PluginPopoutReturned {
+  label: string;
+  instance_ids: string[];
 }
 
 export interface TabState {
@@ -1147,16 +1155,21 @@ export const api = {
   pluginInstancesDetach: (sessionId: string): Promise<void> =>
     invoke('plugin_instances_detach', { sessionId }),
 
-  pluginPopoutOpen: (key: PluginPopoutKey, workspace: string | null): Promise<string> =>
-    invoke('plugin_popout_open', { key, workspace }),
+  pluginPopoutOpen: (key: PluginPopoutKey, workspace: string | null, target?: string): Promise<string> =>
+    invoke('plugin_popout_open', { key, workspace, target }),
   pluginPopoutContext: (): Promise<PluginPopoutContext> => invoke('plugin_popout_context'),
+  pluginPopoutActivate: (instanceId: string): Promise<void> => invoke('plugin_popout_activate', { instanceId }),
+  pluginPopoutWindowAction: (action: 'drag' | 'minimize' | 'toggle_maximize'): Promise<void> =>
+    invoke('plugin_popout_window_action', { action }),
   pluginPopoutNewTab: (): Promise<void> => invoke('plugin_popout_new_tab'),
-  pluginPopoutReturn: (label: string): Promise<void> => invoke('plugin_popout_return', { label }),
-  onPluginPopoutReturned: (callback: (label: string) => void) =>
-    listen<string>('plugin_popout_returned', (event) => callback(event.payload)),
+  pluginPopoutReturn: (label: string, instanceId?: string): Promise<void> =>
+    invoke('plugin_popout_return', { label, instanceId }),
+  onPluginPopoutChanged: (callback: () => void) => listen('plugin_popout_changed', callback),
+  onPluginPopoutReturned: (callback: (event: PluginPopoutReturned) => void) =>
+    listen<PluginPopoutReturned>('plugin_popout_returned', (event) => callback(event.payload)),
   /// 读取 v2 manifest UI 贡献的入口 HTML。
-  pluginOpenEntry: (pluginId: string, contributionId: string): Promise<string> =>
-    invoke('plugin_open_entry', { pluginId, contributionId }),
+  pluginOpenEntry: (pluginId: string, contributionId: string, instanceId?: string): Promise<string> =>
+    invoke('plugin_open_entry', { pluginId, contributionId, instanceId }),
 
   /// 读取插件 App 的自定义图标（拓展区矩阵渲染；插件根为根、白名单与上限见宿主）。
   pluginReadIcon: (pluginId: string, contributionId: string): Promise<PluginEntryResource> =>
@@ -1167,8 +1180,9 @@ export const api = {
     pluginId: string,
     contributionId: string,
     path: string,
+    instanceId?: string,
   ): Promise<PluginEntryResource> =>
-    invoke('plugin_read_entry_resource', { pluginId, contributionId, path }),
+    invoke('plugin_read_entry_resource', { pluginId, contributionId, path, instanceId }),
 
   // ── 宿主桥接（Host Bridge）：插件 UI ↔ 宿主统一通道 ──
   // method 按命名空间白名单路由到宿主能力。
@@ -1178,14 +1192,15 @@ export const api = {
     method: string,
     payload: string,
     sessionId?: string | null,
+    instanceId?: string,
   ): Promise<string> =>
-    invoke('bridge_call', { pluginId, method, payload, sessionId }),
+    invoke('bridge_call', { pluginId, method, payload, sessionId, instanceId }),
 
-  bridgeSubscribe: (pluginId: string, channel: string): Promise<void> =>
-    invoke('bridge_subscribe', { pluginId, channel }),
+  bridgeSubscribe: (pluginId: string, channel: string, instanceId?: string): Promise<void> =>
+    invoke('bridge_subscribe', { pluginId, channel, instanceId }),
 
-  bridgeUnsubscribe: (pluginId: string, channel: string): Promise<void> =>
-    invoke('bridge_unsubscribe', { pluginId, channel }),
+  bridgeUnsubscribe: (pluginId: string, channel: string, instanceId?: string): Promise<void> =>
+    invoke('bridge_unsubscribe', { pluginId, channel, instanceId }),
 
   onSessionInputAttachment: (callback: (event: SessionInputAttachmentPayload) => void) =>
     listen<SessionInputAttachmentPayload>('session_input_attachment', (event) => callback(event.payload)),

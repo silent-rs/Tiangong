@@ -63,7 +63,7 @@ pub fn emit_plugin_event(scope: &str, event: &str, payload: &serde_json::Value) 
     forwarder(plugin_id, "webview.event", &wrapped.to_string());
 }
 
-pub(crate) use manager::return_popout_page;
+pub(crate) use manager::{hide_popout_page, return_popout_page};
 
 /// webview 引擎共享状态。
 ///

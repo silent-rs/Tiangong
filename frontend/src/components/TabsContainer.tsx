@@ -5,7 +5,7 @@ import type { PluginInstanceEntry, SandboxKind, TabKind, TabState } from '@/api/
 import { useStore } from '@/store/useStore';
 import { PluginAppTabContent } from './PluginAppTabContent';
 import { runPluginBeforeClose } from './PluginSandbox';
-import { PopoutPlaceholder, TabPresentationButton, popoutKey, useTabPopouts } from './tabPresentation';
+import { TabPresentationButton, popoutKey, useTabPopouts } from './tabPresentation';
 import { Button } from './ui/button';
 import {
   ContextMenu,
@@ -58,6 +58,7 @@ export interface AppTabCommand {
     focusExisting?: boolean;
     /** 实例持有后端资源（manifest `instance_resources`）。 */
     instanceResources?: boolean;
+    popoutTarget?: string;
   };
 }
 
@@ -183,13 +184,41 @@ export function TabsContainer({
   const tabsScrollRef = useRef<HTMLDivElement>(null);
   const terminalSessionId = activeSessionId || newConversationId || '';
 
-  const activeTab = useMemo(
-    () => tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null,
-    [activeTabId, tabs],
-  );
 
-  const { windows: popouts, open: openPopout, returnTab: returnPopout, clear: clearPopouts } = useTabPopouts(terminalSessionId);
+
+  const { windows: popouts, open: openPopout, returnTab: returnPopout, clear: clearPopouts, isPopped } = useTabPopouts(terminalSessionId);
+  // Detached instances remain registered for lifecycle operations but are not main-window tabs.
+  const dockedTabs = useMemo(() => tabs.filter((tab) => !popouts[tab.id]), [tabs, popouts]);
+  const activeTab = dockedTabs.find((tab) => tab.id === activeTabId) ?? dockedTabs[0] ?? null;
+  // Do not overwrite the selected mode: returning the only tab restores its content.
+  const panelMode = !activeTab && tabs.length > 0 && matrix ? 'matrix' : mode;
+  const popoutGroups = new Map<string, string[]>();
+  for (const tab of tabs) {
+    const label = popouts[tab.id];
+    if (label) popoutGroups.set(label, [...(popoutGroups.get(label) ?? []), tab.title]);
+  }
+  const [popoutError, setPopoutError] = useState('');
   const activePresentationKey = popoutKey(activeTab, terminalSessionId);
+  const popTab = useCallback((key: NonNullable<ReturnType<typeof popoutKey>>, target?: string) => {
+    const { sessionCwd, workspaceDir } = useStore.getState();
+    return openPopout(key, sessionCwd || workspaceDir || null, target);
+  }, [openPopout]);
+  const focusTab = useCallback((tab: TabState) => {
+    const key = popoutKey(tab, terminalSessionId);
+    if (key && isPopped(tab.id)) {
+      void popTab(key).catch(console.error);
+      return;
+    }
+    activeTabIdRef.current = tab.id;
+    setActiveTabId(tab.id);
+  }, [isPopped, popTab, terminalSessionId]);
+  const joinPopout = useCallback(async (tab: TabState, target: string) => {
+    const key = popoutKey(tab, terminalSessionId);
+    if (!key) return;
+    setPopoutError('');
+    try { await popTab(key, target); }
+    catch (cause) { setPopoutError(`加入独立窗口失败：${String(cause)}`); }
+  }, [popTab, terminalSessionId]);
   const syncMountedBrowserTabs = useCallback((sessionId: string, tabIds: string[]) => {
     const sync = mountedTabsSyncRef.current
       .catch(() => {})
@@ -240,13 +269,13 @@ export function TabsContainer({
         ? currentTabs.map((tab) => tab.id === nextTab.id ? { ...tab, ...nextTab } : tab)
         : [...currentTabs, nextTab];
       tabsRef.current = nextTabs;
-      activeTabIdRef.current = nextTab.id;
       setTabs(nextTabs);
-      setActiveTabId(nextTab.id);
+      focusTab(nextTab);
+      if (app.popoutTarget) await joinPopout(nextTab, app.popoutTarget);
     } catch (error) {
       console.error('打开 webview 插件标签失败：', error);
     }
-  }, [terminalSessionId]);
+  }, [focusTab, joinPopout, terminalSessionId]);
 
   const hideWebviewPluginTabs = useCallback((
     targetTabs: TabState[],
@@ -320,15 +349,16 @@ export function TabsContainer({
     return () => el.removeEventListener('wheel', handleWheel);
   }, []);
 
-  // 活跃 tab 变化时滚入可视区（工具拉起/命令聚焦远处 tab 时不必手动翻找）。
+  // 活跃停靠 tab 变化时滚入可视区，包括弹出后显示的替代标签。
+  const dockedActiveId = activeTab?.id;
   useEffect(() => {
     const el = tabsScrollRef.current;
-    if (!el || !activeTabId) return;
+    if (!el || !dockedActiveId) return;
     const activeEl = el.querySelector<HTMLElement>(
-      `[data-tab-id="${CSS.escape(activeTabId)}"]`,
+      `[data-tab-id="${CSS.escape(dockedActiveId)}"]`,
     );
     activeEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [activeTabId]);
+  }, [dockedActiveId]);
 
 
   useEffect(() => {
@@ -446,6 +476,7 @@ export function TabsContainer({
     activeTabIdRef.current = '';
     setTabs([]);
     setActiveTabId('');
+    setPopoutError('');
     setReloadGenerations({});
     setSessionResetVersion((version) => version + 1);
     setActivationRetryVersion((version) => version + 1);
@@ -458,14 +489,14 @@ export function TabsContainer({
     // 所有 App（浏览器/终端/三方）均以插件形态存在：创建/聚焦统一走宿主
     // 命令通道（open-plugin），此处仅聚焦已有实例。
     if (kind === 'plugin') {
-      const existing = tabsRef.current.find((tab) => tab.kind === 'plugin');
+      const existing = tabsRef.current.find((tab) => tab.kind === 'plugin' && !isPopped(tab.id));
       if (existing) {
         activeTabIdRef.current = existing.id;
         setActiveTabId(existing.id);
       }
       return;
     }
-  }, [terminalSessionId]);
+  }, [isPopped, terminalSessionId]);
 
   useEffect(() => {
     if (!isVisible) return;
@@ -494,8 +525,8 @@ export function TabsContainer({
     // 矩阵态占据内容区且不随 active 标记变化：点击标签视为请求回到
     // App 态聚焦该实例，由宿主切回 mode=app。
     if (mode === 'matrix') onRequestAppMode?.();
-    const nextTab = tabs.find((tab) => tab.id === tabId);
-    const currentTab = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current);
+    const nextTab = dockedTabs.find((tab) => tab.id === tabId);
+    const currentTab = dockedTabs.find((tab) => tab.id === activeTabIdRef.current) ?? dockedTabs[0];
     if (currentTab && currentTab.id !== tabId && isWebviewPluginTab(currentTab) && currentTab.plugin_id) {
       const switchingWithinPlugin = Boolean(
         nextTab
@@ -511,7 +542,7 @@ export function TabsContainer({
     }
     activeTabIdRef.current = tabId;
     setActiveTabId(tabId);
-  }, [mode, onRequestAppMode, tabs, terminalSessionId]);
+  }, [dockedTabs, mode, onRequestAppMode, terminalSessionId]);
 
   const handleCloseTab = useCallback(async (tabId: string) => {
     let currentTabs = tabsRef.current;
@@ -519,6 +550,7 @@ export function TabsContainer({
     if (closedIndex === -1) return;
 
     const closingTab = currentTabs[closedIndex];
+    const closingWasPopped = isPopped(tabId);
     try {
       await returnPopout(tabId);
     } catch (error) {
@@ -563,10 +595,12 @@ export function TabsContainer({
     // 仅移除内存状态。
 
     const nextTabs = currentTabs.filter((tab) => tab.id !== tabId);
-    const currentActiveId = activeTabIdRef.current;
+    const currentDockedTabs = currentTabs.filter((tab) => !isPopped(tab.id) && !(closingWasPopped && tab.id === tabId));
+    const nextDockedTabs = currentDockedTabs.filter((tab) => tab.id !== tabId);
+    const currentActiveId = normalizeActiveTabId(currentDockedTabs, activeTabIdRef.current);
     const nextActiveId = currentActiveId === tabId
-      ? pickNextActiveTab(nextTabs, closedIndex) ?? ''
-      : normalizeActiveTabId(nextTabs, currentActiveId);
+      ? pickNextActiveTab(nextDockedTabs, currentDockedTabs.findIndex((tab) => tab.id === tabId)) ?? ''
+      : normalizeActiveTabId(nextDockedTabs, activeTabIdRef.current);
 
     if (currentActiveId === tabId && isWebviewPluginTab(closingTab) && closingTab.plugin_id) {
       const nextActiveTab = nextTabs.find((tab) => tab.id === nextActiveId);
@@ -610,7 +644,7 @@ export function TabsContainer({
       }
       return;
     }
-  }, [onClose, onShowMatrix, returnPopout, syncMountedBrowserTabs, terminalSessionId]);
+  }, [isPopped, onClose, onShowMatrix, returnPopout, syncMountedBrowserTabs, terminalSessionId]);
 
   const handleCloseWorkspace = useCallback(() => {
     hideWebviewPluginTabs(tabsRef.current);
@@ -650,8 +684,7 @@ export function TabsContainer({
               && tab.contribution_id === contributionId,
           );
       if (existing) {
-        activeTabIdRef.current = existing.id;
-        setActiveTabId(existing.id);
+        focusTab(existing);
         return;
       }
       const sessionAtOpen = terminalSessionId;
@@ -667,9 +700,9 @@ export function TabsContainer({
           }
         }
         if (mountedSessionIdRef.current !== sessionAtOpen) return;
-        if (tabsRef.current.some((tab) => tab.id === id)) {
-          activeTabIdRef.current = id;
-          setActiveTabId(id);
+        const existing = tabsRef.current.find((tab) => tab.id === id);
+        if (existing) {
+          focusTab(existing);
           return;
         }
         const nextTab: TabState = {
@@ -688,6 +721,7 @@ export function TabsContainer({
         activeTabIdRef.current = nextTab.id;
         setTabs(nextTabs);
         setActiveTabId(nextTab.id);
+        if (appCommand.app?.popoutTarget) await joinPopout(nextTab, appCommand.app.popoutTarget);
       })();
       return;
     }
@@ -722,7 +756,9 @@ export function TabsContainer({
   }, [
     activationRetryVersion,
     appCommand,
+    focusTab,
     handleCloseTab,
+    joinPopout,
     sessionResetVersion,
     openWebviewPluginTab,
     terminalSessionId,
@@ -739,7 +775,7 @@ export function TabsContainer({
             size="sm"
             variant="ghost"
             className={`h-7 w-7 shrink-0 p-0 ${
-              mode === 'matrix'
+              panelMode === 'matrix'
                 ? 'bg-muted text-foreground'
                 : 'text-muted-foreground hover:text-foreground'
             }`}
@@ -754,8 +790,9 @@ export function TabsContainer({
           ref={tabsScrollRef}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {tabs.map((tab) => {
+          {dockedTabs.map((tab) => {
             const active = tab.id === activeTab?.id;
+            const key = popoutKey(tab, terminalSessionId);
             const webviewPlugin = isWebviewPluginTab(tab);
             const Icon = webviewPlugin ? Globe : Puzzle;
             return (
@@ -793,6 +830,20 @@ export function TabsContainer({
                   </div>
                 </ContextMenuTrigger>
                 <ContextMenuContent>
+                  {key && <>
+                    <ContextMenuItem onSelect={() => {
+                      setPopoutError('');
+                      void popTab(key).catch((cause) => setPopoutError(`弹出标签页失败：${String(cause)}`));
+                    }}>弹出到新窗口</ContextMenuItem>
+                    {Array.from(popoutGroups, ([label, titles], index) => (
+                      <ContextMenuItem key={label} onSelect={() => void joinPopout(tab, label)}>
+                        <span className="max-w-64 truncate" title={titles.join('、')}>
+                          加入独立窗口 {index + 1}：{titles.join('、')}
+                        </span>
+                      </ContextMenuItem>
+                    ))}
+                    <ContextMenuSeparator />
+                  </>}
                   {tab.kind === 'plugin' && !webviewPlugin && (
                     <ContextMenuItem
                       onClick={() => {
@@ -820,10 +871,10 @@ export function TabsContainer({
                       新建浏览器标签页
                     </ContextMenuItem>
                   )}
-                  {tabs.length > 1 && webviewPlugin && (
+                  {dockedTabs.length > 1 && webviewPlugin && (
                     <ContextMenuItem
                       onClick={() => {
-                        const others = tabsRef.current.filter((item) => (
+                        const others = dockedTabs.filter((item) => (
                           item.id !== tab.id
                           && item.plugin_id === tab.plugin_id
                           && item.contribution_id === tab.contribution_id
@@ -843,7 +894,7 @@ export function TabsContainer({
                     if (tab.kind !== 'plugin' || !tab.plugin_id || !tab.contribution_id) {
                       return null;
                     }
-                    const sameAppTabs = tabs.filter((item) => (
+                    const sameAppTabs = dockedTabs.filter((item) => (
                       item.kind === 'plugin'
                       && item.plugin_id === tab.plugin_id
                       && item.contribution_id === tab.contribution_id
@@ -874,12 +925,10 @@ export function TabsContainer({
         </div>
 
         <div className="flex shrink-0 items-center">
-          {activePresentationKey && mode === 'app' && isVisible && (
+          {activePresentationKey && panelMode === 'app' && isVisible && (
             <TabPresentationButton key={`${terminalSessionId}:${activePresentationKey.instance_id}`}
-              popped={Boolean(popouts[activePresentationKey.instance_id])}
-              onToggle={() => popouts[activePresentationKey.instance_id]
-                ? returnPopout(activePresentationKey.instance_id)
-                : openPopout(activePresentationKey, useStore.getState().sessionCwd || useStore.getState().workspaceDir || null)} />
+              popped={false}
+              onToggle={() => popTab(activePresentationKey)} />
           )}
           <Button
             size="sm"
@@ -893,22 +942,19 @@ export function TabsContainer({
           </Button>
         </div>
       </div>
+      {popoutError && <p role="alert" className="shrink-0 px-3 py-1 text-xs text-destructive">{popoutError}</p>}
 
       {/* App 实例内容：矩阵态隐藏保活（切换矩阵不销毁插件实例）。
           min-w-0 + overflow-hidden 阻断终端等插件内容的固有宽度穿透
           flex 链撑大拓展区（否则右侧按钮被挤出窗口、消息区被压缩）。 */}
-      <div className={mode === 'matrix' ? 'hidden' : 'min-h-0 min-w-0 flex-1 overflow-hidden'}>
-        {tabs.map((tab) => (
-          popouts[tab.id] ? (
-            isVisible && tab.id === activeTab?.id
-              ? <PopoutPlaceholder key={tab.id} onReturn={() => returnPopout(tab.id)} />
-              : null
-          ) : tab.sandbox === 'native' && tab.plugin_id === '__builtin__' ? (
+      <div className={panelMode === 'matrix' ? 'hidden' : 'min-h-0 min-w-0 flex-1 overflow-hidden'}>
+        {dockedTabs.map((tab) => (
+          tab.sandbox === 'native' && tab.plugin_id === '__builtin__' ? (
             // 官方内置 App 的 native 容器（设计 6.2 ③，仅官方）：按贡献分派组件
             <div
               key={`${terminalSessionId}:${tab.id}`}
               className={
-                isVisible && mode === 'app' && tab.id === activeTab?.id
+                isVisible && panelMode === 'app' && tab.id === activeTab?.id
                   ? 'flex h-full min-h-0 w-full flex-1 flex-col'
                   : 'hidden'
               }
@@ -921,7 +967,7 @@ export function TabsContainer({
             <PluginAppTabContent
               key={`${terminalSessionId}:${tab.id}:${reloadGenerations[tab.id] ?? 0}`}
               tab={tab}
-              isActive={isVisible && mode === 'app' && tab.id === activeTab?.id}
+              isActive={isVisible && panelMode === 'app' && tab.id === activeTab?.id}
               sessionId={terminalSessionId || null}
               onRequestNew={isWebviewPluginTab(tab) && tab.plugin_id && tab.contribution_id
                 ? () => void openWebviewPluginTab({
@@ -936,7 +982,7 @@ export function TabsContainer({
           )
         ))}
       </div>
-      {mode === 'matrix' && matrix && (
+      {panelMode === 'matrix' && matrix && (
         <div className="min-h-0 flex-1">{matrix}</div>
       )}
     </div>

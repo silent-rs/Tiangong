@@ -147,6 +147,10 @@ function createHostBridge(
     return eventListeningTask;
   };
 
+  const instanceArgs = (): [string?] => {
+    const id = getContext().app?.instance_id;
+    return id ? [id] : [];
+  };
   return {
     async call(method, payload) {
       if (disposed) throw new Error('bridge 已随容器卸载');
@@ -155,6 +159,8 @@ function createHostBridge(
       await Promise.all([...pendingSubscriptions]);
       if (disposed) throw new Error('bridge 已随容器卸载');
       const sessionId = getContext().session?.id;
+      const instanceId = getContext().app?.instance_id;
+      if (instanceId) return api.bridgeCall(pluginId, method, payload, sessionId, instanceId);
       return sessionId
         ? api.bridgeCall(pluginId, method, payload, sessionId)
         : api.bridgeCall(pluginId, method, payload);
@@ -173,11 +179,11 @@ function createHostBridge(
         const subscription = ensureEventListening()
           .then(async () => {
             if (disposed || !requestedChannels.has(channel)) return;
-            await api.bridgeSubscribe(pluginId, channel);
+            await api.bridgeSubscribe(pluginId, channel, ...instanceArgs());
             // 容器可能在异步订阅期间卸载。只有仍存活的请求才登记；否则
             // 立即成对退订，避免宿主留下没有前端处理器的虚假订阅者。
             if (disposed || !requestedChannels.has(channel)) {
-              await api.bridgeUnsubscribe(pluginId, channel).catch(() => {});
+              await api.bridgeUnsubscribe(pluginId, channel, ...instanceArgs()).catch(() => {});
               return;
             }
             registeredChannels.add(channel);
@@ -195,7 +201,7 @@ function createHostBridge(
           channelHandlers.delete(channel);
           requestedChannels.delete(channel);
           if (registeredChannels.delete(channel)) {
-            api.bridgeUnsubscribe(pluginId, channel).catch(() => {});
+            api.bridgeUnsubscribe(pluginId, channel, ...instanceArgs()).catch(() => {});
           }
         }
       };
@@ -206,7 +212,7 @@ function createHostBridge(
       requestedChannels.clear();
       pendingSubscriptions.clear();
       for (const channel of registeredChannels) {
-        api.bridgeUnsubscribe(pluginId, channel).catch(() => {});
+        api.bridgeUnsubscribe(pluginId, channel, ...instanceArgs()).catch(() => {});
       }
       registeredChannels.clear();
       unlistenEvent?.();
@@ -376,7 +382,10 @@ async function mountShadowContent(
   const scripts: string[] = [];
 
   const fetchText = async (path: string): Promise<string> => {
-    const resource = await api.pluginReadEntryResource(pluginId, contributionId, path);
+    const id = getHostContext().app?.instance_id;
+    const resource = id
+      ? await api.pluginReadEntryResource(pluginId, contributionId, path, id)
+      : await api.pluginReadEntryResource(pluginId, contributionId, path);
     // 字节数组 → 文本（脚本/样式按 UTF-8 解码）
     return new TextDecoder().decode(new Uint8Array(resource.data));
   };

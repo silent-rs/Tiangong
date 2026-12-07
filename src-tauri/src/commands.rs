@@ -4156,8 +4156,15 @@ pub async fn plugin_open_entry(
     webview: tauri::Webview,
     plugin_id: String,
     contribution_id: String,
+    instance_id: Option<String>,
 ) -> Result<String, String> {
-    crate::plugin_popout::check_scope(&webview, &plugin_id, Some(&contribution_id), None)?;
+    crate::plugin_popout::check_scope(
+        &webview,
+        &plugin_id,
+        Some(&contribution_id),
+        None,
+        instance_id.as_deref(),
+    )?;
     tiangong_plugin_runtime::registry::open_manifest_view(&plugin_id, &contribution_id)
         .map_err(|error| error.to_string())
 }
@@ -4169,9 +4176,16 @@ pub async fn plugin_read_entry_resource(
     webview: tauri::Webview,
     plugin_id: String,
     contribution_id: String,
+    instance_id: Option<String>,
     path: String,
 ) -> Result<PluginEntryResource, String> {
-    crate::plugin_popout::check_scope(&webview, &plugin_id, Some(&contribution_id), None)?;
+    crate::plugin_popout::check_scope(
+        &webview,
+        &plugin_id,
+        Some(&contribution_id),
+        None,
+        instance_id.as_deref(),
+    )?;
     let (data, mime) = tiangong_plugin_runtime::registry::read_manifest_resource(
         &plugin_id,
         &contribution_id,
@@ -4746,9 +4760,16 @@ pub async fn bridge_call(
     method: String,
     payload: String,
     session_id: Option<String>,
+    instance_id: Option<String>,
     state: State<'_, TiangongApp>,
 ) -> Result<String, String> {
-    crate::plugin_popout::check_scope(&webview, &plugin_id, None, session_id.as_deref())?;
+    crate::plugin_popout::check_scope(
+        &webview,
+        &plugin_id,
+        None,
+        session_id.as_deref(),
+        instance_id.as_deref(),
+    )?;
     // 前端实例只传会话 ID；sidecar 可写域必须由宿主从权威 Session 加载，
     // 不能采用抢到全局工具事件的界面实例所携带的工作区。新对话首条消息
     // 发出前只有前端本地编号（未落盘）或工作区未定：此时按无会话处理，
@@ -4788,7 +4809,7 @@ pub async fn bridge_call(
     {
         let label = webview.label().to_owned();
         return tokio::task::spawn_blocking(move || {
-            crate::plugin_popout::with_bridge_window(label, || {
+            crate::plugin_popout::with_bridge_window(label, instance_id, || {
                 tiangong_plugin_runtime::bridge_call_with_workspace(
                     &plugin_id,
                     &method,
@@ -4816,11 +4837,12 @@ pub async fn bridge_subscribe(
     webview: tauri::Webview,
     plugin_id: String,
     channel: String,
+    instance_id: Option<String>,
 ) -> Result<(), String> {
-    crate::plugin_popout::check_scope(&webview, &plugin_id, None, None)?;
+    crate::plugin_popout::check_scope(&webview, &plugin_id, None, None, instance_id.as_deref())?;
     tiangong_plugin_runtime::bridge_subscribe(&plugin_id, &channel)
         .map_err(|error| error.to_string())?;
-    if !crate::plugin_popout::record_subscription(&webview, &channel) {
+    if !crate::plugin_popout::record_subscription(&webview, instance_id.as_deref(), &channel) {
         let _ = tiangong_plugin_runtime::bridge_unsubscribe(&plugin_id, &channel);
         return Err("插件窗口已收回".into());
     }
@@ -4833,8 +4855,14 @@ pub async fn bridge_unsubscribe(
     webview: tauri::Webview,
     plugin_id: String,
     channel: String,
+    instance_id: Option<String>,
 ) -> Result<(), String> {
-    if !crate::plugin_popout::take_subscription(&webview, &plugin_id, &channel) {
+    if !crate::plugin_popout::take_subscription(
+        &webview,
+        &plugin_id,
+        instance_id.as_deref(),
+        &channel,
+    ) {
         return Ok(());
     }
     tiangong_plugin_runtime::bridge_unsubscribe(&plugin_id, &channel)

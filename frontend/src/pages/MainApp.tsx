@@ -517,6 +517,7 @@ export function MainApp() {
         new_instance?: boolean;
         instance_id?: string | null;
         instance_resources?: boolean;
+        popout_target?: string;
       }>('app:open_plugin', (event) => {
         const payload = event.payload;
         const normalizeSandbox = (): SandboxKind => (
@@ -552,6 +553,7 @@ export function MainApp() {
         // listInstances 以同一编号恢复标签。
         if ((useStore.getState().activeSessionId || useStore.getState().newConversationId)
           !== requestedSessionId) {
+          if (payload.popout_target) return;
           const ownedResource = Boolean(payload.instance_id && payload.instance_resources);
           if (!ownedResource && payload.plugin_id !== 'terminal') {
             mountBackgroundShell();
@@ -579,9 +581,10 @@ export function MainApp() {
             focusExisting: !payload.new_instance,
             instanceId: payload.instance_id ?? undefined,
             instanceResources: Boolean(payload.instance_resources),
+            popoutTarget: payload.popout_target,
           },
         });
-        if (payload.background) {
+        if (payload.background || payload.popout_target) {
           // 工具静默拉起：实例照常建立标签（可见、可关闭、计入绿点），
           // 仅挂载拓展区容器（隐藏保活）而不展开面板。
           setWorkspacePanelMounted(true);

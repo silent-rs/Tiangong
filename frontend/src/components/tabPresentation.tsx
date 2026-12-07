@@ -10,7 +10,7 @@ export function useTabPopouts(sessionId: string) {
   const ready = useRef<Promise<() => void> | null>(null);
   const mounted = useRef(false);
   const opening = useRef(new Map<string, Promise<void>>());
-  const returnedDuringOpen = useRef(new Set<string>());
+  const returnedDuringOpen = useRef(new Map<string, string>());
   const session = useRef(sessionId);
   session.current = sessionId;
   const update = useCallback((next: Record<string, string>) => {
@@ -20,9 +20,12 @@ export function useTabPopouts(sessionId: string) {
   useEffect(() => {
     if (!isDesktopHost()) return;
     mounted.current = true;
-    const listening = api.onPluginPopoutReturned((label) => {
-      if (opening.current.size) returnedDuringOpen.current.add(label);
-      const next = Object.fromEntries(Object.entries(current.current).filter(([, value]) => value !== label));
+    const listening = api.onPluginPopoutReturned(({ label, instance_ids }) => {
+      const next = { ...current.current };
+      for (const id of instance_ids) {
+        if (opening.current.has(id)) returnedDuringOpen.current.set(id, label);
+        if (next[id] === label) delete next[id];
+      }
       if (Object.keys(next).length !== Object.keys(current.current).length) update(next);
     });
     // Attach an error handler even if the user never presses Pop.
@@ -32,7 +35,7 @@ export function useTabPopouts(sessionId: string) {
       mounted.current = false;
       ready.current = null;
       void listening.then((stop) => stop()).catch(() => {});
-      for (const label of Object.values(current.current)) void api.pluginPopoutReturn(label).catch(console.error);
+      for (const label of new Set(Object.values(current.current))) void api.pluginPopoutReturn(label).catch(console.error);
       current.current = {};
     };
   }, [update]);
@@ -41,14 +44,14 @@ export function useTabPopouts(sessionId: string) {
     await opening.current.get(id)?.catch(() => {});
     const label = current.current[id];
     if (!label) return;
-    await api.pluginPopoutReturn(label);
+    await api.pluginPopoutReturn(label, id);
     if (current.current[id] === label) {
       const next = { ...current.current };
       delete next[id];
       update(next);
     }
   }, [update]);
-  const open = useCallback(async (key: PluginPopoutKey, workspace: string | null) => {
+  const open = useCallback(async (key: PluginPopoutKey, workspace: string | null, target?: string) => {
     const id = key.instance_id;
     const pending = opening.current.get(id);
     if (pending) return pending;
@@ -57,10 +60,10 @@ export function useTabPopouts(sessionId: string) {
     const task = (async () => {
       await listening;
       if (!mounted.current || ready.current !== listening || key.session_id !== session.current) return;
-      const label = await api.pluginPopoutOpen(key, workspace);
-      if (returnedDuringOpen.current.has(label)) return;
+      const label = target ? await api.pluginPopoutOpen(key, workspace, target) : await api.pluginPopoutOpen(key, workspace);
+      if (returnedDuringOpen.current.get(id) === label) return;
       if (!mounted.current || ready.current !== listening || key.session_id !== session.current) {
-        await api.pluginPopoutReturn(label);
+        await api.pluginPopoutReturn(label, id);
         return;
       }
       update({ ...current.current, [id]: label });
@@ -69,12 +72,13 @@ export function useTabPopouts(sessionId: string) {
     try { await task; }
     finally {
       opening.current.delete(id);
-      if (!opening.current.size) returnedDuringOpen.current.clear();
+      returnedDuringOpen.current.delete(id);
     }
   }, [update]);
   // The host returns the old session's windows in pluginInstancesDetach.
   const clear = useCallback(() => update({}), [update]);
-  return { windows, open, returnTab, clear };
+  const isPopped = useCallback((id: string) => Boolean(current.current[id]), []);
+  return { windows, open, returnTab, clear, isPopped };
 }
 
 export function popoutKey(tab: TabState | null, sessionId: string): PluginPopoutKey | null {
@@ -104,11 +108,4 @@ export function TabPresentationButton({ popped, onToggle }: { popped: boolean; o
     </Button>
     {error && <span className="sr-only" role="alert">{error}</span>}
   </>;
-}
-
-export function PopoutPlaceholder({ onReturn }: { onReturn: () => Promise<void> }) {
-  return <div className="grid h-full place-content-center text-center text-sm text-muted-foreground">
-    <p>此 App 正在独立窗口中显示</p>
-    <div className="mt-2 flex justify-center"><Button variant="outline" size="sm" onClick={() => void onReturn().catch(console.error)}>收回到主窗口</Button></div>
-  </div>;
 }

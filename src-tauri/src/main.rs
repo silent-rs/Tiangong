@@ -968,6 +968,8 @@ fn run_gui() {
             tiangong_app::commands::set_webview_mounted_tabs,
             tiangong_app::plugin_popout::plugin_popout_open,
             tiangong_app::plugin_popout::plugin_popout_context,
+            tiangong_app::plugin_popout::plugin_popout_activate,
+            tiangong_app::plugin_popout::plugin_popout_window_action,
             tiangong_app::plugin_popout::plugin_popout_new_tab,
             tiangong_app::plugin_popout::plugin_popout_return,
             tiangong_app::commands::plugin_instance_reserve,
