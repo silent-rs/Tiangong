@@ -514,6 +514,7 @@ export function MainApp() {
         multi?: boolean;
         session_id?: string;
         background?: boolean;
+        new_instance?: boolean;
         instance_id?: string | null;
         instance_resources?: boolean;
       }>('app:open_plugin', (event) => {
@@ -575,7 +576,7 @@ export function MainApp() {
             title: payload.title || payload.plugin_id,
             sandbox: normalizeSandbox(),
             multi: Boolean(payload.multi),
-            focusExisting: true,
+            focusExisting: !payload.new_instance,
             instanceId: payload.instance_id ?? undefined,
             instanceResources: Boolean(payload.instance_resources),
           },

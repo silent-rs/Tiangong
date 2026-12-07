@@ -21,7 +21,10 @@ impl BrowserManager {
     }
 
     pub(crate) fn eval_with_result_timeout(&self, js: &str, timeout: Duration) -> Option<String> {
-        let tab_id = self.state.lock().ok()?.active_tab_id.clone()?;
+        let tab_id = {
+            let state = self.state.lock().ok()?;
+            self.target_tab(&state)?.to_owned()
+        };
         self.eval_tab_with_result_timeout(&tab_id, js, timeout)
     }
 

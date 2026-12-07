@@ -21,6 +21,9 @@ mod history;
 mod navigation;
 mod page;
 mod polling;
+mod popout;
+use popout::docked;
+pub(crate) use popout::return_popout_page;
 mod tabs;
 #[cfg(test)]
 mod tests;
@@ -235,6 +238,7 @@ impl BrowserState {
 #[derive(Clone)]
 pub struct BrowserManager {
     pub(crate) state: Arc<Mutex<BrowserState>>,
+    tab_override: Option<String>,
 }
 
 impl Default for BrowserManager {
@@ -247,6 +251,7 @@ impl BrowserManager {
     pub fn new() -> Self {
         let shared = Arc::new(BrowserSharedState::load());
         Self {
+            tab_override: None,
             state: Arc::new(Mutex::new(BrowserState {
                 webviews: HashMap::new(),
                 navigation_signals: HashMap::new(),
@@ -287,9 +292,21 @@ impl BrowserManager {
     ///
     /// manager 的全部方法操作该 state；多 manager 可并存，各绑各的 session。
     pub fn from_state(state: Arc<Mutex<BrowserState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            tab_override: None,
+        }
     }
 
+    pub(crate) fn for_tab(mut self, tab: Option<String>) -> Self {
+        self.tab_override = tab;
+        self
+    }
+    fn target_tab<'a>(&'a self, state: &'a BrowserState) -> Option<&'a str> {
+        self.tab_override
+            .as_deref()
+            .or(state.active_tab_id.as_deref())
+    }
     /// 浏览器是否已初始化（有标签即为已打开，包括 about:blank 延迟创建 WebView 的情况）
     pub fn is_open(&self) -> bool {
         self.state

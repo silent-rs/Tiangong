@@ -104,6 +104,18 @@ export interface SessionMessagesPage {
 /** 拓展区 App tab 类型。browser/terminal 为旧内置时代的存量值（布局
  *  反序列化兼容），新生 tab 一律为 plugin（App 全部插件化）。 */
 export type TabKind = 'browser' | 'terminal' | 'plugin';
+export interface PluginPopoutKey {
+  plugin_id: string;
+  contribution_id: string;
+  session_id: string;
+  instance_id: string;
+}
+export interface PluginPopoutContext {
+  key: PluginPopoutKey;
+  sandbox: SandboxKind;
+  title: string;
+  workspace: string | null;
+}
 
 export interface TabState {
   id: string;
@@ -1135,6 +1147,13 @@ export const api = {
   pluginInstancesDetach: (sessionId: string): Promise<void> =>
     invoke('plugin_instances_detach', { sessionId }),
 
+  pluginPopoutOpen: (key: PluginPopoutKey, workspace: string | null): Promise<string> =>
+    invoke('plugin_popout_open', { key, workspace }),
+  pluginPopoutContext: (): Promise<PluginPopoutContext> => invoke('plugin_popout_context'),
+  pluginPopoutNewTab: (): Promise<void> => invoke('plugin_popout_new_tab'),
+  pluginPopoutReturn: (label: string): Promise<void> => invoke('plugin_popout_return', { label }),
+  onPluginPopoutReturned: (callback: (label: string) => void) =>
+    listen<string>('plugin_popout_returned', (event) => callback(event.payload)),
   /// 读取 v2 manifest UI 贡献的入口 HTML。
   pluginOpenEntry: (pluginId: string, contributionId: string): Promise<string> =>
     invoke('plugin_open_entry', { pluginId, contributionId }),

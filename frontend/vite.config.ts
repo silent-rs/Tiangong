@@ -34,6 +34,7 @@ export default defineConfig({
       input: {
         main: path.resolve(import.meta.dirname, 'index.html'),
         config: path.resolve(import.meta.dirname, 'config.html'),
+        pluginPopout: path.resolve(import.meta.dirname, 'plugin-popout.html'),
       },
       output: {
         manualChunks(id) {

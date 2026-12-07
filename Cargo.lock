@@ -10628,7 +10628,6 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-app-kit",
- "objc2-foundation",
  "open",
  "psl",
  "reqwest 0.13.4",

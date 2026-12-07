@@ -16,6 +16,8 @@ interface PluginAppTabContentProps {
   isActive: boolean;
   sessionId?: string | null;
   onRequestNew?: () => void;
+  /** Independent windows use the source tab's workspace, not their own store. */
+  workspace?: string | null;
 }
 
 export function PluginAppTabContent({
@@ -23,6 +25,7 @@ export function PluginAppTabContent({
   isActive,
   sessionId,
   onRequestNew,
+  workspace,
 }: PluginAppTabContentProps) {
   const [html, setHtml] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -97,7 +100,7 @@ export function PluginAppTabContent({
         sandbox={tab.sandbox ?? 'shadow'}
         html={html}
         sessionId={sessionId ?? activeSessionId ?? null}
-        workspace={sessionCwd || workspaceDir || null}
+        workspace={workspace === undefined ? sessionCwd || workspaceDir || null : workspace}
         instanceId={tab.id}
         visible={isActive}
       />

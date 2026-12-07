@@ -63,6 +63,8 @@ pub fn emit_plugin_event(scope: &str, event: &str, payload: &serde_json::Value) 
     forwarder(plugin_id, "webview.event", &wrapped.to_string());
 }
 
+pub(crate) use manager::return_popout_page;
+
 /// webview 引擎共享状态。
 ///
 /// `registry` 持有所有作用域的 `BrowserState`（按 `webview:<插件>[:<会话>]`

@@ -268,6 +268,9 @@ pub fn instance_closed(
     session_id: &str,
     instance_id: &str,
 ) -> anyhow::Result<()> {
+    crate::plugin_popout::return_matching(app, |key| {
+        key.plugin_id == plugin_id && key.session_id == session_id && key.instance_id == instance_id
+    });
     let Some(entry) = find_app(plugin_id) else {
         return Ok(());
     };
@@ -385,6 +388,7 @@ pub fn reconcile(
 
 /// 会话离开前台：隐藏该会话全部 webview 实例，并撤销页面挂载登记。
 pub fn detach_session(app: &AppHandle<Wry>, session_id: &str) {
+    crate::plugin_popout::return_matching(app, |key| key.session_id == session_id);
     let Some(state) = app.try_state::<WebviewHostState>() else {
         return;
     };
@@ -414,6 +418,7 @@ pub fn release_session(app: &AppHandle<Wry>, session_id: &str, workspace: Option
     if session_id.trim().is_empty() {
         return;
     }
+    crate::plugin_popout::return_matching(app, |key| key.session_id == session_id);
     if let Some(state) = app.try_state::<WebviewHostState>() {
         state.registry.destroy_session(session_id);
     }

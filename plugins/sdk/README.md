@@ -73,10 +73,6 @@ const bridge = await createTiangongBridge();
 已有只使用 `bridge` 的 Shadow 脚本无需修改。Shadow 只隔离样式，与宿主共享
 JavaScript 环境；不可信插件应声明 `iframe`。
 
-独立窗口型 `extension.tab` 插件可通过 `runtime.registerTabPresentation?.(async (target) => { ... })` 注册当前实例的弹出／收回回调。宿主只在对应 Tab 上显示操作，回调收到 `window` 或 `docked`；插件切换同一实例的呈现方式，成功后用注册返回的函数报告状态。原生窗口关闭但实例仍保留时可报告 `window-hidden`，宿主提供恢复窗口的入口。拒绝收回时抛出错误，不报告成功。旧宿主不提供此接口，标签卸载时注册自动释放。
-
-原生窗口型插件可调用 `await runtime.sampleTabAnchor?.()` 获取当前 Tab 内容区的锚点。`tracked` 包含宿主窗口标识和内容区屏幕矩形；新版 macOS 宿主还在同一次采样里提供可选的 `host_frame`（与 `rect` 同一 AppKit 屏幕坐标系、单位为点），用于跟随主窗位移；`hidden` 表示内容区不可见或被宿主浮层遮住；`unavailable` 表示当前平台或窗口状态不能可靠停靠。宿主只提供几何信息和 Tab 操作，插件自己负责内容、窗口布局和回退。
-
 ## 桥接方法命名空间
 
 | 命名空间 | 能力 | 所需权限 |

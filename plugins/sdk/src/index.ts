@@ -155,21 +155,6 @@ declare const hostContext: HostContext | undefined;
 declare const onHostContextChange: ((handler: (context: HostContext) => void) => () => void) | undefined;
 declare const registerCleanup: ((cleanup: () => void) => void) | undefined;
 declare const registerBeforeClose: ((handler: () => void | Promise<void>) => void) | undefined;
-declare const registerTabPresentation: ((handler: TabPresentationHandler) => (presentation: TabPresentationStatus) => void) | undefined;
-declare const sampleTabAnchor: (() => Promise<TabAnchor>) | undefined;
-
-export type TabAnchor = { state: 'hidden' | 'unavailable' } | {
-  state: 'tracked';
-  window_number: number;
-  host_pid: number;
-  rect: { x: number; y: number; width: number; height: number };
-  /** Native host frame sampled with rect, in the same screen coordinate space. */
-  host_frame?: { x: number; y: number; width: number; height: number };
-};
-
-export type TabPresentation = 'docked' | 'window';
-export type TabPresentationStatus = TabPresentation | 'window-hidden';
-export type TabPresentationHandler = (presentation: TabPresentation) => Promise<void>;
 
 /** Shadow 脚本由宿主动态注入的 DOM、上下文与生命周期能力；样式变量直接继承 App 根节点。 */
 export interface ShadowHostRuntime {
@@ -183,10 +168,6 @@ export interface ShadowHostRuntime {
    * 后端资源释放以宿主在标签移除后发出的 `instanceClosed` 为准。
    */
   registerBeforeClose(handler: () => void | Promise<void>): void;
-  /** Registers the handler for this tab and returns a setter to report its actual presentation. */
-  registerTabPresentation?(handler: TabPresentationHandler): (presentation: TabPresentationStatus) => void;
-  /** Samples the mounted host slot; available only to desktop Tab contributions. */
-  sampleTabAnchor?(): Promise<TabAnchor>;
 }
 
 /** 容器类型。 */
@@ -227,9 +208,6 @@ export function getShadowHostRuntime(): ShadowHostRuntime | null {
       onContextChange: onHostContextChange,
       registerCleanup,
       registerBeforeClose,
-      registerTabPresentation: typeof registerTabPresentation === 'function'
-        ? registerTabPresentation : undefined,
-      sampleTabAnchor: typeof sampleTabAnchor === 'function' ? sampleTabAnchor : undefined,
     };
   } catch {
     return null;

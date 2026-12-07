@@ -428,7 +428,7 @@ impl BrowserManager {
 
     pub fn hide(&self) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
-        for wv in state.webviews.values() {
+        for wv in state.webviews.values().filter(docked) {
             let _ = wv.set_size(LogicalSize::new(0.0, 0.0));
             let _ = wv.set_position(LogicalPosition::new(-10000, -10000));
         }
@@ -453,7 +453,7 @@ impl BrowserManager {
             let _ = webview.set_zoom(zoom);
         }
         if let Some(active_id) = state.active_tab_id.as_ref() {
-            if let Some(wv) = state.webviews.get(active_id) {
+            if let Some(wv) = state.webviews.get(active_id).filter(docked) {
                 let _ = wv.set_size(LogicalSize::new(rect.2, rect.3));
                 let _ = wv.set_position(LogicalPosition::new(rect.0, rect.1));
             }
@@ -466,7 +466,7 @@ impl BrowserManager {
 
     pub fn set_position(&self, x: f64, y: f64) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
-        if let Some(wv) = state.active_webview() {
+        if let Some(wv) = state.active_webview().filter(docked) {
             wv.set_position(LogicalPosition::new(x, y))
                 .map_err(|e| format!("设置浏览器位置失败：{e}"))?;
         }
@@ -477,7 +477,7 @@ impl BrowserManager {
 
     pub fn set_size(&self, w: f64, h: f64) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|e| e.to_string())?;
-        if let Some(wv) = state.active_webview() {
+        if let Some(wv) = state.active_webview().filter(docked) {
             wv.set_size(LogicalSize::new(w, h))
                 .map_err(|e| format!("设置浏览器尺寸失败：{e}"))?;
         }

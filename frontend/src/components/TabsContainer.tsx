@@ -5,7 +5,7 @@ import type { PluginInstanceEntry, SandboxKind, TabKind, TabState } from '@/api/
 import { useStore } from '@/store/useStore';
 import { PluginAppTabContent } from './PluginAppTabContent';
 import { runPluginBeforeClose } from './PluginSandbox';
-import { TabPresentationButton, tabPresentationKey } from './tabPresentation';
+import { PopoutPlaceholder, TabPresentationButton, popoutKey, useTabPopouts } from './tabPresentation';
 import { Button } from './ui/button';
 import {
   ContextMenu,
@@ -188,9 +188,8 @@ export function TabsContainer({
     [activeTabId, tabs],
   );
 
-  const activePresentationKey = activeTab?.kind === 'plugin' && activeTab.plugin_id && activeTab.contribution_id
-    ? tabPresentationKey(activeTab.plugin_id, activeTab.contribution_id, terminalSessionId, activeTab.id)
-    : null;
+  const { windows: popouts, open: openPopout, returnTab: returnPopout, clear: clearPopouts } = useTabPopouts(terminalSessionId);
+  const activePresentationKey = popoutKey(activeTab, terminalSessionId);
   const syncMountedBrowserTabs = useCallback((sessionId: string, tabIds: string[]) => {
     const sync = mountedTabsSyncRef.current
       .catch(() => {})
@@ -429,6 +428,7 @@ export function TabsContainer({
   // listInstances 以同一编号恢复标签，并核查释放多余资源。
   useEffect(() => {
     if (mountedSessionIdRef.current === terminalSessionId) return;
+    clearPopouts();
     const previousSessionId = mountedSessionIdRef.current;
     const closingTabs = tabsRef.current;
     mountedSessionIdRef.current = terminalSessionId;
@@ -450,7 +450,7 @@ export function TabsContainer({
     setSessionResetVersion((version) => version + 1);
     setActivationRetryVersion((version) => version + 1);
     void restoreInstanceTabs(terminalSessionId);
-  }, [restoreInstanceTabs, terminalSessionId]);
+  }, [clearPopouts, restoreInstanceTabs, terminalSessionId]);
 
   const activateOrCreateTab = useCallback(async (kind: TabKind) => {
     const sessionId = terminalSessionId;
@@ -519,6 +519,16 @@ export function TabsContainer({
     if (closedIndex === -1) return;
 
     const closingTab = currentTabs[closedIndex];
+    try {
+      await returnPopout(tabId);
+    } catch (error) {
+      console.error('收回插件窗口失败：', error);
+      return;
+    }
+    if (mountedSessionIdRef.current !== terminalSessionId) return;
+    currentTabs = tabsRef.current;
+    closedIndex = currentTabs.findIndex((tab) => tab.id === tabId);
+    if (closedIndex === -1) return;
     const closingBrowserTab = isWebviewPluginTab(closingTab) && closingTab.plugin_id === 'browser';
     if (closingBrowserTab) {
       const remainingMountedIds = mountedBrowserTabIds(
@@ -600,7 +610,7 @@ export function TabsContainer({
       }
       return;
     }
-  }, [onClose, onShowMatrix, syncMountedBrowserTabs, terminalSessionId]);
+  }, [onClose, onShowMatrix, returnPopout, syncMountedBrowserTabs, terminalSessionId]);
 
   const handleCloseWorkspace = useCallback(() => {
     hideWebviewPluginTabs(tabsRef.current);
@@ -865,7 +875,11 @@ export function TabsContainer({
 
         <div className="flex shrink-0 items-center">
           {activePresentationKey && mode === 'app' && isVisible && (
-            <TabPresentationButton key={activePresentationKey} presentationKey={activePresentationKey} />
+            <TabPresentationButton key={`${terminalSessionId}:${activePresentationKey.instance_id}`}
+              popped={Boolean(popouts[activePresentationKey.instance_id])}
+              onToggle={() => popouts[activePresentationKey.instance_id]
+                ? returnPopout(activePresentationKey.instance_id)
+                : openPopout(activePresentationKey, useStore.getState().sessionCwd || useStore.getState().workspaceDir || null)} />
           )}
           <Button
             size="sm"
@@ -885,7 +899,11 @@ export function TabsContainer({
           flex 链撑大拓展区（否则右侧按钮被挤出窗口、消息区被压缩）。 */}
       <div className={mode === 'matrix' ? 'hidden' : 'min-h-0 min-w-0 flex-1 overflow-hidden'}>
         {tabs.map((tab) => (
-          tab.sandbox === 'native' && tab.plugin_id === '__builtin__' ? (
+          popouts[tab.id] ? (
+            isVisible && tab.id === activeTab?.id
+              ? <PopoutPlaceholder key={tab.id} onReturn={() => returnPopout(tab.id)} />
+              : null
+          ) : tab.sandbox === 'native' && tab.plugin_id === '__builtin__' ? (
             // 官方内置 App 的 native 容器（设计 6.2 ③，仅官方）：按贡献分派组件
             <div
               key={`${terminalSessionId}:${tab.id}`}
