@@ -13,6 +13,7 @@
 
 mod capability;
 mod client;
+mod delegated;
 mod execution;
 mod migration;
 mod paths;

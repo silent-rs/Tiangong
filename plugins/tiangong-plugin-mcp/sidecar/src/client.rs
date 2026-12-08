@@ -14,10 +14,12 @@ use rmcp::model::{
     CallToolRequestParams, JsonObject, PaginatedRequestParams, ReadResourceRequestParams,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{
+    ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
+};
 use rmcp::{Peer, RoleClient, ServiceExt};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -391,6 +393,37 @@ async fn run_stdio_mcp_request_async(
     workspace: Option<PathBuf>,
 ) -> Result<Value> {
     let command = server.command_text();
+    // 沙箱启用且宿主开放委托子进程通道时，尝试把解析出的原生可执行文件交给宿主
+    // 验签并在独立沙箱路径启动；未命中授权规则或未启用桥接时透明回退默认沙箱直启。
+    if tiangong_plugin_sidecar::host_subprocess::is_available()
+        && let Some(candidate) =
+            crate::delegated::resolve_candidate(server, workspace.as_deref()).await
+    {
+        match tiangong_plugin_sidecar::host_subprocess::try_spawn(candidate).await? {
+            tiangong_plugin_sidecar::host_subprocess::TrySpawnOutcome::Spawned(child) => {
+                let tiangong_plugin_sidecar::host_subprocess::HostSubprocess {
+                    stdin,
+                    stdout,
+                    stderr,
+                    kill_guard,
+                } = child;
+                let result = serve_stdio_mcp_transport(
+                    server,
+                    command,
+                    method,
+                    params,
+                    (stdout, stdin),
+                    Some(stderr),
+                )
+                .await;
+                kill_guard.kill();
+                return result;
+            }
+            tiangong_plugin_sidecar::host_subprocess::TrySpawnOutcome::Rejected(_)
+            | tiangong_plugin_sidecar::host_subprocess::TrySpawnOutcome::Unavailable => {}
+        }
+    }
+
     let args_desc = if server.args.is_empty() {
         "(none)".to_string()
     } else {
@@ -420,6 +453,22 @@ async fn run_stdio_mcp_request_async(
             )
         })?;
 
+    serve_stdio_mcp_transport(server, command, method, params, transport, stderr_handle).await
+}
+
+async fn serve_stdio_mcp_transport<T, E, A, S>(
+    server: &McpServerConfig,
+    command: &str,
+    method: &str,
+    params: Option<Value>,
+    transport: T,
+    stderr_handle: Option<S>,
+) -> Result<Value>
+where
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+    S: AsyncRead + Unpin + Send + 'static,
+{
     // 后台持续读取 stderr，仅保留末尾窗口，避免缓冲区写满阻塞子进程。
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     if let Some(mut child_stderr) = stderr_handle {
@@ -434,7 +483,8 @@ async fn run_stdio_mcp_request_async(
                         let mut guard = tail.lock().await;
                         guard.push_str(&chunk);
                         if guard.len() > STDERR_CAPTURE_BYTES {
-                            let start = guard.len() - STDERR_CAPTURE_BYTES;
+                            let start =
+                                guard.ceil_char_boundary(guard.len() - STDERR_CAPTURE_BYTES);
                             let trimmed = guard.split_off(start);
                             *guard = trimmed;
                         }

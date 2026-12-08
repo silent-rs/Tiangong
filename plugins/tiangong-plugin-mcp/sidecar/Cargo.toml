@@ -1,6 +1,6 @@
 [package]
 name = "tiangong-plugin-mcp-sidecar"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "MCP 独立 sidecar 进程（承载 rmcp 客户端、capability 探测原生运行）"
@@ -22,6 +22,7 @@ http = { workspace = true }
 libc = { workspace = true }
 rmcp = { workspace = true, features = [
     "client",
+    "transport-async-rw",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
 ] }
