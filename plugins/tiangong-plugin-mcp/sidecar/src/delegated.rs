@@ -6,29 +6,23 @@
 //! **本模块不构成任何信任或提权判定**——目标二进制是否允许获得独立沙箱能力
 //! 完全由宿主侧密码学签名校验与策略表决定。
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", test))]
 use std::ffi::OsStr;
-#[cfg(any(target_os = "macos", test))]
-use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "macos", test))]
-use std::time::{Duration, SystemTime};
-
-#[cfg(any(target_os = "macos", test))]
-use tiangong_plugin_mcp_protocol::config::McpServerConfig;
-#[cfg(any(target_os = "macos", test))]
-use tiangong_plugin_sidecar::host_subprocess::HostSubprocessRequest;
-
-#[cfg(not(any(target_os = "macos", test)))]
 use std::path::Path;
-#[cfg(not(any(target_os = "macos", test)))]
+#[cfg(any(target_os = "macos", test))]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+#[cfg(any(target_os = "macos", test))]
+use std::time::SystemTime;
+
 use tiangong_plugin_mcp_protocol::config::McpServerConfig;
-#[cfg(not(any(target_os = "macos", test)))]
 use tiangong_plugin_sidecar::host_subprocess::HostSubprocessRequest;
 
 /// 常见通用解释器/Shell 名称：不作为直接原生目标提交宿主签名校验，避免无谓探测。
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const GENERIC_INTERPRETERS: &[&str] = &[
     "node", "npx", "npm", "pnpm", "yarn", "bun", "deno", "python", "python3", "uv", "uvx", "sh",
     "bash", "zsh", "dash", "fish", "env", "ruby", "perl", "java",
@@ -40,7 +34,7 @@ const DBX_NPM_PACKAGE: &str = "@dbx-app/mcp-server";
 const DBX_NPM_BIN_NAMES: &[&str] = &["dbx-mcp-server", "mcp-server"];
 #[cfg(any(target_os = "macos", test))]
 const DBX_NATIVE_BINARY_NAME: &str = "dbx-mcp";
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const NPX_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 将 stdio MCP 配置解析为候选的宿主委托启动请求。
@@ -191,7 +185,7 @@ pub async fn resolve_candidate(
     ))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn build_request(
     program: PathBuf,
     args: Vec<String>,
@@ -206,7 +200,7 @@ fn build_request(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn macos_dbx_platform_package() -> Option<&'static str> {
     match std::env::consts::ARCH {
         "aarch64" => Some("@dbx-app/mcp-darwin-arm64"),
@@ -314,7 +308,7 @@ fn parse_dbx_package_spec(spec: &str) -> Option<Option<String>> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn resolve_dbx_binary_override(
     env: &BTreeMap<String, String>,
     workspace: Option<&Path>,
@@ -333,7 +327,7 @@ fn resolve_dbx_binary_override(
         .filter(|path| path.is_file())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn collect_npm_cache_roots(env: &BTreeMap<String, String>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for key in ["NPM_CONFIG_CACHE", "npm_config_cache"] {
@@ -537,7 +531,7 @@ fn parse_semver_key(version: &str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn resolve_command_path(
     command: &str,
     workspace: Option<&Path>,
