@@ -11317,6 +11317,7 @@ version = "0.18.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "libc",
  "scru128",

@@ -40,3 +40,7 @@ pub const TRANSPORT_STDIO: &str = "stdio";
 pub const STDIO_TOKEN_ENV: &str = "TIANGONG_PLUGIN_STDIO_TOKEN";
 /// 创建并持有 stdio 连接的宿主进程 PID。
 pub const HOST_PID_ENV: &str = "TIANGONG_PLUGIN_HOST_PID";
+/// 宿主是否对当前 stdio sidecar 开放经宿主校验的委托子进程通道（取值 `"1"`）。
+/// 仅在沙箱启用且宿主策略表为当前已验签插件授予了委托启动规则时由宿主注入；
+/// 旧宿主、关闭沙箱或无委托规则时均不设置，sidecar 据此零开销回退直启。
+pub const HOST_SUBPROCESS_BRIDGE_ENV: &str = "TIANGONG_HOST_SUBPROCESS_BRIDGE";

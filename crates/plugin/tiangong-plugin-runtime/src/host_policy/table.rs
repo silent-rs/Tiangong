@@ -14,11 +14,24 @@
 
 use std::sync::Arc;
 
-use super::{HostExecutionPolicy, UserCredentialReadAccess, set_host_policy_provider};
-use crate::launch_policy::{
-    CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_METAL,
-    CAPABILITY_PROCESS_INSPECTION,
+use super::{
+    DelegatedExecutablePolicy, ExecutableSignaturePolicy, HostExecutionPolicy,
+    UserCredentialReadAccess, set_host_policy_provider,
 };
+use crate::launch_policy::{
+    CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_CREDENTIAL_SERVICES,
+    CAPABILITY_METAL, CAPABILITY_PROCESS_INSPECTION,
+};
+
+/// 官方签名 DBX MCP 二进制（macOS）的 Apple Developer ID 代码签名要求：
+/// 锚定 Apple 根证书 + Developer ID 中间/叶证书 + 固定 Team ID 与签名标识。
+/// 宿主仅按此签名校验最终执行的原生二进制，不按服务名、命令串或目录信任。
+pub const DBX_MCP_MACOS_CODESIGN_REQUIREMENT: &str = concat!(
+    r#"=identifier "com.dbx.app.mcp" and anchor apple generic "#,
+    r#"and certificate 1[field.1.2.840.113635.100.6.2.6] exists "#,
+    r#"and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "#,
+    r#"and certificate leaf[subject.OU] = "TVDM965TDL""#,
+);
 
 /// 安装本策略表为当前进程的宿主权威策略。
 pub fn install() {
@@ -80,6 +93,41 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
     }
     if audio_input {
         policy = policy.with_capability(CAPABILITY_AUDIO_INPUT);
+    }
+    // 官方 mcp 插件在 macOS 上可通过独立沙箱路径委托宿主启动官方签名的
+    // dbx-mcp：只向该已验签二进制授予 CredentialServices（读取用户已在钥匙串
+    // 中授权的 DBX 密钥），通用 mcp sidecar 与其他 MCP 子进程不继承该能力。
+    if official_signed && plugin_id == "mcp" {
+        policy = policy.with_delegated_executable(DelegatedExecutablePolicy {
+            name: "official-dbx-mcp".to_string(),
+            signature: ExecutableSignaturePolicy::MacOsCodeSignRequirement(
+                DBX_MCP_MACOS_CODESIGN_REQUIREMENT.to_string(),
+            ),
+            capabilities: [CAPABILITY_CREDENTIAL_SERVICES.to_string()]
+                .into_iter()
+                .collect(),
+            denied_args: vec![
+                "--authorize-keychain".to_string(),
+                "--verify-keychain-access".to_string(),
+                "--http-host".to_string(),
+                "--http-port".to_string(),
+                "--http-path".to_string(),
+                "--http-allow-remote".to_string(),
+            ],
+            constrained_arg_values: vec![("--transport".to_string(), vec!["stdio".to_string()])],
+            denied_env_keys: vec![
+                "DBX_MCP_HTTP_HOST".to_string(),
+                "DBX_MCP_HTTP_PORT".to_string(),
+                "DBX_MCP_HTTP_PATH".to_string(),
+                "DBX_MCP_HTTP_ALLOW_REMOTE".to_string(),
+                "DBX_MCP_HTTP_ALLOWED_HOSTS".to_string(),
+                "DBX_MCP_HTTP_ALLOWED_ORIGINS".to_string(),
+            ],
+            constrained_env_values: vec![(
+                "DBX_MCP_TRANSPORT".to_string(),
+                vec!["stdio".to_string()],
+            )],
+        });
     }
     policy
 }
@@ -224,6 +272,91 @@ mod tests {
             let policy = execution_policy(id, true);
             assert!(!policy.ephemeral_sidecar, "{id} 不应采用一次性进程");
             assert!(!policy.require_official_signature, "{id} 不应强制官方签名");
+        }
+    }
+
+    #[test]
+    fn dbx_mcp_独立委托启动能力只授予官方_mcp_且不赋予通用_sidecar() {
+        let official_mcp = execution_policy("mcp", true);
+        assert!(
+            official_mcp.sandbox,
+            "官方 mcp sidecar 本身必须继续保持沙箱"
+        );
+        assert!(
+            !official_mcp.has(CAPABILITY_CREDENTIAL_SERVICES),
+            "通用 mcp sidecar 不得直接继承 CredentialServices"
+        );
+        assert!(
+            official_mcp.capabilities.is_empty(),
+            "通用 mcp sidecar 不得获得任何特殊沙箱能力"
+        );
+        assert_eq!(official_mcp.delegated_executables.len(), 1);
+        let rule = &official_mcp.delegated_executables[0];
+        assert_eq!(rule.name, "official-dbx-mcp");
+        assert_eq!(
+            rule.signature,
+            ExecutableSignaturePolicy::MacOsCodeSignRequirement(
+                DBX_MCP_MACOS_CODESIGN_REQUIREMENT.to_string()
+            )
+        );
+        assert_eq!(
+            rule.capabilities,
+            [CAPABILITY_CREDENTIAL_SERVICES.to_string()]
+                .into_iter()
+                .collect()
+        );
+        // stdio 参数与环境变量约束校验
+        assert!(rule.validate_args(&[]).is_ok());
+        assert!(
+            rule.validate_args(&["--transport".into(), "stdio".into()])
+                .is_ok()
+        );
+        assert!(rule.validate_args(&["--transport=stdio".into()]).is_ok());
+        assert!(
+            rule.validate_args(&["--authorize-keychain".into()])
+                .is_err()
+        );
+        assert!(
+            rule.validate_args(&["--verify-keychain-access".into()])
+                .is_err()
+        );
+        assert!(
+            rule.validate_args(&["--transport".into(), "http".into()])
+                .is_err()
+        );
+        assert!(rule.validate_args(&["--transport=http".into()]).is_err());
+        assert!(rule.validate_args(&["--http-port=8080".into()]).is_err());
+
+        let mut ok_env = std::collections::BTreeMap::new();
+        ok_env.insert("DBX_MCP_TRANSPORT".to_string(), "stdio".to_string());
+        ok_env.insert("DBX_MCP_SCOPE_DATABASE".to_string(), "test".to_string());
+        assert!(rule.validate_env(&ok_env).is_ok());
+
+        let mut bad_transport_env = std::collections::BTreeMap::new();
+        bad_transport_env.insert("DBX_MCP_TRANSPORT".to_string(), "http".to_string());
+        assert!(rule.validate_env(&bad_transport_env).is_err());
+
+        let mut bad_http_env = std::collections::BTreeMap::new();
+        bad_http_env.insert("DBX_MCP_HTTP_ALLOW_REMOTE".to_string(), "1".to_string());
+        assert!(rule.validate_env(&bad_http_env).is_err());
+
+        // 未签名同名 mcp 与其他官方插件均不得获得委托启动规则。
+        assert!(
+            execution_policy("mcp", false)
+                .delegated_executables
+                .is_empty(),
+            "第三方/未签名 mcp 不得获得委托启动能力"
+        );
+        for id in OFFICIAL_IDS
+            .iter()
+            .copied()
+            .filter(|id| *id != "mcp")
+            .chain(["unknown-third-party"])
+        {
+            assert!(
+                execution_policy(id, true).delegated_executables.is_empty(),
+                "{id} 不应获得 dbx 委托启动能力"
+            );
         }
     }
 

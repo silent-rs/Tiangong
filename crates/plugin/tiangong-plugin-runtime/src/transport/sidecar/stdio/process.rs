@@ -212,7 +212,7 @@ pub(super) fn spawn_on_persistent_thread(mut command: Command) -> std::io::Resul
 /// 终止后等待子进程退出的上限：正常 SIGKILL 后毫秒级完成；超时说明
 /// 信号被外层环境保护拦截或进程陷入不可中断状态，放弃回收防止调用方
 /// 永久阻塞（所有 stop/取消/换代路径都持有 child 锁调用本函数）。
-const TERMINATE_WAIT_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const TERMINATE_WAIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// 终止子进程进程树并等待直接子进程退出。
 ///
@@ -220,6 +220,9 @@ const TERMINATE_WAIT_LIMIT: Duration = Duration::from_secs(5);
 /// 未退出）：严格验证路径必须把它当作清理失败；尽力而为的路径
 ///（取消、换代覆盖）可以忽略错误但要知道进程可能残留。
 pub(super) fn terminate_process_tree(process: &StdioProcess, child: &mut Child) -> Result<()> {
+    // 先清理归属本 sidecar 实例的全部宿主委托子进程树，避免 sidecar 被终止后
+    // 宿主侧独立沙箱进程成为孤儿。
+    process.delegated.terminate_all();
     let pid = child.id();
     #[cfg(unix)]
     unsafe {

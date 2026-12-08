@@ -37,6 +37,7 @@
 
 pub mod endpoint;
 pub mod env;
+pub mod host_subprocess;
 pub mod identity;
 #[cfg(feature = "model")]
 pub mod model;

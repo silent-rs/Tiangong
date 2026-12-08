@@ -20,7 +20,7 @@
 //!
 //! 网络维度：沙箱开启即视为执行安全，网络全放行。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use crate::launch_policy::CAPABILITY_CREDENTIAL_SERVICES;
@@ -50,6 +50,106 @@ pub struct UserCredentialReadAccess {
     pub github_cli: bool,
 }
 
+/// 宿主委托子进程的程序身份校验方式。
+///
+/// 只按密码学签名校验最终执行的原生二进制，绝不按服务名、命令串或目录信任。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutableSignaturePolicy {
+    /// macOS Apple 代码签名校验：目标原生可执行文件必须满足指定的
+    /// `codesign --verify --strict --requirement` 要求。
+    MacOsCodeSignRequirement(String),
+}
+
+/// 宿主授权某插件可委托宿主在独立沙箱路径启动的外部程序规则。
+///
+/// 规则中的能力只授予通过签名与参数校验的该次独立启动进程，不授予调用方
+/// sidecar，也不会被其他子进程继承。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegatedExecutablePolicy {
+    /// 规则名称（仅用于审计日志与诊断，不参与匹配）。
+    pub name: String,
+    /// 目标可执行文件必须通过的签名校验策略。
+    pub signature: ExecutableSignaturePolicy,
+    /// 仅授予该独立启动路径的沙箱特殊能力（如 `credential_services`）。
+    pub capabilities: BTreeSet<String>,
+    /// 禁止传入的命令行选项（精确匹配 `--flag` 或前缀匹配 `--flag=`）。
+    pub denied_args: Vec<String>,
+    /// 受约束的选项值：若调用方传入 `--flag value` 或 `--flag=value`，
+    /// 取值必须在允许列表内（大小写不敏感）。
+    pub constrained_arg_values: Vec<(String, Vec<String>)>,
+    /// 禁止传入的环境变量名（大小写不敏感）。
+    pub denied_env_keys: Vec<String>,
+    /// 受约束的环境变量值：若调用方传入该键，其值必须在允许列表内（大小写不敏感）。
+    pub constrained_env_values: Vec<(String, Vec<String>)>,
+}
+
+impl DelegatedExecutablePolicy {
+    /// 校验参数列表是否满足本规则约束。
+    pub fn validate_args(&self, args: &[String]) -> Result<(), String> {
+        let mut index = 0;
+        while index < args.len() {
+            let arg = &args[index];
+            for denied in &self.denied_args {
+                if arg == denied
+                    || arg
+                        .strip_prefix(denied.as_str())
+                        .is_some_and(|rest| rest.starts_with('='))
+                {
+                    return Err(format!("禁止传入受限参数: {denied}"));
+                }
+            }
+            for (flag, allowed_values) in &self.constrained_arg_values {
+                if arg == flag {
+                    let Some(value) = args.get(index + 1) else {
+                        return Err(format!("参数 {flag} 缺少取值"));
+                    };
+                    if !allowed_values
+                        .iter()
+                        .any(|allowed| value.eq_ignore_ascii_case(allowed))
+                    {
+                        return Err(format!("参数 {flag} 取值不在允许范围内: {value}"));
+                    }
+                    index += 1;
+                } else if let Some(rest) = arg.strip_prefix(flag.as_str())
+                    && let Some(value) = rest.strip_prefix('=')
+                    && !allowed_values
+                        .iter()
+                        .any(|allowed| value.eq_ignore_ascii_case(allowed))
+                {
+                    return Err(format!("参数 {flag} 取值不在允许范围内: {value}"));
+                }
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// 校验环境变量映射是否满足本规则约束。
+    pub fn validate_env(&self, env: &BTreeMap<String, String>) -> Result<(), String> {
+        for (key, value) in env {
+            if self
+                .denied_env_keys
+                .iter()
+                .any(|denied| key.eq_ignore_ascii_case(denied))
+            {
+                return Err(format!("禁止传入受限环境变量: {key}"));
+            }
+            for (constrained_key, allowed_values) in &self.constrained_env_values {
+                if key.eq_ignore_ascii_case(constrained_key) {
+                    let trimmed = value.trim();
+                    if !allowed_values
+                        .iter()
+                        .any(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+                    {
+                        return Err(format!("环境变量 {key} 取值不在允许范围内: {trimmed}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 单个插件的宿主侧执行策略。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostExecutionPolicy {
@@ -70,6 +170,9 @@ pub struct HostExecutionPolicy {
     /// `launch_policy::CAPABILITY_*`）。整条链路只传这一个集合；能力怎样
     /// 变成系统规则由 Launcher 定义。
     pub capabilities: BTreeSet<String>,
+    /// 宿主授权本插件可委托宿主在独立沙箱内启动的外部已签名程序规则。
+    /// 默认为空（fail-closed）；仅由宿主策略表按已验证官方插件身份授予。
+    pub delegated_executables: Vec<DelegatedExecutablePolicy>,
     /// sidecar 采用「每请求一次性进程」形态（命令执行位：每次调用独立
     /// 进程、独立沙箱与工作区）。由宿主策略决定，插件清单不参与。
     pub ephemeral_sidecar: bool,
@@ -88,6 +191,7 @@ impl HostExecutionPolicy {
             allow_user_cache_write: false,
             plugin_dev_write: false,
             capabilities: BTreeSet::new(),
+            delegated_executables: Vec::new(),
             ephemeral_sidecar: false,
             require_official_signature: false,
         }
@@ -108,6 +212,12 @@ impl HostExecutionPolicy {
     /// 追加一项沙箱特殊能力。
     pub fn with_capability(mut self, capability: &str) -> Self {
         self.capabilities.insert(capability.to_string());
+        self
+    }
+
+    /// 追加一条宿主委托外部可执行文件启动规则。
+    pub fn with_delegated_executable(mut self, rule: DelegatedExecutablePolicy) -> Self {
+        self.delegated_executables.push(rule);
         self
     }
 }

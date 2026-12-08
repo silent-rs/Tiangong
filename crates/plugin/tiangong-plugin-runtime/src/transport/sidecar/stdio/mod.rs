@@ -30,6 +30,7 @@ use crate::sidecar::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
+mod delegated;
 mod process;
 pub(crate) mod sandbox_exemptions;
 
@@ -72,8 +73,10 @@ struct StdioState {
 
 struct StdioProcess {
     child: Arc<Mutex<Child>>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<String, PendingWaiter>>>,
+    /// 归属本 sidecar 进程代次的宿主委托子进程管理器。
+    delegated: Arc<delegated::DelegatedSubprocessManager>,
     /// 本进程代次的认证 token（Auth 首帧内容，子进程经环境变量持有同值）。
     token: String,
     /// 本进程是否已发送过 Auth 首帧。
@@ -596,13 +599,27 @@ impl StdioSidecarConnection {
         // 本次实际启用沙箱时经官方 Launcher 启动；用户显式关闭且该
         // sidecar 属按需进程时直接启动目标程序。解释器形态把解释器作为
         // 目标程序，入口脚本和固定参数作为参数。
+        let spawn_workspace =
+            sandbox_workspace_for_spawn(&self.config, sandbox_workspace, &storage_data_dir);
+        let delegated_context = delegated::DelegatedHostContext {
+            plugin_id: self.config.plugin_id.clone(),
+            storage_root: self.config.storage_root.clone(),
+            sandbox_enabled,
+            workspace: spawn_workspace.clone(),
+            extra_writable: self.config.sandbox_extra_writable.clone(),
+            denied_read_paths: self.config.sandbox_denied_read_paths.clone(),
+            environment_blocklist: self.config.sandbox_environment_blocklist.clone(),
+            effective_temp_dir: effective_temp_dir.clone(),
+            allow_network: self.config.sandbox_network,
+            resource_limits: self.config.sandbox_resource_limits,
+            rules: self.config.sandbox_delegated_executables.clone(),
+        };
         let launch_policy = if sandbox_enabled {
             // 统一写域模型：按需调用优先采用本次宿主权威会话工作区；
             // 无调用上下文和常驻进程继续使用连接配置中的固定工作区，最后
             // 才回退存储根。敏感清单读写双禁，其余目录只读。
-            let workspace =
-                sandbox_workspace_for_spawn(&self.config, sandbox_workspace, &storage_data_dir);
-            let mut policy = crate::launch_policy::LaunchPolicy::workspace_write(workspace);
+            let mut policy =
+                crate::launch_policy::LaunchPolicy::workspace_write(spawn_workspace.clone());
             policy.extra_writable = self.config.sandbox_extra_writable.clone();
             // 存储根按插件 ID 收拢写域：只有 data/<id>、插件安装目录 data/、
             // media、tmp 可写；根目录、logs 与其他插件数据只读（见
@@ -874,6 +891,16 @@ impl StdioSidecarConnection {
                 self.config.instance_role(),
             )
             .env(PROCESS_GROUP_ENV, "1");
+        // 仅在沙箱启用且宿主策略表为当前已验签插件授予委托规则时注入桥接标记；
+        // 其余场景显式移除，避免继承外部残留环境。
+        if delegated_context.bridge_enabled() {
+            command.env(
+                tiangong_plugin_sidecar::env::HOST_SUBPROCESS_BRIDGE_ENV,
+                "1",
+            );
+        } else {
+            command.env_remove(tiangong_plugin_sidecar::env::HOST_SUBPROCESS_BRIDGE_ENV);
+        }
         // 注入本机 server 连接信息（scheduler/subagent 等需回调 host 的 sidecar 使用；
         // 与 TCP 版 spawn 保持一致，endpoint 变化时由重启机制换代）。
         if let Some(url) = self.config.server_url.as_deref() {
@@ -972,7 +999,13 @@ impl StdioSidecarConnection {
         let pending: Arc<Mutex<HashMap<String, PendingWaiter>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let child = Arc::new(Mutex::new(child));
+        let stdin = Arc::new(Mutex::new(stdin));
         let closed = Arc::new(AtomicBool::new(false));
+        let delegated = Arc::new(delegated::DelegatedSubprocessManager::new(
+            delegated_context,
+            Arc::clone(&stdin),
+            Arc::clone(&closed),
+        ));
         spawn_stdio_reader(
             self.config.plugin_id.clone(),
             stdout,
@@ -980,11 +1013,13 @@ impl StdioSidecarConnection {
             Arc::clone(&child),
             Arc::clone(&closed),
             Arc::clone(&self.config.events),
+            Arc::clone(&delegated),
         );
         Ok(StdioProcess {
             child,
-            stdin: Mutex::new(stdin),
+            stdin,
             pending,
+            delegated,
             token,
             authenticated: AtomicBool::new(false),
             readiness: Mutex::new(None),
@@ -1330,6 +1365,7 @@ fn spawn_stdio_reader(
     child: Arc<Mutex<Child>>,
     closed: Arc<AtomicBool>,
     events: Arc<dyn crate::sidecar::SidecarEvents>,
+    delegated: Arc<delegated::DelegatedSubprocessManager>,
 ) {
     std::thread::Builder::new()
         .name(format!("plugin-sidecar-stdio-reader-{plugin_id}"))
@@ -1396,7 +1432,24 @@ fn spawn_stdio_reader(
                     IpcFrame::Error { message } => {
                         fail_all_pending(&pending, format!("stdio sidecar 错误: {message}"));
                     }
-                    IpcFrame::Auth(_) | IpcFrame::Request(_) | IpcFrame::Cancel { .. } => {
+                    IpcFrame::HostSubprocessSpawn(request) => {
+                        delegated.handle_spawn(request);
+                    }
+                    IpcFrame::HostSubprocessInput { spawn_id, data } => {
+                        delegated.handle_input(&spawn_id, &data);
+                    }
+                    IpcFrame::HostSubprocessCloseInput { spawn_id } => {
+                        delegated.handle_close_input(&spawn_id);
+                    }
+                    IpcFrame::HostSubprocessKill { spawn_id } => {
+                        delegated.handle_kill(&spawn_id);
+                    }
+                    IpcFrame::Auth(_)
+                    | IpcFrame::Request(_)
+                    | IpcFrame::Cancel { .. }
+                    | IpcFrame::HostSubprocessSpawned { .. }
+                    | IpcFrame::HostSubprocessOutput { .. }
+                    | IpcFrame::HostSubprocessExited { .. } => {
                         tracing::warn!(
                             plugin_id = %plugin_id,
                             "stdio sidecar 发送了非预期的帧类型"
@@ -1405,6 +1458,7 @@ fn spawn_stdio_reader(
                 }
             }
             closed.store(true, Ordering::Release);
+            delegated.terminate_all();
             fail_all_pending(&pending, "stdio sidecar 已关闭".to_string());
             // 自行退出的常驻 sidecar（如最后一个 PTY 会话关闭后的
             // terminal）必须由宿主回收。轮询时不长期持有 child 锁，保证

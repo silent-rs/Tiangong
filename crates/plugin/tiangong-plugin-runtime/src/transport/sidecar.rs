@@ -302,6 +302,8 @@ pub struct SidecarConfig {
     pub sandbox_ensured_writable: Vec<PathBuf>,
     /// 宿主授予的沙箱特殊能力；原样写入 Launcher 策略。
     pub sandbox_capabilities: std::collections::BTreeSet<String>,
+    /// 宿主授权本 sidecar 可委托宿主在独立沙箱路径启动的外部已签名程序规则。
+    pub sandbox_delegated_executables: Vec<crate::host_policy::DelegatedExecutablePolicy>,
     pub start_timeout: Duration,
     pub request_timeout: Duration,
     /// 本机 server 的 HTTP 地址（供需要回调 host 的 sidecar 使用，如 scheduler）。
@@ -378,6 +380,7 @@ impl SidecarConfig {
             sandbox_user_cache_write: false,
             sandbox_ensured_writable: Vec::new(),
             sandbox_capabilities: std::collections::BTreeSet::new(),
+            sandbox_delegated_executables: Vec::new(),
             start_timeout: DEFAULT_START_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             server_url: None,
@@ -443,6 +446,15 @@ impl SidecarConfig {
         capabilities: std::collections::BTreeSet<String>,
     ) -> Self {
         self.sandbox_capabilities = capabilities;
+        self
+    }
+
+    /// 设置宿主授权的外部已签名程序独立委托启动规则。
+    pub fn with_sandbox_delegated_executables(
+        mut self,
+        rules: Vec<crate::host_policy::DelegatedExecutablePolicy>,
+    ) -> Self {
+        self.sandbox_delegated_executables = rules;
         self
     }
 

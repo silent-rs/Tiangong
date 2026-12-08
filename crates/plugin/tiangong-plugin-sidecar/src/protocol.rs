@@ -2,6 +2,7 @@
 //!
 //! 这里只定义传输、请求信封和运行状态，不包含任何具体插件的业务类型。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -208,6 +209,42 @@ pub struct IpcAuth {
     pub token: String,
 }
 
+/// 宿主委托子进程的输出流类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubprocessStream {
+    Stdout,
+    Stderr,
+}
+
+/// 宿主委托子进程启动请求（sidecar → host）。
+///
+/// sidecar 只提供候选可执行文件绝对路径与运行参数；目标是否允许在独立
+/// 沙箱路径启动、授予哪些系统能力完全由宿主权威策略与签名校验决定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSubprocessSpawn {
+    pub spawn_id: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// 宿主委托子进程启动应答状态（host → sidecar）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostSubprocessSpawnStatus {
+    /// 目标已通过宿主校验并在独立沙箱内启动，后续经同 `spawn_id` 帧收发 I/O。
+    Spawned,
+    /// 未命中宿主授权策略或签名/参数校验未通过：sidecar 应沿用默认沙箱路径。
+    Rejected { reason: String },
+    /// 目标已通过授权校验，但独立沙箱启动失败（fail-closed，不得静默降级）。
+    Error { message: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcFrame {
@@ -229,6 +266,38 @@ pub enum IpcFrame {
     Response(IpcResponse),
     Error {
         message: String,
+    },
+    /// sidecar 请求宿主在独立沙箱路径启动经校验的外部子进程。
+    HostSubprocessSpawn(HostSubprocessSpawn),
+    /// 宿主对委托子进程启动请求的应答。
+    HostSubprocessSpawned {
+        spawn_id: String,
+        status: HostSubprocessSpawnStatus,
+    },
+    /// sidecar 向宿主委托子进程 stdin 写入原始字节（Base64 编码）。
+    HostSubprocessInput {
+        spawn_id: String,
+        data: String,
+    },
+    /// sidecar 关闭宿主委托子进程的 stdin。
+    HostSubprocessCloseInput {
+        spawn_id: String,
+    },
+    /// sidecar 请求宿主终止委托子进程树。
+    HostSubprocessKill {
+        spawn_id: String,
+    },
+    /// 宿主转发委托子进程的 stdout/stderr 原始字节（Base64 编码）。
+    HostSubprocessOutput {
+        spawn_id: String,
+        stream: SubprocessStream,
+        data: String,
+    },
+    /// 宿主通知委托子进程已退出（stdout/stderr 帧已全部发送完毕）。
+    HostSubprocessExited {
+        spawn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
 }
 

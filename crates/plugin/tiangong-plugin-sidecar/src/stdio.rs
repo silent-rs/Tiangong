@@ -64,6 +64,9 @@ where
     let service_name =
         std::env::var("TIANGONG_PLUGIN_ID").unwrap_or_else(|_| "sidecar".to_string());
     start_host_process_monitor()?;
+    // 在 service_factory 之前注册出站通道，确保首启后台预热任务立即可见桥接；
+    // 真正写出待 Auth 帧校验通过后再启动，保持首帧 Auth 协议顺序不变。
+    let mut host_subprocess_outbound = Some(crate::host_subprocess::init_bridge());
     let service_obj = service_factory()?;
     tracing::info!(service = %service_name, "stdio sidecar 开始服务");
 
@@ -110,6 +113,7 @@ where
             .context("读取 stdio 帧失败")?;
         if bytes == 0 {
             tracing::info!(service = %service_name, "stdin 已关闭（宿主退出），stdio sidecar 退出");
+            crate::host_subprocess::fail_all_pending();
             terminate_owned_process_group();
             // EOF 是进程级关闭，不只是结束异步主循环。返回到 Tokio runtime
             // 会等待无法取消的 spawn_blocking 任务，文件 IO 卡住时可能永不退出。
@@ -133,6 +137,16 @@ where
                     bail!("stdio sidecar 认证失败");
                 }
                 authenticated = true;
+                if let Some(mut outbound_rx) = host_subprocess_outbound.take() {
+                    let writer = Arc::clone(&writer);
+                    tokio::spawn(async move {
+                        while let Some(frame) = outbound_rx.recv().await {
+                            if write_frame(&writer, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
             }
             IpcFrame::Request(request) => {
                 if !authenticated {
@@ -235,6 +249,22 @@ where
                 if let Err(error) = respond(&writer, request_id, response).await {
                     tracing::warn!(service = %service_name, %error, "stdio 取消响应失败");
                 }
+            }
+            IpcFrame::HostSubprocessSpawned { spawn_id, status } if authenticated => {
+                crate::host_subprocess::handle_spawned(&spawn_id, status);
+            }
+            IpcFrame::HostSubprocessOutput {
+                spawn_id,
+                stream,
+                data,
+            } if authenticated => {
+                crate::host_subprocess::handle_output(&spawn_id, stream, &data);
+            }
+            IpcFrame::HostSubprocessExited {
+                spawn_id,
+                exit_code,
+            } if authenticated => {
+                crate::host_subprocess::handle_exited(&spawn_id, exit_code);
             }
             other => {
                 tracing::warn!(service = %service_name, frame = ?other, "stdio 收到非预期帧");
