@@ -19,6 +19,8 @@ pub const CAPABILITY_AUDIO_INPUT: &str = "audio_input";
 pub const CAPABILITY_BROWSER_RUNTIME: &str = "browser_runtime";
 /// 进程表查询服务（macOS sysmond）：沙箱内 `pgrep` / `pkill` 可用。
 pub const CAPABILITY_PROCESS_INSPECTION: &str = "process_inspection";
+/// Metal GPU 与着色器编译服务（macOS IOKit 与 `com.apple.MTLCompilerService`）。
+pub const CAPABILITY_METAL: &str = "metal";
 /// 按目录授权：策略携带只读根，Windows 上翻译为只读 ACE，宿主据此保持
 /// AppContainer 默认全禁、只对需要的目录授权。
 pub const CAPABILITY_PATH_AUTHORIZATION: &str = "path_authorization";

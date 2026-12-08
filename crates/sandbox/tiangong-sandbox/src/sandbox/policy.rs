@@ -40,6 +40,9 @@ pub enum SandboxCapability {
     /// 进程表查询服务（macOS `com.apple.sysmond`）：`pgrep` / `pkill` 经
     /// libsysmon 向它查询进程列表。只读进程信息，不扩大信号或文件权限。
     ProcessInspection,
+    /// Metal GPU 与着色器编译服务：macOS 上放行 IOKit 与
+    /// `com.apple.MTLCompilerService` 的 mach 查询。
+    Metal,
     /// 按目录授权：策略携带 `readable_roots`，Windows 上翻译为只读 ACE，
     /// 宿主据此保持 AppContainer 默认全禁、只对需要的目录授权。macOS 与
     /// Linux 读侧默认放行，该字段不产生规则。
@@ -48,11 +51,12 @@ pub enum SandboxCapability {
 
 impl SandboxCapability {
     /// 全部已定义能力。
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::CredentialServices,
         Self::AudioInput,
         Self::BrowserRuntime,
         Self::ProcessInspection,
+        Self::Metal,
         Self::PathAuthorization,
     ];
 
@@ -63,6 +67,7 @@ impl SandboxCapability {
             Self::AudioInput => "audio_input",
             Self::BrowserRuntime => "browser_runtime",
             Self::ProcessInspection => "process_inspection",
+            Self::Metal => "metal",
             Self::PathAuthorization => "path_authorization",
         }
     }
@@ -78,7 +83,8 @@ impl SandboxCapability {
             Self::CredentialServices
             | Self::AudioInput
             | Self::BrowserRuntime
-            | Self::ProcessInspection => true,
+            | Self::ProcessInspection
+            | Self::Metal => true,
             // 按目录授权的 Windows 后端尚未实现：实现并经自检之前不对外上报
             // 支持，宿主因此不会切换到新清单（fail-closed）。
             Self::PathAuthorization => false,

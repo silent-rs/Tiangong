@@ -160,18 +160,22 @@ fn compile_profile_explicit_categories(
     sbpl.push_str("(allow pseudo-tty)\n");
     sbpl.push_str("(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n");
     sbpl.push_str("(allow file-read* file-write* file-ioctl (regex \"^/dev/tty[^\\\\.]\"))\n");
-    if policy.has(SandboxCapability::BrowserRuntime) {
-        // 无头 Chrome 启动最小集合（#695，macOS 27.0.1 实测）：缺 IOKit 时
-        // IONotificationPortGetRunLoopSource 拿到空值直接 SIGSEGV。POSIX
-        // 共享内存/信号量经实测非必需（dump-dom 与 HyperFrames 渲染均通过），
-        // 不放行。mach 注册/查询见服务规则段。旧系统未提及类别默认放行，无需此段。
-        sbpl.push_str(BROWSER_RUNTIME_EXPLICIT_RULES);
+    if policy.has(SandboxCapability::BrowserRuntime) || policy.has(SandboxCapability::Metal) {
+        // 显式类别语义下未提及类别默认拒绝，访问 IOKit 必须显式放行：
+        // - 无头 Chrome 启动最小集合（#695，macOS 27.0.1 实测）：缺 IOKit 时
+        //   IONotificationPortGetRunLoopSource 拿到空值直接 SIGSEGV；POSIX
+        //   共享内存/信号量经实测非必需（dump-dom 与 HyperFrames 渲染均通过），
+        //   不放行。mach 注册/查询见服务规则段；
+        // - Metal：访问 GPU 驱动（AGXDeviceUserClient / IOAccelerator 等）
+        //   同样需要 IOKit，使 Metal 能力可独立于 BrowserRuntime 生效。
+        // 旧系统未提及类别默认放行，无需此段。
+        sbpl.push_str(IOKIT_EXPLICIT_RULES);
     }
     sbpl
 }
 
-/// 无头浏览器在显式类别语义下额外需要的非 mach 规则。
-const BROWSER_RUNTIME_EXPLICIT_RULES: &str = "(allow iokit-open)\n(allow iokit-get-properties)\n";
+/// 无头浏览器与 Metal 在显式类别语义下共同需要的 IOKit 规则。
+const IOKIT_EXPLICIT_RULES: &str = "(allow iokit-open)\n(allow iokit-get-properties)\n";
 
 /// 无头浏览器的 mach 规则：Chromium 主进程向 bootstrap 注册
 /// `org.chromium.Chromium.MachPortRendezvousServer.<pid>`，子进程需查询它；
@@ -179,6 +183,10 @@ const BROWSER_RUNTIME_EXPLICIT_RULES: &str = "(allow iokit-open)\n(allow iokit-g
 const BROWSER_RUNTIME_MACH_RULES: &str = r##"(allow mach-register (global-name-regex #"^org\.chromium\."))
 (allow mach-lookup (global-name-regex #"^org\.chromium\."))
 "##;
+
+/// Metal 着色器编译服务的 mach 规则：GPU 计算与渲染编译着色器时经 XPC 查询。
+const METAL_MACH_RULES: &str =
+    "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))\n";
 
 /// darwin < 25（后匹配生效 + 未提及默认放行）：保持既有规则顺序——
 /// 全局放行/拒绝在前，定点规则在后靠覆盖生效（Codex 验证过的顺序）。
@@ -212,8 +220,9 @@ fn compile_profile_legacy(policy: &SandboxPolicy, writable: &[std::path::PathBuf
     sbpl
 }
 /// 证书验证随网络授权开放；Keychain 与用户身份解析只随凭据授权开放；
-/// CoreAudio 输入只随音频授权开放；`org.chromium.*` 只随浏览器运行授权开放。
-/// 两组均限制到精确服务名，不允许任意系统服务查询。
+/// CoreAudio 输入只随音频授权开放；`org.chromium.*` 只随浏览器运行授权开放；
+/// `com.apple.sysmond` 只随进程查看授权开放；`com.apple.MTLCompilerService`
+/// 只随 Metal 授权开放。各项均限制到精确服务名或受控前缀，不允许任意系统服务查询。
 fn append_system_service_rules(sbpl: &mut String, policy: &SandboxPolicy) {
     if policy.allow_network {
         // 与系统 system.sb 的证书验证服务一致，覆盖系统及当前用户的 trustd。
@@ -249,6 +258,10 @@ fn append_system_service_rules(sbpl: &mut String, policy: &SandboxPolicy) {
         // pgrep/pkill 经 libsysmon 查询进程表（#677）。ps/top 是 setuid
         // 程序，Seatbelt 禁止沙箱进程执行 setuid，无法靠规则放行。
         sbpl.push_str("(allow mach-lookup (global-name \"com.apple.sysmond\"))\n");
+    }
+    if policy.has(SandboxCapability::Metal) {
+        // Metal 着色器编译服务：必须位于兜底 (deny mach-lookup) 之前才生效。
+        sbpl.push_str(METAL_MACH_RULES);
     }
     // 显式拒绝名单之外的服务，也约束未提及类别默认放行的旧系统。
     sbpl.push_str("(deny mach-lookup)\n");
@@ -346,6 +359,7 @@ mod tests {
                 assert!(sbpl.contains("(deny file-write* (subpath \"/tmp/ws/protected\"))"));
                 assert!(sbpl.contains("/tmp/home/.ssh"));
                 assert!(!sbpl.contains("com.apple.SecurityServer"));
+                assert!(!sbpl.contains("com.apple.MTLCompilerService"));
                 // 实测非必需的共享内存类别不放行。
                 assert!(!sbpl.contains("ipc-posix"));
             }
@@ -361,8 +375,75 @@ mod tests {
         base.set_capability(SandboxCapability::BrowserRuntime, true);
         let with = compile_profile_explicit_categories(&base, &base.writable_roots());
         let mut stripped = with.replace(BROWSER_RUNTIME_MACH_RULES, "");
-        stripped = stripped.replace(BROWSER_RUNTIME_EXPLICIT_RULES, "");
+        stripped = stripped.replace(IOKIT_EXPLICIT_RULES, "");
         assert_eq!(stripped, without);
+    }
+
+    #[test]
+    fn metal_rules_follow_explicit_authorization() {
+        let mach_rule = "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))";
+        let explicit_rules = ["(allow iokit-open)", "(allow iokit-get-properties)"];
+        for metal in [false, true] {
+            let mut policy = SandboxPolicy::workspace_write("/tmp/ws");
+            policy.protected_paths = vec!["/tmp/ws/protected".into()];
+            policy.denied_read_paths = vec!["/tmp/home/.ssh".into()];
+            policy.set_capability(SandboxCapability::Metal, metal);
+            let explicit = compile_profile_explicit_categories(&policy, &policy.writable_roots());
+            let legacy = compile_profile_legacy(&policy, &policy.writable_roots());
+            for sbpl in [&explicit, &legacy] {
+                let deny = sbpl.find("(deny mach-lookup)").expect("兜底拒绝必须保留");
+                assert_eq!(
+                    sbpl.contains(mach_rule),
+                    metal,
+                    "MTLCompilerService 必须只随 Metal 授权开放"
+                );
+                if metal {
+                    assert!(
+                        sbpl.find(mach_rule).unwrap() < deny,
+                        "{mach_rule} 必须位于兜底拒绝之前"
+                    );
+                }
+                // 不得放行全部 mach 服务、com.apple.* 通配或其它独立能力规则。
+                assert!(!sbpl.contains("(allow mach-lookup)\n"));
+                assert!(!sbpl.contains("(allow mach-register)\n"));
+                assert!(!sbpl.contains("global-name-regex #\"^com\\.apple"));
+                assert!(!sbpl.contains("org.chromium."));
+                assert!(!sbpl.contains("com.apple.SecurityServer"));
+                assert!(!sbpl.contains("ipc-posix"));
+                // 写保护与禁读规则不随授权变化。
+                assert!(sbpl.contains("(deny file-write* (subpath \"/tmp/ws/protected\"))"));
+                assert!(sbpl.contains("/tmp/home/.ssh"));
+            }
+            for rule in explicit_rules {
+                assert_eq!(explicit.contains(rule), metal, "{rule} 必须独立授权");
+                // 旧系统未提及类别默认放行，不额外写入。
+                assert!(!legacy.contains(rule));
+            }
+        }
+        // 授权前后除新增规则外 profile 完全一致。
+        let mut base = SandboxPolicy::workspace_write("/tmp/ws");
+        let without = compile_profile_explicit_categories(&base, &base.writable_roots());
+        base.set_capability(SandboxCapability::Metal, true);
+        let with = compile_profile_explicit_categories(&base, &base.writable_roots());
+        let mut stripped = with.replace(METAL_MACH_RULES, "");
+        stripped = stripped.replace(IOKIT_EXPLICIT_RULES, "");
+        assert_eq!(stripped, without);
+
+        // 与 BrowserRuntime 同时授予时，IOKit 规则不重复写入且两者的 mach 规则均在兜底之前。
+        base.set_capability(SandboxCapability::BrowserRuntime, true);
+        let combined = compile_profile_explicit_categories(&base, &base.writable_roots());
+        let deny = combined
+            .find("(deny mach-lookup)")
+            .expect("兜底拒绝必须保留");
+        assert!(combined.find(mach_rule).unwrap() < deny);
+        assert!(combined.find(BROWSER_RUNTIME_MACH_RULES).unwrap() < deny);
+        for rule in explicit_rules {
+            assert_eq!(
+                combined.matches(rule).count(),
+                1,
+                "{rule} 在同时授予 BrowserRuntime 与 Metal 时不得重复"
+            );
+        }
     }
 
     #[test]
@@ -518,19 +599,22 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let mut policy = SandboxPolicy::workspace_write(workspace.path());
         for browser in [false, true] {
-            policy.set_capability(SandboxCapability::BrowserRuntime, browser);
-            let profile = compile_profile(&policy);
-            let output = std::process::Command::new(SEATBELT_BIN)
-                .arg("-p")
-                .arg(profile)
-                .arg("/usr/bin/true")
-                .output()
-                .expect("执行 sandbox-exec 策略解析检查失败");
-            assert!(
-                output.status.success(),
-                "生成的 Seatbelt 策略无法解析（browser={browser}）：{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            for metal in [false, true] {
+                policy.set_capability(SandboxCapability::BrowserRuntime, browser);
+                policy.set_capability(SandboxCapability::Metal, metal);
+                let profile = compile_profile(&policy);
+                let output = std::process::Command::new(SEATBELT_BIN)
+                    .arg("-p")
+                    .arg(profile)
+                    .arg("/usr/bin/true")
+                    .output()
+                    .expect("执行 sandbox-exec 策略解析检查失败");
+                assert!(
+                    output.status.success(),
+                    "生成的 Seatbelt 策略无法解析（browser={browser}, metal={metal}）：{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
     }
 

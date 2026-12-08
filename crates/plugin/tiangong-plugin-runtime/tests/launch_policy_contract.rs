@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use tiangong_plugin_runtime::launch_policy::{
     CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_CREDENTIAL_SERVICES,
-    CAPABILITY_PATH_AUTHORIZATION, CAPABILITY_PROCESS_INSPECTION, LaunchMode, LaunchPolicy,
-    ResourceLimits,
+    CAPABILITY_METAL, CAPABILITY_PATH_AUTHORIZATION, CAPABILITY_PROCESS_INSPECTION, LaunchMode,
+    LaunchPolicy, ResourceLimits,
 };
 use tiangong_sandbox::{SandboxCapability, SandboxMode, SandboxPolicy, SandboxResourceLimits};
 
@@ -99,6 +99,7 @@ fn capability_names_are_known_to_launcher() {
             CAPABILITY_PROCESS_INSPECTION,
             SandboxCapability::ProcessInspection,
         ),
+        (CAPABILITY_METAL, SandboxCapability::Metal),
         (
             CAPABILITY_PATH_AUTHORIZATION,
             SandboxCapability::PathAuthorization,
@@ -168,10 +169,11 @@ fn seatbelt_profile_is_identical_for_every_capability_combination() {
         CAPABILITY_AUDIO_INPUT,
         CAPABILITY_BROWSER_RUNTIME,
         CAPABILITY_PROCESS_INSPECTION,
+        CAPABILITY_METAL,
     ];
-    for mask in 0u8..32 {
+    for mask in 0u8..64 {
         let mut host = full_host_policy();
-        host.allow_network = mask & 16 == 0;
+        host.allow_network = mask & 32 == 0;
         let mut direct = to_launcher(&full_host_policy());
         direct.allow_network = host.allow_network;
         for (bit, name) in names.iter().enumerate() {
