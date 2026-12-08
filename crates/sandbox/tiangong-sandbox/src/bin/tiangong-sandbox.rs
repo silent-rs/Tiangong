@@ -409,6 +409,7 @@ fn inline_policy(args: RunArgs) -> Result<tiangong_sandbox::SandboxPolicy> {
         },
         workspace,
         extra_writable,
+        scoped_writable: Vec::new(),
         readable_roots,
         protected_paths,
         denied_read_paths,
@@ -416,6 +417,7 @@ fn inline_policy(args: RunArgs) -> Result<tiangong_sandbox::SandboxPolicy> {
         // 特殊能力由宿主经策略文件显式授予；通用 CLI 保持默认拒绝
         // （fail-closed）。
         capabilities: Default::default(),
+        macos: Default::default(),
         resource_limits,
     })
 }
@@ -730,6 +732,9 @@ fn validate_policy_paths(request: &LaunchRequest) -> Result<()> {
             bail!("策略路径包含控制字符，拒绝执行: {text:?}");
         }
     }
+    policy
+        .validate_primitives()
+        .map_err(|reason| anyhow::anyhow!("结构化策略原语非法，拒绝执行: {reason}"))?;
     Ok(())
 }
 

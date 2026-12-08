@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 
 /// 凭据服务（macOS Keychain、OpenDirectory）：Git/SSH/GitHub CLI 解析用户身份与读取凭据。
 pub const CAPABILITY_CREDENTIAL_SERVICES: &str = "credential_services";
+/// 结构化策略原语支持标记（`scoped_writable` 与 `macos` 原语字段）。
+/// 宿主在下发结构化原语时同步声明本能力，防止旧版 Launcher（≤ v0.18）静默忽略新字段。
+pub const CAPABILITY_POLICY_PRIMITIVES: &str = "policy_primitives";
 /// 系统音频输入（CoreAudio HAL 与麦克风数据）。
 pub const CAPABILITY_AUDIO_INPUT: &str = "audio_input";
 /// 沙箱内运行无头浏览器（Chrome/Chromium）。
@@ -54,6 +57,57 @@ impl Default for ResourceLimits {
     }
 }
 
+/// 受限目录写入规则（与 Launcher `tiangong_sandbox::ScopedWritableRule` 一一对应）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ScopedWritableRule {
+    /// 目标目录绝对路径。
+    pub root: PathBuf,
+    /// 是否允许匹配子目录内文件；`false` 表示仅限直接子项。
+    #[serde(default)]
+    pub recursive: bool,
+    /// 允许写入的文件名简单通配模式列表（支持 `*` / `?`，不含路径分隔符）。
+    pub filename_globs: Vec<String>,
+}
+
+/// macOS Seatbelt 结构化内核/系统服务原语（与 Launcher `tiangong_sandbox::MacOsSandboxRules` 一一对应）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MacOsSandboxRules {
+    /// 精确放行的 `mach-lookup` 全局服务名（允许任意合法 `com.apple.*` 等系统服务名）。
+    #[serde(default)]
+    pub mach_lookup_services: BTreeSet<String>,
+    /// 按前缀放行的 `mach-lookup` 全局服务前缀（须非空且含 `.` 分隔）。
+    #[serde(default)]
+    pub mach_lookup_prefixes: BTreeSet<String>,
+    /// 按前缀放行的 `mach-register` 全局服务前缀（须非空且含 `.` 分隔）。
+    #[serde(default)]
+    pub mach_register_prefixes: BTreeSet<String>,
+    /// 精确放行的 POSIX 共享内存名称。
+    #[serde(default)]
+    pub posix_shm_names: BTreeSet<String>,
+    /// 放行 IOKit（`iokit-open` / `iokit-get-properties`）。
+    #[serde(default)]
+    pub allow_iokit: bool,
+    /// 放行麦克风设备访问（`device-microphone`）。
+    #[serde(default)]
+    pub allow_microphone: bool,
+    /// 放行摄像头设备访问（`device-camera`）。
+    #[serde(default)]
+    pub allow_camera: bool,
+}
+
+impl MacOsSandboxRules {
+    /// 是否未声明任何 macOS 结构化原语规则。
+    pub fn is_empty(&self) -> bool {
+        self.mach_lookup_services.is_empty()
+            && self.mach_lookup_prefixes.is_empty()
+            && self.mach_register_prefixes.is_empty()
+            && self.posix_shm_names.is_empty()
+            && !self.allow_iokit
+            && !self.allow_microphone
+            && !self.allow_camera
+    }
+}
+
 /// 交给 Launcher 的沙箱策略。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchPolicy {
@@ -63,6 +117,9 @@ pub struct LaunchPolicy {
     /// 额外可写根。
     #[serde(default)]
     pub extra_writable: Vec<PathBuf>,
+    /// 受限目录写入规则（按目录与文件名简单通配精细收窄写权限）。
+    #[serde(default)]
+    pub scoped_writable: Vec<ScopedWritableRule>,
     /// 只读根：Windows 上授予读与执行权限；其余平台读侧默认放行，不产生规则。
     #[serde(default)]
     pub readable_roots: Vec<PathBuf>,
@@ -78,6 +135,9 @@ pub struct LaunchPolicy {
     /// 宿主授予的特殊能力名（见 `CAPABILITY_*`）。
     #[serde(default)]
     pub capabilities: BTreeSet<String>,
+    /// macOS Seatbelt 结构化内核/系统服务原语（非 macOS 平台忽略）。
+    #[serde(default)]
+    pub macos: MacOsSandboxRules,
     /// 资源上限。
     #[serde(default)]
     pub resource_limits: ResourceLimits,
@@ -90,11 +150,13 @@ impl LaunchPolicy {
             mode: LaunchMode::WorkspaceWrite,
             workspace: workspace.into(),
             extra_writable: Vec::new(),
+            scoped_writable: Vec::new(),
             readable_roots: Vec::new(),
             protected_paths: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_network: false,
             capabilities: BTreeSet::new(),
+            macos: MacOsSandboxRules::default(),
             resource_limits: ResourceLimits::default(),
         }
     }

@@ -5,10 +5,13 @@
 //! 运行时实测判定（版本号不可靠）：新系统显式放行基础能力并以细分读
 //! 类别保护敏感路径，旧系统保持既有的通配规则。
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::policy::{SandboxCapability, SandboxPolicy};
+use super::policy::{
+    SandboxCapability, SandboxMode, SandboxPolicy, ScopedWritableRule, canonical_or_keep,
+};
 
 const SEATBELT_BIN: &str = "/usr/bin/sandbox-exec";
 
@@ -78,20 +81,19 @@ fn requires_explicit_categories() -> bool {
 
 /// 编译为 SBPL profile 文本。
 pub fn compile_profile(policy: &SandboxPolicy) -> String {
-    let writable = if policy.mode == super::policy::SandboxMode::WorkspaceWrite {
+    let writable = if policy.mode == SandboxMode::WorkspaceWrite {
         policy.writable_roots()
     } else {
         Vec::new()
     };
-    // SBPL 注入防护：路径会拼进 profile 文本，控制字符或非 UTF-8 内容可能
-    // 破坏规则结构。不安全路径编译为拒绝一切的 profile（fail-closed），
-    // 绝不放行可能被注入的规则。
+    // SBPL 注入防护：路径与结构化原语都会拼进 profile 文本，非法或含控制字符的内容
+    // 必须编译为拒绝一切的 profile（fail-closed），绝不放行可能被注入的规则。
     let paths_safe = writable
         .iter()
         .chain(policy.read_only_roots().iter())
         .chain(policy.denied_read_roots().iter())
         .all(|path| sbpl_safe_path(path));
-    if !paths_safe {
+    if !paths_safe || policy.validate_primitives().is_err() {
         return "(version 1)\n(deny default)\n".to_string();
     }
 
@@ -109,10 +111,7 @@ pub fn compile_profile(policy: &SandboxPolicy) -> String {
 ///   宿主显式授予的额外可写根最后覆盖；
 /// - 未提及类别默认拒绝：exec/fork/sysctl-read 必须显式放行（sysctl
 ///   缺失时 Rust 运行时 guard page 分配直接 EINVAL 崩溃）。
-fn compile_profile_explicit_categories(
-    policy: &SandboxPolicy,
-    writable: &[std::path::PathBuf],
-) -> String {
+fn compile_profile_explicit_categories(policy: &SandboxPolicy, writable: &[PathBuf]) -> String {
     let mut sbpl = String::new();
     sbpl.push_str("(version 1)\n");
     for path in policy.denied_read_roots() {
@@ -125,6 +124,9 @@ fn compile_profile_explicit_categories(
     sbpl.push_str("(allow file-write* (literal \"/dev/null\"))\n");
     for root in writable {
         let _ = writeln!(sbpl, "(allow file-write* (subpath \"{}\"))", escape(root));
+    }
+    if policy.mode == SandboxMode::WorkspaceWrite {
+        append_scoped_writable_rules(&mut sbpl, &policy.scoped_writable);
     }
     // 路径过滤规则按后出现者覆盖同类放行：先锁死工作区内的敏感路径。
     for path in policy.read_only_roots() {
@@ -160,7 +162,10 @@ fn compile_profile_explicit_categories(
     sbpl.push_str("(allow pseudo-tty)\n");
     sbpl.push_str("(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n");
     sbpl.push_str("(allow file-read* file-write* file-ioctl (regex \"^/dev/tty[^\\\\.]\"))\n");
-    if policy.has(SandboxCapability::BrowserRuntime) || policy.has(SandboxCapability::Metal) {
+    if policy.has(SandboxCapability::BrowserRuntime)
+        || policy.has(SandboxCapability::Metal)
+        || policy.macos.allow_iokit
+    {
         // 显式类别语义下未提及类别默认拒绝，访问 IOKit 必须显式放行：
         // - 无头 Chrome 启动最小集合（#695，macOS 27.0.1 实测）：缺 IOKit 时
         //   IONotificationPortGetRunLoopSource 拿到空值直接 SIGSEGV；POSIX
@@ -184,13 +189,20 @@ const BROWSER_RUNTIME_MACH_RULES: &str = r##"(allow mach-register (global-name-r
 (allow mach-lookup (global-name-regex #"^org\.chromium\."))
 "##;
 
+/// 系统凭据服务（Keychain 与 OpenDirectory）的 mach 规则。
+const CREDENTIAL_SERVICES_MACH_RULES: &str = "\
+(allow mach-lookup (global-name \"com.apple.SecurityServer\"))\n\
+(allow mach-lookup (global-name \"com.apple.securityd.xpc\"))\n\
+(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n\
+(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.membership\"))\n";
+
 /// Metal 着色器编译服务的 mach 规则：GPU 计算与渲染编译着色器时经 XPC 查询。
 const METAL_MACH_RULES: &str =
     "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))\n";
 
 /// darwin < 25（后匹配生效 + 未提及默认放行）：保持既有规则顺序——
 /// 全局放行/拒绝在前，定点规则在后靠覆盖生效（Codex 验证过的顺序）。
-fn compile_profile_legacy(policy: &SandboxPolicy, writable: &[std::path::PathBuf]) -> String {
+fn compile_profile_legacy(policy: &SandboxPolicy, writable: &[PathBuf]) -> String {
     let mut sbpl = String::new();
     sbpl.push_str("(version 1)\n");
     // 读全盘放行（工具链需要读系统目录、SDK、home 缓存）。
@@ -200,6 +212,9 @@ fn compile_profile_legacy(policy: &SandboxPolicy, writable: &[std::path::PathBuf
     sbpl.push_str("(allow file-write* (literal \"/dev/null\"))\n");
     for root in writable {
         let _ = writeln!(sbpl, "(allow file-write* (subpath \"{}\"))", escape(root));
+    }
+    if policy.mode == SandboxMode::WorkspaceWrite {
+        append_scoped_writable_rules(&mut sbpl, &policy.scoped_writable);
     }
     // 防篡改段：写在 allow 之后才能重新锁死（后规则覆盖先规则）。
     for path in policy.read_only_roots() {
@@ -222,22 +237,33 @@ fn compile_profile_legacy(policy: &SandboxPolicy, writable: &[std::path::PathBuf
 /// 证书验证随网络授权开放；Keychain 与用户身份解析只随凭据授权开放；
 /// CoreAudio 输入只随音频授权开放；`org.chromium.*` 只随浏览器运行授权开放；
 /// `com.apple.sysmond` 只随进程查看授权开放；`com.apple.MTLCompilerService`
-/// 只随 Metal 授权开放。各项均限制到精确服务名或受控前缀，不允许任意系统服务查询。
+/// 只随 Metal 授权开放；宿主另可通过 `policy.macos` 结构化原语补充精确服务名、
+/// 受控前缀、POSIX 共享内存与设备访问。所有规则均位于兜底 `(deny mach-lookup)` 之前。
 fn append_system_service_rules(sbpl: &mut String, policy: &SandboxPolicy) {
+    let mut seen_lookup_services: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_lookup_prefixes: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_register_prefixes: BTreeSet<&str> = BTreeSet::new();
+    let mut emitted_microphone = false;
+
     if policy.allow_network {
         // 与系统 system.sb 的证书验证服务一致，覆盖系统及当前用户的 trustd。
         sbpl.push_str(
             "(allow mach-lookup (global-name \"com.apple.trustd\"))\n\
              (allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n",
         );
+        seen_lookup_services.insert("com.apple.trustd");
+        seen_lookup_services.insert("com.apple.trustd.agent");
     }
     if policy.has(SandboxCapability::CredentialServices) {
-        sbpl.push_str(
-            "(allow mach-lookup (global-name \"com.apple.SecurityServer\"))\n\
-             (allow mach-lookup (global-name \"com.apple.securityd.xpc\"))\n\
-             (allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n\
-             (allow mach-lookup (global-name \"com.apple.system.opendirectoryd.membership\"))\n",
-        );
+        sbpl.push_str(CREDENTIAL_SERVICES_MACH_RULES);
+        for service in [
+            "com.apple.SecurityServer",
+            "com.apple.securityd.xpc",
+            "com.apple.system.opendirectoryd.libinfo",
+            "com.apple.system.opendirectoryd.membership",
+        ] {
+            seen_lookup_services.insert(service);
+        }
     }
     if policy.has(SandboxCapability::AudioInput) {
         // 实测 cpal/CoreAudio 采集默认输入设备的最小集合：缺 audiohald 无法
@@ -249,19 +275,70 @@ fn append_system_service_rules(sbpl: &mut String, policy: &SandboxPolicy) {
              (allow mach-lookup (global-name \"com.apple.audio.AudioComponentRegistrar\"))\n\
              (allow device-microphone)\n",
         );
+        seen_lookup_services.insert("com.apple.audio.audiohald");
+        seen_lookup_services.insert("com.apple.audio.AudioComponentRegistrar");
+        emitted_microphone = true;
     }
     if policy.has(SandboxCapability::BrowserRuntime) {
         // 必须位于兜底 (deny mach-lookup) 之前才生效。
         sbpl.push_str(BROWSER_RUNTIME_MACH_RULES);
+        seen_lookup_prefixes.insert("org.chromium.");
+        seen_register_prefixes.insert("org.chromium.");
     }
     if policy.has(SandboxCapability::ProcessInspection) {
         // pgrep/pkill 经 libsysmon 查询进程表（#677）。ps/top 是 setuid
         // 程序，Seatbelt 禁止沙箱进程执行 setuid，无法靠规则放行。
         sbpl.push_str("(allow mach-lookup (global-name \"com.apple.sysmond\"))\n");
+        seen_lookup_services.insert("com.apple.sysmond");
     }
     if policy.has(SandboxCapability::Metal) {
         // Metal 着色器编译服务：必须位于兜底 (deny mach-lookup) 之前才生效。
         sbpl.push_str(METAL_MACH_RULES);
+        seen_lookup_services.insert("com.apple.MTLCompilerService");
+    }
+    // 宿主结构化原语（与上述兼容能力去重，全部位于兜底拒绝之前）。
+    for service in &policy.macos.mach_lookup_services {
+        if seen_lookup_services.insert(service.as_str()) {
+            let _ = writeln!(sbpl, "(allow mach-lookup (global-name \"{service}\"))");
+        }
+    }
+    for prefix in &policy.macos.mach_register_prefixes {
+        if seen_register_prefixes.insert(prefix.as_str()) {
+            let escaped = escape_sbpl_regex_literal(prefix);
+            let _ = writeln!(
+                sbpl,
+                "(allow mach-register (global-name-regex \"^{escaped}\"))"
+            );
+        }
+    }
+    for prefix in &policy.macos.mach_lookup_prefixes {
+        if seen_lookup_prefixes.insert(prefix.as_str()) {
+            let escaped = escape_sbpl_regex_literal(prefix);
+            let _ = writeln!(
+                sbpl,
+                "(allow mach-lookup (global-name-regex \"^{escaped}\"))"
+            );
+        }
+    }
+    for shm in &policy.macos.posix_shm_names {
+        let _ = writeln!(
+            sbpl,
+            "(allow ipc-posix-shm-read-data (ipc-posix-name \"{shm}\"))"
+        );
+        let _ = writeln!(
+            sbpl,
+            "(allow ipc-posix-shm-write-data (ipc-posix-name \"{shm}\"))"
+        );
+        let _ = writeln!(
+            sbpl,
+            "(allow ipc-posix-shm-write-create (ipc-posix-name \"{shm}\"))"
+        );
+    }
+    if policy.macos.allow_microphone && !emitted_microphone {
+        sbpl.push_str("(allow device-microphone)\n");
+    }
+    if policy.macos.allow_camera {
+        sbpl.push_str("(allow device-camera)\n");
     }
     // 显式拒绝名单之外的服务，也约束未提及类别默认放行的旧系统。
     sbpl.push_str("(deny mach-lookup)\n");
@@ -278,6 +355,67 @@ fn sbpl_safe_path(path: &Path) -> bool {
 /// 构造 sandbox-exec 的 argv 前缀（不含被包装命令本身）。
 pub fn wrap_argv(policy: &SandboxPolicy) -> Vec<String> {
     vec!["-p".to_string(), compile_profile(policy)]
+}
+
+/// 编译受限目录写入规则：仅放行指定目录内匹配简单文件名通配的写入，
+/// `recursive: false` 严格限定直接子项（绝不跨子目录），且位于 `read_only_roots`
+/// 防篡改段之前，确保 `protected_paths` 始终覆盖优先。
+fn append_scoped_writable_rules(sbpl: &mut String, rules: &[ScopedWritableRule]) {
+    for rule in rules {
+        let canonical = canonical_or_keep(&rule.root);
+        let root_text = canonical.display().to_string();
+        let trimmed = root_text.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let escaped_dir = escape_sbpl_regex_literal(trimmed);
+        let depth = if rule.recursive { "(/[^/]+)*" } else { "" };
+        for glob in &rule.filename_globs {
+            let pattern = escape_glob_to_sbpl_regex(glob);
+            let _ = writeln!(
+                sbpl,
+                "(allow file-write* (regex \"^{escaped_dir}{depth}/{pattern}$\"))"
+            );
+        }
+    }
+}
+
+/// 将字面字符串按 SBPL 双引号字符串内的 POSIX ERE 规则转义，防止路径或前缀含
+/// `.`、`+`、`(` 等正则元字符或 `"`/`\` 时破坏表达式结构。
+fn escape_sbpl_regex_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\""),
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
+                out.push_str("\\\\");
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 将简单文件名通配（`*` / `?`）编译为 SBPL 双引号字符串内的单段文件名 POSIX ERE
+/// （`*` → `[^/]*`，`?` → `[^/]`，绝不跨目录边界）。
+fn escape_glob_to_sbpl_regex(glob: &str) -> String {
+    let mut out = String::with_capacity(glob.len() + 16);
+    for ch in glob.chars() {
+        match ch {
+            '*' => out.push_str("[^/]*"),
+            '?' => out.push_str("[^/]"),
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\""),
+            '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
+                out.push_str("\\\\");
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn escape(path: &Path) -> String {
@@ -461,6 +599,10 @@ mod tests {
                     assert!(!sbpl.contains("(allow mach-lookup)"));
                     assert!(!sbpl.contains("mach-lookup*"));
                     assert!(sbpl.contains("(deny mach-lookup)"));
+                    assert!(
+                        !sbpl.contains("Library/Keychains"),
+                        "仅授予 CredentialServices 不得放行任何钥匙串写路径"
+                    );
                     for service in ["com.apple.trustd", "com.apple.trustd.agent"] {
                         assert_eq!(
                             sbpl.contains(&format!(
@@ -592,6 +734,159 @@ mod tests {
     }
 
     #[test]
+    fn structured_primitives_compile_safely_and_deduplicate() {
+        let mut policy = SandboxPolicy::workspace_write("/tmp/ws");
+        policy.protected_paths = vec![
+            "/tmp/ws/protected".into(),
+            "/Users/tester.a+1/Library/Keychains/protected.keychain-db".into(),
+        ];
+        policy.denied_read_paths = vec!["/tmp/home/.ssh".into()];
+        policy.set_capability(SandboxCapability::PolicyPrimitives, true);
+        policy.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("/Users/tester.a+1/Library/Keychains"),
+            recursive: false,
+            filename_globs: vec!["*.keychain*".into(), ".fl*".into(), "lck~*".into()],
+        });
+        policy.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("/Users/tester.a+1/Library/MyApp"),
+            recursive: true,
+            filename_globs: vec!["*.plist".into()],
+        });
+        policy
+            .macos
+            .mach_lookup_services
+            .insert("com.apple.CoreAuthentication.agent".into());
+        policy
+            .macos
+            .mach_lookup_prefixes
+            .insert("com.apple.audio.".into());
+        policy
+            .macos
+            .mach_register_prefixes
+            .insert("org.example.".into());
+        policy
+            .macos
+            .posix_shm_names
+            .insert("com.apple.AppleDatabaseChanged".into());
+        policy.macos.allow_iokit = true;
+        policy.macos.allow_microphone = true;
+        policy.macos.allow_camera = true;
+
+        let expected_scoped = [
+            "(allow file-write* (regex \"^/Users/tester\\\\.a\\\\+1/Library/Keychains/[^/]*\\\\.keychain[^/]*$\"))",
+            "(allow file-write* (regex \"^/Users/tester\\\\.a\\\\+1/Library/Keychains/\\\\.fl[^/]*$\"))",
+            "(allow file-write* (regex \"^/Users/tester\\\\.a\\\\+1/Library/Keychains/lck~[^/]*$\"))",
+            "(allow file-write* (regex \"^/Users/tester\\\\.a\\\\+1/Library/MyApp(/[^/]+)*/[^/]*\\\\.plist$\"))",
+        ];
+
+        let explicit = compile_profile_explicit_categories(&policy, &policy.writable_roots());
+        let legacy = compile_profile_legacy(&policy, &policy.writable_roots());
+        for sbpl in [&explicit, &legacy] {
+            let deny_mach = sbpl.find("(deny mach-lookup)").expect("兜底拒绝必须保留");
+            for rule in expected_scoped {
+                assert!(sbpl.contains(rule), "缺少受限写入规则：{rule}");
+            }
+            assert!(
+                !sbpl.contains("(allow file-write* (subpath \"/Users/tester.a+1/Library/Keychains")
+            );
+            // 防篡改规则必须位于受限写入放行之后，保持宿主保护路径优先级最高。
+            let kc_allow = sbpl.find(expected_scoped[0]).unwrap();
+            let protected_deny = sbpl
+                .find("(deny file-write* (subpath \"/Users/tester.a+1/Library/Keychains/protected.keychain-db\"))")
+                .unwrap();
+            assert!(protected_deny > kc_allow);
+
+            for rule in [
+                "(allow mach-lookup (global-name \"com.apple.CoreAuthentication.agent\"))",
+                "(allow mach-lookup (global-name-regex \"^com\\\\.apple\\\\.audio\\\\.\"))",
+                "(allow mach-register (global-name-regex \"^org\\\\.example\\\\.\"))",
+                "(allow ipc-posix-shm-read-data (ipc-posix-name \"com.apple.AppleDatabaseChanged\"))",
+                "(allow ipc-posix-shm-write-data (ipc-posix-name \"com.apple.AppleDatabaseChanged\"))",
+                "(allow ipc-posix-shm-write-create (ipc-posix-name \"com.apple.AppleDatabaseChanged\"))",
+                "(allow device-microphone)",
+                "(allow device-camera)",
+            ] {
+                assert!(sbpl.contains(rule), "缺少原语规则：{rule}");
+                assert!(sbpl.find(rule).unwrap() < deny_mach);
+            }
+            assert!(!sbpl.contains("(allow mach-lookup)\n"));
+        }
+        assert!(explicit.contains("(allow iokit-open)"));
+        assert!(explicit.contains("(allow iokit-get-properties)"));
+        assert!(!legacy.contains("(allow iokit-open)"));
+
+        // 与兼容能力同时声明相同服务/前缀/设备时不得重复输出。
+        let mut dedup = SandboxPolicy::workspace_write("/tmp/ws");
+        dedup.set_capability(SandboxCapability::CredentialServices, true);
+        dedup.set_capability(SandboxCapability::AudioInput, true);
+        dedup.set_capability(SandboxCapability::BrowserRuntime, true);
+        dedup.set_capability(SandboxCapability::Metal, true);
+        dedup
+            .macos
+            .mach_lookup_services
+            .insert("com.apple.SecurityServer".into());
+        dedup
+            .macos
+            .mach_lookup_services
+            .insert("com.apple.MTLCompilerService".into());
+        dedup
+            .macos
+            .mach_lookup_prefixes
+            .insert("org.chromium.".into());
+        dedup
+            .macos
+            .mach_register_prefixes
+            .insert("org.chromium.".into());
+        dedup.macos.allow_iokit = true;
+        dedup.macos.allow_microphone = true;
+        let combined = compile_profile_explicit_categories(&dedup, &dedup.writable_roots());
+        for needle in [
+            "(allow mach-lookup (global-name \"com.apple.SecurityServer\"))",
+            "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))",
+            "(allow device-microphone)",
+            "(allow iokit-open)",
+            "(allow iokit-get-properties)",
+            "org\\.chromium\\.",
+        ] {
+            let expected_count = if needle == "org\\.chromium\\." { 2 } else { 1 };
+            assert_eq!(
+                combined.matches(needle).count(),
+                expected_count,
+                "{needle} 不得重复输出"
+            );
+        }
+
+        // ReadOnly 模式下即使携带 scoped_writable 也不放行任何文件写入。
+        let mut readonly = SandboxPolicy::workspace_write("/tmp/ws");
+        readonly.mode = SandboxMode::ReadOnly;
+        readonly.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("/Users/tester/Library/Keychains"),
+            recursive: false,
+            filename_globs: vec!["*.keychain*".into()],
+        });
+        assert!(!compile_profile(&readonly).contains("Library/Keychains"));
+
+        // 非法原语（如换行注入或空 glob）必须 fail-closed 为拒绝一切。
+        let mut bad_service = SandboxPolicy::workspace_write("/tmp/ws");
+        bad_service
+            .macos
+            .mach_lookup_services
+            .insert("com.apple.bad\n(allow default)".into());
+        assert_eq!(
+            compile_profile(&bad_service),
+            "(version 1)\n(deny default)\n"
+        );
+
+        let mut bad_glob = SandboxPolicy::workspace_write("/tmp/ws");
+        bad_glob.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("/Users/tester/Library/Keychains"),
+            recursive: false,
+            filename_globs: vec!["../escape".into()],
+        });
+        assert_eq!(compile_profile(&bad_glob), "(version 1)\n(deny default)\n");
+    }
+
+    #[test]
     fn generated_profile_is_accepted_by_sandbox_exec() {
         if seatbelt_probe().is_err() {
             return;
@@ -600,20 +895,50 @@ mod tests {
         let mut policy = SandboxPolicy::workspace_write(workspace.path());
         for browser in [false, true] {
             for metal in [false, true] {
-                policy.set_capability(SandboxCapability::BrowserRuntime, browser);
-                policy.set_capability(SandboxCapability::Metal, metal);
-                let profile = compile_profile(&policy);
-                let output = std::process::Command::new(SEATBELT_BIN)
-                    .arg("-p")
-                    .arg(profile)
-                    .arg("/usr/bin/true")
-                    .output()
-                    .expect("执行 sandbox-exec 策略解析检查失败");
-                assert!(
-                    output.status.success(),
-                    "生成的 Seatbelt 策略无法解析（browser={browser}, metal={metal}）：{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                for primitives in [false, true] {
+                    policy.set_capability(SandboxCapability::BrowserRuntime, browser);
+                    policy.set_capability(SandboxCapability::Metal, metal);
+                    policy.set_capability(SandboxCapability::PolicyPrimitives, primitives);
+                    if primitives {
+                        policy.scoped_writable = vec![ScopedWritableRule {
+                            root: workspace.path().join("keychains"),
+                            recursive: false,
+                            filename_globs: vec![
+                                "*.keychain*".into(),
+                                ".fl*".into(),
+                                "lck~*".into(),
+                            ],
+                        }];
+                        policy.macos = crate::sandbox::policy::MacOsSandboxRules {
+                            mach_lookup_services: ["com.apple.CoreAuthentication.agent".into()]
+                                .into_iter()
+                                .collect(),
+                            mach_lookup_prefixes: ["com.apple.audio.".into()].into_iter().collect(),
+                            mach_register_prefixes: ["org.example.".into()].into_iter().collect(),
+                            posix_shm_names: ["com.apple.AppleDatabaseChanged".into()]
+                                .into_iter()
+                                .collect(),
+                            allow_iokit: true,
+                            allow_microphone: true,
+                            allow_camera: true,
+                        };
+                    } else {
+                        policy.scoped_writable.clear();
+                        policy.macos = Default::default();
+                    }
+                    let profile = compile_profile(&policy);
+                    let output = std::process::Command::new(SEATBELT_BIN)
+                        .arg("-p")
+                        .arg(profile)
+                        .arg("/usr/bin/true")
+                        .output()
+                        .expect("执行 sandbox-exec 策略解析检查失败");
+                    assert!(
+                        output.status.success(),
+                        "生成的 Seatbelt 策略无法解析（browser={browser}, metal={metal}, primitives={primitives}）：{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
             }
         }
     }
