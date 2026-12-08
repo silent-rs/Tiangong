@@ -42,6 +42,9 @@ use crate::webview_host::types::{
     TabHistoryResult,
 };
 
+/// 读取当前页面折叠空白后的前 800 字符摘要（代理对安全，避免切碎 Emoji 产生孤立代理项）。
+const PAGE_SUMMARY_SCRIPT: &str = "(function(){try{var t=(document.body.innerText||'').replace(/\\s+/g,' ').trim();var b=window.__tiangong_bridge;if(b&&b._safeTruncate){return b._safeTruncate(t,800,'...')}var s=t.length>800?t.substring(0,800)+'...':t;return s.toWellFormed?s.toWellFormed():s}catch(e){return''}})()";
+
 /// 轮询等待页面内容变化并稳定，返回最终的 after-digest。
 ///
 /// 使用 `innerText` 总长度 + 头部 + 尾部 + 覆盖层状态组合签名做变更检测，
@@ -50,7 +53,7 @@ use crate::webview_host::types::{
 fn wait_for_content_change(manager: &BrowserManager, timeout: Duration) -> Option<String> {
     // 签名：总长度 + ':' + 前200字符 + '|' + 后200字符 + '|' + overlay文本前100字符
     // overlay 内容直接纳入签名，确保弹窗内任何文本变化都能被捕获
-    let sig_js = "(function(){try{var t=document.body.innerText||'';var n=t.length;var h=t.substring(0,200);var e=n>200?t.substring(n-200):'';var o=window.__tiangong_bridge._getTopmostOverlay();var ov=o?'1:'+(o.innerText||'').substring(0,100):'0';return n+':'+h+'|'+e+'|'+ov}catch(e){return'0:'}})()";
+    let sig_js = "(function(){try{var b=window.__tiangong_bridge;var sl=function(s,a,z){if(b&&b._safeSlice)return b._safeSlice(s,a,z);var r=s.substring(a,z);return r.toWellFormed?r.toWellFormed():r};var t=document.body.innerText||'';var n=t.length;var h=sl(t,0,200);var e=n>200?sl(t,n-200,n):'';var o=b&&b._getTopmostOverlay?b._getTopmostOverlay():null;var ov=o?'1:'+sl(o.innerText||'',0,100):'0';return n+':'+h+'|'+e+'|'+ov}catch(e){return'0:'}})()";
 
     let before_sig = manager.eval_with_result(sig_js);
 
@@ -526,9 +529,7 @@ pub async fn browser_command_handler(
                                 merged
                             }
                             _ => {
-                                let summary = manager.eval_with_result(
-                                    "(function(){try{var t=(document.body.innerText||'').replace(/\\s+/g,' ').trim();return t.length>800?t.substring(0,800)+'...':t}catch(e){return''}})()",
-                                );
+                                let summary = manager.eval_with_result(PAGE_SUMMARY_SCRIPT);
                                 match summary {
                                     Some(s) if !s.is_empty() => Some(format!(
                                         "操作完成，当前页面内容：\n{s}"
@@ -608,9 +609,7 @@ pub async fn browser_command_handler(
                                 merged
                             }
                             _ => {
-                                let summary = manager.eval_with_result(
-                                    "(function(){try{var t=(document.body.innerText||'').replace(/\\s+/g,' ').trim();return t.length>800?t.substring(0,800)+'...':t}catch(e){return''}})()",
-                                );
+                                let summary = manager.eval_with_result(PAGE_SUMMARY_SCRIPT);
                                 match summary {
                                     Some(s) if !s.is_empty() => Some(format!(
                                         "操作完成，当前页面内容：\n{s}"

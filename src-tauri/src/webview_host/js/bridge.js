@@ -15,6 +15,71 @@
     if (window.__tiangong_bridge_loaded) return;
     window.__tiangong_bridge_loaded = true;
 
+    // 保证字符串为合法 UTF-16（将孤立代理项替换为 U+FFFD），避免 macOS
+    // NSJSONSerialization 序列化失败或 Rust serde_json 拒绝孤立代理转义。
+    var _toWellFormed = function(value) {
+        if (value == null) return '';
+        var text = String(value);
+        if (typeof text.toWellFormed === 'function') {
+            return text.toWellFormed();
+        }
+        var out = '';
+        for (var i = 0; i < text.length; i++) {
+            var code = text.charCodeAt(i);
+            if (code >= 0xD800 && code <= 0xDBFF) {
+                var next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+                if (next >= 0xDC00 && next <= 0xDFFF) {
+                    out += text.charAt(i) + text.charAt(i + 1);
+                    i++;
+                } else {
+                    out += '\uFFFD';
+                }
+            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                out += '\uFFFD';
+            } else {
+                out += text.charAt(i);
+            }
+        }
+        return out;
+    };
+
+    // 代理对安全切片：边界落在 UTF-16 代理对中间时向内收缩，避免切碎 Emoji / 增补平面汉字。
+    var _safeSlice = function(value, start, end) {
+        if (value == null) return '';
+        var text = String(value);
+        var len = text.length;
+        var s = start == null ? 0 : Math.max(0, Math.min(len, Math.floor(start)));
+        var e = end == null ? len : Math.max(s, Math.min(len, Math.floor(end)));
+        if (s >= e) return '';
+        if (s > 0) {
+            var first = text.charCodeAt(s);
+            if (first >= 0xDC00 && first <= 0xDFFF) {
+                var prev = text.charCodeAt(s - 1);
+                if (prev >= 0xD800 && prev <= 0xDBFF) {
+                    s += 1;
+                }
+            }
+        }
+        if (e < len && e > s) {
+            var last = text.charCodeAt(e - 1);
+            if (last >= 0xD800 && last <= 0xDBFF) {
+                var next = text.charCodeAt(e);
+                if (next >= 0xDC00 && next <= 0xDFFF) {
+                    e -= 1;
+                }
+            }
+        }
+        if (s >= e) return '';
+        return _toWellFormed(text.substring(s, e));
+    };
+
+    var _safeTruncate = function(value, maxLen, suffix) {
+        if (value == null) return '';
+        var text = String(value);
+        if (text.length <= maxLen) return _toWellFormed(text);
+        return _safeSlice(text, 0, maxLen) + (suffix || '');
+    };
+
     // 屏蔽 Tauri IPC — 浏览器 WebView 加载外部 URL，不应暴露 Tauri API
     //
     // 策略：
@@ -102,8 +167,7 @@
             }
         };
         var _responsePreview = function(text) {
-            text = text || '';
-            return text.length > 500 ? text.substring(0, 500) : text;
+            return _safeTruncate(text || '', 500);
         };
         var _origFetch = window.fetch;
         window.fetch = function(input, init) {
@@ -248,28 +312,33 @@
             return text;
         },
 
+        _toWellFormed: _toWellFormed,
+        _safeSlice: _safeSlice,
+        _safeTruncate: _safeTruncate,
+
         // 头尾截取：限制内完整返回；超出时保留头部约 2/3、尾部约 1/3，
         // 中间以标记说明被省略区间（offset 与 pageText 一致），总长不超过 maxChars。
         _clipHeadTail: function(text, maxChars) {
+            text = String(text || '');
             var total = text.length;
-            if (total <= maxChars) return text;
+            if (total <= maxChars) return _toWellFormed(text);
             var markerFor = function(start, end) {
                 return '\n\n…[页面内容过长，已省略第 ' + start + '–' + end + ' 字（全文 ' + total
                     + ' 字）；如需查看，请调用 web_page_text 按 offset 读取或按 keyword 搜索]…\n\n';
             };
             var budget = maxChars - markerFor(total, total).length;
-            if (budget <= 0) return text.substring(0, maxChars);
+            if (budget <= 0) return _safeSlice(text, 0, maxChars);
             var headLen = Math.floor(budget * 2 / 3);
             var tailStart = total - (budget - headLen);
-            return text.substring(0, headLen) + markerFor(headLen, tailStart) + text.substring(tailStart);
+            return _safeSlice(text, 0, headLen) + markerFor(headLen, tailStart) + _safeSlice(text, tailStart, total);
         },
 
         getFullText: function(maxChars) {
             maxChars = maxChars || 12000;
             var text = this._extractFullText();
             return {
-                title: document.title,
-                url: window.location.href,
+                title: _toWellFormed(document.title),
+                url: _toWellFormed(window.location.href),
                 text: this._clipHeadTail(text, maxChars),
                 total_chars: text.length,
             };
@@ -280,7 +349,11 @@
         pageText: function(offset, maxChars, keyword) {
             var text = this._extractFullText();
             var total = text.length;
-            var base = { title: document.title, url: window.location.href, total_chars: total };
+            var base = {
+                title: _toWellFormed(document.title),
+                url: _toWellFormed(window.location.href),
+                total_chars: total,
+            };
             if (keyword) {
                 var lower = text.toLowerCase();
                 var kw = String(keyword).toLowerCase();
@@ -295,12 +368,12 @@
                     if (matches.length < 20) {
                         matches.push({
                             offset: idx,
-                            snippet: text.substring(Math.max(0, idx - ctx), Math.min(total, idx + kw.length + ctx)),
+                            snippet: _safeSlice(text, Math.max(0, idx - ctx), Math.min(total, idx + kw.length + ctx)),
                         });
                     }
                     from = idx + Math.max(kw.length, 1);
                 }
-                base.keyword = keyword;
+                base.keyword = _toWellFormed(keyword);
                 base.match_count = count;
                 base.matches = matches;
                 return base;
@@ -311,7 +384,7 @@
             base.offset = offset;
             base.end = end;
             base.has_more = end < total;
-            base.text = text.substring(offset, end);
+            base.text = _safeSlice(text, offset, end);
             return base;
         },
 
@@ -323,9 +396,9 @@
             maxLen = maxLen || 80;
             text = (text || '').replace(/\s+/g, ' ').trim();
             if (text.length > maxLen) {
-                return text.substring(0, maxLen - 1) + '…';
+                return _safeSlice(text, 0, maxLen - 1) + '…';
             }
-            return text;
+            return _toWellFormed(text);
         },
 
         _escapeCssIdent: function(value) {
@@ -992,8 +1065,7 @@
             for (var i = 0; i < els.length && result.length < 50; i++) {
                 var el = els[i];
                 if (!this._isVisible(el)) continue;
-                var text = (el.textContent || el.value || '').trim();
-                if (text.length > 80) text = text.substring(0, 80) + '...';
+                var text = _safeTruncate((el.textContent || el.value || '').trim(), 80, '...');
                 var tag = el.tagName.toLowerCase();
                 var role = el.getAttribute('role') || '';
                 var href = tag === 'a' ? (el.href || '') : '';
@@ -1662,8 +1734,7 @@
                 if (tag === 'html' || tag === 'body' || tag === 'head' || tag === 'script' || tag === 'style') continue;
                 var overlapRatio = overlap / (r.width * r.height);
                 if (overlapRatio < 0.5) continue;
-                var text = (el.textContent || '').trim();
-                if (text.length > 200) text = text.substring(0, 200) + '...';
+                var text = _safeTruncate((el.textContent || '').trim(), 200, '...');
                 // 收集关键属性
                 var attrs = {};
                 var importantAttrs = ['id', 'class', 'name', 'type', 'href', 'src', 'placeholder',
@@ -1703,8 +1774,7 @@
             var results = [];
             for (var i = 0; i < Math.min(els.length, maxResults); i++) {
                 var el = els[i];
-                var text = (el.innerText || '').trim();
-                if (text.length > 500) text = text.substring(0, 500) + '...';
+                var text = _safeTruncate((el.innerText || '').trim(), 500, '...');
                 var attrs = {};
                 var importantAttrs = ['id','class','name','type','href','src','placeholder',
                     'aria-label','role','title','alt','value','data-testid','disabled','readonly'];
@@ -1758,7 +1828,7 @@
                         candidates: all.slice(0, 5).map(function(c) {
                             return {
                                 tag: (c.tagName || '').toLowerCase(),
-                                text: (c.textContent || '').trim().substring(0, 50),
+                                text: _safeSlice((c.textContent || '').trim(), 0, 50),
                                 selector: window.__tiangong_bridge.generateSelector(c)
                             };
                         })
@@ -1938,11 +2008,11 @@
             var overlay = this._getTopmostOverlay();
             var fullText = (document.body.innerText || '').replace(/\s+/g, ' ').trim();
             return {
-                url: window.location.href,
-                title: document.title,
+                url: _toWellFormed(window.location.href),
+                title: _toWellFormed(document.title),
                 overlayOpen: !!overlay,
                 overlayText: overlay ? this._extractOverlayContent(overlay) : '',
-                mainTextTail: fullText.length > 3000 ? fullText.substring(fullText.length - 3000) : fullText
+                mainTextTail: fullText.length > 3000 ? _safeSlice(fullText, fullText.length - 3000, fullText.length) : _toWellFormed(fullText)
             };
         },
 
@@ -1951,16 +2021,16 @@
             if (!before || !after) return '';
             var changes = [];
             if (before.url !== after.url) {
-                changes.push('页面已导航到 ' + after.url);
+                changes.push('页面已导航到 ' + _toWellFormed(after.url));
             }
             if (!before.overlayOpen && after.overlayOpen) {
-                changes.push('覆盖层已出现：' + after.overlayText.substring(0, 2000));
+                changes.push('覆盖层已出现：' + _safeSlice(after.overlayText, 0, 2000));
             }
             if (before.overlayOpen && !after.overlayOpen) {
                 changes.push('覆盖层已关闭');
             }
             if (before.overlayOpen && after.overlayOpen && before.overlayText !== after.overlayText) {
-                changes.push('覆盖层内容已变化：' + after.overlayText.substring(0, 2000));
+                changes.push('覆盖层内容已变化：' + _safeSlice(after.overlayText, 0, 2000));
             }
             // 页面尾部内容变化
             if (before.mainTextTail !== after.mainTextTail && after.mainTextTail) {
@@ -1977,7 +2047,7 @@
 
         // 简单文本差异：提取 after 中新增的内容
         _textDiff: function(before, after) {
-            if (!before || !after) return after ? after.substring(0, 500) : '';
+            if (!before || !after) return after ? _safeSlice(after, 0, 500) : '';
             // 按句子/片段分割
             var beforeParts = before.split(/(?<=[。，！？；\n.!?;])|(?<=\s{2,})/);
             var afterParts = after.split(/(?<=[。，！？；\n.!?;])|(?<=\s{2,})/);
@@ -1995,7 +2065,7 @@
             }
             if (newParts.length === 0) return '';
             var result = newParts.join(' ').trim();
-            return result.length > 1000 ? result.substring(0, 1000) + '...' : result;
+            return _safeTruncate(result, 1000, '...');
         },
 
         _startMutationObserver: function() {
@@ -2151,9 +2221,10 @@
             _shortText: function(text, maxLen) {
                 var bridge = this._bridge();
                 if (bridge._shortText) return bridge._shortText(text, maxLen || 200);
+                var limit = maxLen || 200;
                 text = (text || '').replace(/\s+/g, ' ').trim();
-                if (text.length > (maxLen || 200)) return text.substring(0, (maxLen || 200) - 1) + '…';
-                return text;
+                if (text.length > limit) return _safeSlice(text, 0, limit - 1) + '…';
+                return _toWellFormed(text);
             },
 
             _isElementVisible: function(el) {
@@ -3074,9 +3145,11 @@
                 var joined = texts.join('\n').trim();
                 var cap = 40000;
                 if (joined.length > cap) {
-                    joined = joined.substring(0, cap * 2 / 3) + '\n…\n' + joined.substring(joined.length - cap / 3);
+                    var headLen = Math.floor(cap * 2 / 3);
+                    var tailStart = joined.length - Math.floor(cap / 3);
+                    return _safeSlice(joined, 0, headLen) + '\n…\n' + _safeSlice(joined, tailStart, joined.length);
                 }
-                return joined;
+                return _toWellFormed(joined);
             },
 
             // ── 用户行为监听 ──
@@ -3185,7 +3258,7 @@
             },
 
             _describeElement: function(el) {
-                var text = (el.textContent || '').trim().substring(0, 100);
+                var text = _safeSlice((el.textContent || '').trim(), 0, 100);
                 var tag = (el.tagName || '').toLowerCase();
                 var selector = '';
                 if (el.id) {
@@ -3197,10 +3270,10 @@
                 var labelEl = el.closest('[class*="form-item"]');
                 if (labelEl) {
                     var lbl = labelEl.querySelector('[class*="label"]');
-                    if (lbl) label = (lbl.textContent || '').trim();
+                    if (lbl) label = _toWellFormed((lbl.textContent || '').trim());
                 }
-                var placeholder = el.placeholder || el.getAttribute('placeholder') || '';
-                return { tag: tag, text: text, selector: selector, label: label, placeholder: placeholder };
+                var placeholder = _toWellFormed(el.placeholder || el.getAttribute('placeholder') || '');
+                return { tag: tag, text: text, selector: _toWellFormed(selector), label: label, placeholder: placeholder };
             },
 
             _describeActiveOverlay: function() {
@@ -3302,7 +3375,7 @@
             var clone = overlay.cloneNode(true);
             var interactive = clone.querySelectorAll('button, [role="button"], [class*="close"], [class*="Close"], [aria-label="Close"]');
             for (var i = 0; i < interactive.length; i++) interactive[i].remove();
-            return (clone.innerText || '').trim().substring(0, 3000);
+            return _safeSlice((clone.innerText || '').trim(), 0, 3000);
         },
     };
 

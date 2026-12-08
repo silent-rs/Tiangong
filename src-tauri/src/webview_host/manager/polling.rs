@@ -123,7 +123,7 @@ impl BrowserManager {
                         };
                         if let Some(sig) = mgr.eval_tab_with_result_timeout(
                             &active_tab_id,
-                            "(function(){try{return(document.body.innerText||'').substring(0,500).trim()}catch(e){return''}})()",
+                            "(function(){try{var t=document.body.innerText||'';var b=window.__tiangong_bridge;var s=b&&b._safeSlice?b._safeSlice(t,0,500):t.substring(0,500);return(s.toWellFormed?s.toWellFormed():s).trim()}catch(e){return''}})()",
                             POLL_EVAL_TIMEOUT,
                         ) {
                             let content_changed = {

@@ -624,4 +624,196 @@ mod webview_primitive_tests {
             _ => Ok(String::new()),
         }
     }
+
+    #[test]
+    fn bridge_scripts_never_emit_unpaired_surrogates() {
+        let node = std::env::var("TIANGONG_NODE_PATH").unwrap_or_else(|_| "node".to_string());
+        let probe = std::process::Command::new(&node).arg("--version").output();
+        if probe.is_err() || !probe.as_ref().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+
+        let harness = r#"
+const vm = require('vm');
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+function hasLoneSurrogate(str) {
+    for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            const n = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+            if (n >= 0xDC00 && n <= 0xDFFF) { i++; continue; }
+            return true;
+        }
+        if (c >= 0xDC00 && c <= 0xDFFF) return true;
+    }
+    return false;
+}
+
+function makeSandbox(bodyText, title, withNativeToWellFormed) {
+    const window = {
+        location: { href: 'https://example.com/a\uD83Db' },
+        fetch: () => Promise.resolve(),
+        XMLHttpRequest: { prototype: { open() {}, send() {} } },
+        addEventListener() {},
+        innerWidth: 1280,
+        innerHeight: 800,
+        getComputedStyle: () => ({ position: 'static', display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+    const document = {
+        title,
+        readyState: 'complete',
+        body: {
+            innerText: bodyText,
+            cloneNode: () => ({ querySelectorAll: () => [], innerText: bodyText }),
+        },
+        documentElement: { getAttribute: () => null },
+        addEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        elementFromPoint: () => null,
+    };
+    const ctx = vm.createContext({
+        window,
+        document,
+        console: { log() {}, warn() {}, error() {} },
+        Date,
+        Math,
+        Object,
+        String,
+        Number,
+        Array,
+        JSON,
+        RegExp,
+        Error,
+        setTimeout,
+        clearTimeout,
+    });
+    if (!withNativeToWellFormed) {
+        vm.runInContext('String.prototype.toWellFormed = undefined;', ctx);
+    }
+    return ctx;
+}
+
+// 1. 构造头尾截取边界恰好落在 Emoji 🚀（\uD83D\uDE80）与 CJK 扩展 B 𠀀（\uD840\uDC00）中间的文本
+const emojiText = 'a' + '🚀'.repeat(400) + 'KEYWORD' + '𠀀'.repeat(400) + '\uD83D' + 'z';
+const results = [];
+
+for (const nativeWf of [true, false]) {
+    const ctx = makeSandbox(emojiText, 'Title \uD83D Bad \uDE00 🚀', nativeWf);
+    vm.runInContext(payload.bridge, ctx);
+
+    const b = ctx.window.__tiangong_bridge;
+    // 验证 _safeSlice 在代理对高/低边界精准收缩且不破坏完整字符
+    const s1 = b._safeSlice('A🚀B', 0, 2);
+    const s2 = b._safeSlice('A🚀B', 2, 4);
+    const s3 = b._safeSlice('A🚀B', 0, 3);
+    const s4 = b._safeSlice('甲𠀀乙', 0, 2);
+    const s5 = b._safeSlice('甲𠀀乙', 2, 4);
+    if (s1 !== 'A' || s2 !== 'B' || s3 !== 'A🚀' || s4 !== '甲' || s5 !== '乙') {
+        throw new Error(`unexpected _safeSlice results: ${JSON.stringify({ s1, s2, s3, s4, s5 })}`);
+    }
+
+    // 扫描多个 maxChars 覆盖 headLen/tailStart 各种奇偶偏移
+    for (let maxChars = 120; maxChars <= 260; maxChars += 1) {
+        const ft = b.getFullText(maxChars);
+        if (hasLoneSurrogate(ft.text) || hasLoneSurrogate(ft.title) || hasLoneSurrogate(ft.url)) {
+            throw new Error(`lone surrogate in getFullText(${maxChars}) nativeWf=${nativeWf}`);
+        }
+        if (maxChars === 180 || maxChars === 181) {
+            results.push(ft);
+        }
+    }
+
+    // pageText 区间与关键词片段测试
+    for (let off = 0; off < 10; off++) {
+        const pt = b.pageText(off, 11);
+        if (hasLoneSurrogate(pt.text) || hasLoneSurrogate(pt.title)) {
+            throw new Error(`lone surrogate in pageText(${off}, 11)`);
+        }
+        results.push(pt);
+    }
+    const kwRes = b.pageText(0, 100, 'KEYWORD');
+    for (const m of kwRes.matches) {
+        if (hasLoneSurrogate(m.snippet)) {
+            throw new Error('lone surrogate in pageText keyword snippet');
+        }
+    }
+    results.push(kwRes);
+
+    // _shortText、getPageDigest、observer._summarizeAddedText
+    const shortRes = b._shortText('A' + '🚀'.repeat(50), 20);
+    if (hasLoneSurrogate(shortRes)) throw new Error('lone surrogate in _shortText');
+    const digest = b.getPageDigest();
+    if (hasLoneSurrogate(digest.mainTextTail) || hasLoneSurrogate(digest.title)) {
+        throw new Error('lone surrogate in getPageDigest');
+    }
+    const summarized = b.observer._summarizeAddedText(['a' + '🚀'.repeat(25000)]);
+    if (hasLoneSurrogate(summarized)) {
+        throw new Error('lone surrogate in _summarizeAddedText');
+    }
+    results.push({ shortRes, digest, summarizedLen: summarized.length });
+
+    // DOCUMENT_STATE_SCRIPT 与 PAGE_SNAPSHOT_SCRIPT（bridge 已加载）
+    const docState = vm.runInContext(payload.document_state, ctx);
+    const pageSnap = vm.runInContext(payload.page_snapshot, ctx);
+    for (const field of [docState.title, docState.url, pageSnap.title, pageSnap.url, pageSnap.text]) {
+        if (hasLoneSurrogate(field)) {
+            throw new Error('lone surrogate in document-state/page-snapshot');
+        }
+    }
+    results.push(docState, pageSnap);
+}
+
+// DOCUMENT_STATE_SCRIPT 与 PAGE_SNAPSHOT_SCRIPT（bridge 未加载的回退路径）
+const bareCtx = makeSandbox(emojiText, 'Bare \uD83D Title', true);
+const bareDocState = vm.runInContext(payload.document_state, bareCtx);
+const barePageSnap = vm.runInContext(payload.page_snapshot, bareCtx);
+for (const field of [bareDocState.title, bareDocState.url, barePageSnap.title, barePageSnap.url, barePageSnap.text]) {
+    if (hasLoneSurrogate(field)) {
+        throw new Error('lone surrogate in bare document-state/page-snapshot');
+    }
+}
+results.push(bareDocState, barePageSnap);
+
+process.stdout.write(JSON.stringify(results));
+"#;
+
+        let input = serde_json::json!({
+            "bridge": super::BRIDGE_SCRIPT,
+            "document_state": super::DOCUMENT_STATE_SCRIPT,
+            "page_snapshot": super::PAGE_SNAPSHOT_SCRIPT,
+        })
+        .to_string();
+
+        let mut child = std::process::Command::new(&node)
+            .args(["-e", harness])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("启动 node 执行 bridge.js 回归测试失败");
+
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("写入脚本输入失败");
+
+        let output = child.wait_with_output().expect("等待 node 进程失败");
+        assert!(
+            output.status.success(),
+            "bridge.js 代理对回归测试失败:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stdout = String::from_utf8(output.stdout).expect("node 输出应为合法 UTF-8");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&stdout).expect("bridge.js 输出应能被 serde_json 无损解析");
+        assert!(parsed.as_array().is_some_and(|arr| !arr.is_empty()));
+    }
 }

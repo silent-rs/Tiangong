@@ -211,7 +211,7 @@ url = "2"
 wiremock = "0.6"
 
 [patch.crates-io]
-wry = { git = "https://github.com/silent-rs/wry.git", rev = "d3def78053803670c8d04d66157a45232aa532cf" }
+wry = { git = "https://github.com/silent-rs/wry.git", rev = "063b07bc31ae38ffcf05e2b161532d984e157a0b" }
 
 [package]
 name = "tiangong"
