@@ -8,10 +8,14 @@ use std::path::PathBuf;
 
 use tiangong_plugin_runtime::launch_policy::{
     CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_CREDENTIAL_SERVICES,
-    CAPABILITY_METAL, CAPABILITY_PATH_AUTHORIZATION, CAPABILITY_PROCESS_INSPECTION, LaunchMode,
-    LaunchPolicy, ResourceLimits,
+    CAPABILITY_METAL, CAPABILITY_PATH_AUTHORIZATION, CAPABILITY_POLICY_PRIMITIVES,
+    CAPABILITY_PROCESS_INSPECTION, LaunchMode, LaunchPolicy, MacOsSandboxRules, ResourceLimits,
+    ScopedWritableRule,
 };
-use tiangong_sandbox::{SandboxCapability, SandboxMode, SandboxPolicy, SandboxResourceLimits};
+use tiangong_sandbox::{
+    MacOsSandboxRules as LauncherMacOsRules, SandboxCapability, SandboxMode, SandboxPolicy,
+    SandboxResourceLimits, ScopedWritableRule as LauncherScopedWritableRule,
+};
 
 fn to_launcher(policy: &LaunchPolicy) -> SandboxPolicy {
     serde_json::from_value(serde_json::to_value(policy).unwrap())
@@ -21,10 +25,28 @@ fn to_launcher(policy: &LaunchPolicy) -> SandboxPolicy {
 fn full_host_policy() -> LaunchPolicy {
     let mut policy = LaunchPolicy::workspace_write("/workspace");
     policy.extra_writable = vec!["/execution/tmp".into(), "/storage/data/fs".into()];
+    policy.scoped_writable = vec![ScopedWritableRule {
+        root: "/Users/tester/Library/Keychains".into(),
+        recursive: false,
+        filename_globs: vec!["*.keychain*".into(), ".fl*".into(), "lck~*".into()],
+    }];
     policy.readable_roots = vec!["/storage/sessions".into(), "/workspace/nested".into()];
     policy.protected_paths = vec!["/storage/keys".into()];
     policy.denied_read_paths = vec!["/home/user/.ssh".into(), "/storage/sandbox".into()];
     policy.allow_network = true;
+    policy.macos = MacOsSandboxRules {
+        mach_lookup_services: ["com.apple.CoreAuthentication.agent".into()]
+            .into_iter()
+            .collect(),
+        mach_lookup_prefixes: ["com.apple.audio.".into()].into_iter().collect(),
+        mach_register_prefixes: ["org.example.".into()].into_iter().collect(),
+        posix_shm_names: ["com.apple.AppleDatabaseChanged".into()]
+            .into_iter()
+            .collect(),
+        allow_iokit: true,
+        allow_microphone: true,
+        allow_camera: true,
+    };
     policy.resource_limits = ResourceLimits {
         max_cpu_time_seconds: 7,
         max_memory_bytes: 123_456_789,
@@ -40,11 +62,35 @@ fn every_field_round_trips_with_same_meaning() {
     assert_eq!(launcher.mode, SandboxMode::WorkspaceWrite);
     assert_eq!(launcher.workspace, host.workspace);
     assert_eq!(launcher.extra_writable, host.extra_writable);
+    assert_eq!(
+        launcher.scoped_writable,
+        vec![LauncherScopedWritableRule {
+            root: "/Users/tester/Library/Keychains".into(),
+            recursive: false,
+            filename_globs: vec!["*.keychain*".into(), ".fl*".into(), "lck~*".into()],
+        }]
+    );
     assert_eq!(launcher.readable_roots, host.readable_roots);
     assert_eq!(launcher.protected_paths, host.protected_paths);
     assert_eq!(launcher.denied_read_paths, host.denied_read_paths);
     assert_eq!(launcher.allow_network, host.allow_network);
     assert!(launcher.capabilities.is_empty());
+    assert_eq!(
+        launcher.macos,
+        LauncherMacOsRules {
+            mach_lookup_services: ["com.apple.CoreAuthentication.agent".into()]
+                .into_iter()
+                .collect(),
+            mach_lookup_prefixes: ["com.apple.audio.".into()].into_iter().collect(),
+            mach_register_prefixes: ["org.example.".into()].into_iter().collect(),
+            posix_shm_names: ["com.apple.AppleDatabaseChanged".into()]
+                .into_iter()
+                .collect(),
+            allow_iokit: true,
+            allow_microphone: true,
+            allow_camera: true,
+        }
+    );
     assert_eq!(
         launcher.resource_limits,
         SandboxResourceLimits {
@@ -89,6 +135,10 @@ fn capability_names_are_known_to_launcher() {
         (
             CAPABILITY_CREDENTIAL_SERVICES,
             SandboxCapability::CredentialServices,
+        ),
+        (
+            CAPABILITY_POLICY_PRIMITIVES,
+            SandboxCapability::PolicyPrimitives,
         ),
         (CAPABILITY_AUDIO_INPUT, SandboxCapability::AudioInput),
         (
@@ -166,14 +216,15 @@ fn seatbelt_profile_is_identical_for_every_capability_combination() {
     use tiangong_sandbox::sandbox::seatbelt::compile_profile;
     let names = [
         CAPABILITY_CREDENTIAL_SERVICES,
+        CAPABILITY_POLICY_PRIMITIVES,
         CAPABILITY_AUDIO_INPUT,
         CAPABILITY_BROWSER_RUNTIME,
         CAPABILITY_PROCESS_INSPECTION,
         CAPABILITY_METAL,
     ];
-    for mask in 0u8..64 {
+    for mask in 0u8..128 {
         let mut host = full_host_policy();
-        host.allow_network = mask & 32 == 0;
+        host.allow_network = mask & 64 == 0;
         let mut direct = to_launcher(&full_host_policy());
         direct.allow_network = host.allow_network;
         for (bit, name) in names.iter().enumerate() {

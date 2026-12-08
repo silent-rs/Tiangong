@@ -11,7 +11,8 @@ pub mod seatbelt;
 pub mod windows;
 
 pub use policy::{
-    SandboxCapability, SandboxMode, SandboxPolicy, SandboxResourceLimits, supported_capabilities,
+    MacOsSandboxRules, SandboxCapability, SandboxMode, SandboxPolicy, SandboxResourceLimits,
+    ScopedWritableRule, supported_capabilities,
 };
 
 /// 平台沙箱可用性。

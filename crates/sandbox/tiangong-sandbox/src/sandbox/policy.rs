@@ -31,6 +31,11 @@ pub enum SandboxCapability {
     /// 宿主系统凭据服务（macOS Keychain、OpenDirectory）。Git/SSH/GitHub CLI
     /// 依赖它解析用户身份与读取凭据；证书验证由 `allow_network` 独立授权。
     CredentialServices,
+    /// 结构化策略原语支持标记（`scoped_writable` 与 `macos` 结构化系统原语）。
+    /// 宿主在下发结构化原语时同步声明本能力，确保不支持原语的旧版 Launcher（≤ v0.18）
+    /// fail-closed 拒绝启动并提示升级，而非静默忽略新字段；升级后新增系统服务或
+    /// 受限写域无需再次修改和发布 Launcher。
+    PolicyPrimitives,
     /// 系统音频输入服务（macOS CoreAudio HAL 与麦克风数据）。麦克风隐私
     /// 授权（TCC）仍由系统按宿主 App 独立把关。
     AudioInput,
@@ -51,8 +56,9 @@ pub enum SandboxCapability {
 
 impl SandboxCapability {
     /// 全部已定义能力。
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CredentialServices,
+        Self::PolicyPrimitives,
         Self::AudioInput,
         Self::BrowserRuntime,
         Self::ProcessInspection,
@@ -64,6 +70,7 @@ impl SandboxCapability {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CredentialServices => "credential_services",
+            Self::PolicyPrimitives => "policy_primitives",
             Self::AudioInput => "audio_input",
             Self::BrowserRuntime => "browser_runtime",
             Self::ProcessInspection => "process_inspection",
@@ -81,6 +88,7 @@ impl SandboxCapability {
     pub fn supported_on_current_platform(self) -> bool {
         match self {
             Self::CredentialServices
+            | Self::PolicyPrimitives
             | Self::AudioInput
             | Self::BrowserRuntime
             | Self::ProcessInspection
@@ -100,6 +108,69 @@ pub fn supported_capabilities() -> BTreeSet<SandboxCapability> {
         .collect()
 }
 
+/// 受限目录写入规则：只放行指定目录内匹配文件名简单通配模式的写入，不放行整棵目录树。
+///
+/// 典型用途：macOS `~/Library/Keychains/` 顶层仅放行 `*.keychain*` / `.fl*` / `lck~*`
+/// （`recursive: false` 彻底隔绝 `<UUID>/` 本地/iCloud 钥匙串子目录）。
+/// - `ReadOnly` 模式下本规则不生效；
+/// - `protected_paths` 始终后置覆盖本规则，保证宿主防篡改优先级最高；
+/// - `filename_globs` 只接受不含路径分隔符与控制字符的简单通配（`*` / `?`），
+///   由 Launcher 自行转义编译为平台规则，绝不接受原始 SBPL 或任意正则。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ScopedWritableRule {
+    /// 目标目录绝对路径。
+    pub root: PathBuf,
+    /// 是否允许匹配子目录内文件；`false` 表示仅限 `root` 直接子项（不含任何子目录）。
+    #[serde(default)]
+    pub recursive: bool,
+    /// 允许写入的文件名简单通配模式列表（`*` 匹配任意非 `/` 字符，`?` 匹配单个非 `/` 字符）。
+    /// 非空；为空时 Launcher 拒绝策略（fail-closed）。
+    pub filename_globs: Vec<String>,
+}
+
+/// macOS Seatbelt 结构化内核/系统服务原语（宿主按需声明，Launcher 校验并安全编译）。
+///
+/// 非 macOS 平台忽略这些字段（Linux bubblewrap / Windows AppContainer 无对应 mach/IOKit 维度）。
+/// 所有字段均为结构化数据，绝不接受原始 SBPL 文本；允许任意合法系统服务名（含 `com.apple.*`），
+/// 系统敏感权限的最终用户授权仍由 macOS TCC / Keychain ACL 把关。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MacOsSandboxRules {
+    /// 精确放行的 `mach-lookup` 全局服务名（如 `com.apple.SecurityServer`、`com.apple.MTLCompilerService`）。
+    #[serde(default)]
+    pub mach_lookup_services: BTreeSet<String>,
+    /// 按前缀放行的 `mach-lookup` 全局服务前缀（须非空且含 `.` 分隔，防止误传空前缀等价全放行）。
+    #[serde(default)]
+    pub mach_lookup_prefixes: BTreeSet<String>,
+    /// 按前缀放行的 `mach-register` 全局服务前缀（如 `org.chromium.`；须非空且含 `.` 分隔）。
+    #[serde(default)]
+    pub mach_register_prefixes: BTreeSet<String>,
+    /// 精确放行的 POSIX 共享内存名称（`ipc-posix-shm-read-data` / `write-data` / `write-create`）。
+    #[serde(default)]
+    pub posix_shm_names: BTreeSet<String>,
+    /// 放行 IOKit（显式类别语义下输出 `iokit-open` 与 `iokit-get-properties`）。
+    #[serde(default)]
+    pub allow_iokit: bool,
+    /// 放行麦克风设备访问（`device-microphone`；TCC 隐私授权仍由 macOS 系统把关）。
+    #[serde(default)]
+    pub allow_microphone: bool,
+    /// 放行摄像头设备访问（`device-camera`；TCC 隐私授权仍由 macOS 系统把关）。
+    #[serde(default)]
+    pub allow_camera: bool,
+}
+
+impl MacOsSandboxRules {
+    /// 是否未声明任何 macOS 结构化原语规则。
+    pub fn is_empty(&self) -> bool {
+        self.mach_lookup_services.is_empty()
+            && self.mach_lookup_prefixes.is_empty()
+            && self.mach_register_prefixes.is_empty()
+            && self.posix_shm_names.is_empty()
+            && !self.allow_iokit
+            && !self.allow_microphone
+            && !self.allow_camera
+    }
+}
+
 /// 平台无关的沙箱策略（可序列化，经 Launcher 协议传输）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "compat::PolicyWire")]
@@ -110,6 +181,9 @@ pub struct SandboxPolicy {
     /// 额外可写根（插件数据目录等）。
     #[serde(default)]
     pub extra_writable: Vec<PathBuf>,
+    /// 受限目录写入规则（按目录与文件名简单通配精细收窄写权限）。
+    #[serde(default)]
+    pub scoped_writable: Vec<ScopedWritableRule>,
     /// 只读根：Windows 上授予读与执行权限；其余平台读侧默认放行，不产生规则。
     #[serde(default)]
     pub readable_roots: Vec<PathBuf>,
@@ -127,6 +201,9 @@ pub struct SandboxPolicy {
     /// 拒绝，均不会静默降级。
     #[serde(default)]
     pub capabilities: BTreeSet<SandboxCapability>,
+    /// macOS Seatbelt 结构化内核/系统服务原语（非 macOS 平台忽略）。
+    #[serde(default)]
+    pub macos: MacOsSandboxRules,
     /// 单次 command 的资源上限。
     #[serde(default)]
     pub resource_limits: SandboxResourceLimits,
@@ -160,11 +237,13 @@ impl SandboxPolicy {
             mode: SandboxMode::WorkspaceWrite,
             workspace: workspace.into(),
             extra_writable: Vec::new(),
+            scoped_writable: Vec::new(),
             readable_roots: Vec::new(),
             protected_paths: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_network: false,
             capabilities: BTreeSet::new(),
+            macos: MacOsSandboxRules::default(),
             resource_limits: SandboxResourceLimits::default(),
         }
     }
@@ -174,11 +253,13 @@ impl SandboxPolicy {
             mode: SandboxMode::FullAccess,
             workspace: PathBuf::new(),
             extra_writable: Vec::new(),
+            scoped_writable: Vec::new(),
             readable_roots: Vec::new(),
             protected_paths: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_network: true,
             capabilities: SandboxCapability::ALL.into_iter().collect(),
+            macos: MacOsSandboxRules::default(),
             resource_limits: SandboxResourceLimits::default(),
         }
     }
@@ -276,6 +357,66 @@ impl SandboxPolicy {
         paths
     }
 
+    /// 校验结构化原语规则（`scoped_writable` 与 `macos`）的合法性，防止非法路径、
+    /// 空通配、控制字符或语法注入进入平台规则编译器（fail-closed）。
+    pub fn validate_primitives(&self) -> Result<(), String> {
+        for rule in &self.scoped_writable {
+            if !rule.root.is_absolute() {
+                return Err(format!(
+                    "受限写入规则根路径必须是绝对路径: {}",
+                    rule.root.display()
+                ));
+            }
+            let Some(root_text) = rule.root.to_str() else {
+                return Err(format!("受限写入规则根路径不是有效 UTF-8: {:?}", rule.root));
+            };
+            if root_text.chars().any(char::is_control) {
+                return Err(format!("受限写入规则根路径包含控制字符: {root_text:?}"));
+            }
+            if root_text.trim_end_matches('/').is_empty() {
+                return Err("受限写入规则根路径不能为根目录 '/'".to_string());
+            }
+            if rule.filename_globs.is_empty() {
+                return Err(format!(
+                    "受限写入规则缺少文件名模式: {}",
+                    rule.root.display()
+                ));
+            }
+            for glob in &rule.filename_globs {
+                if glob.is_empty()
+                    || glob == "."
+                    || glob == ".."
+                    || glob.contains('/')
+                    || glob.contains('\\')
+                    || glob.chars().any(char::is_control)
+                {
+                    return Err(format!("受限写入规则文件名模式非法: {glob:?}"));
+                }
+            }
+        }
+        for service in &self.macos.mach_lookup_services {
+            if !is_valid_mach_name(service) {
+                return Err(format!("非法的 macOS mach-lookup 服务名: {service:?}"));
+            }
+        }
+        for prefix in &self.macos.mach_lookup_prefixes {
+            if !is_valid_mach_prefix(prefix) {
+                return Err(format!("非法的 macOS mach-lookup 服务前缀: {prefix:?}"));
+            }
+        }
+        for prefix in &self.macos.mach_register_prefixes {
+            if !is_valid_mach_prefix(prefix) {
+                return Err(format!("非法的 macOS mach-register 服务前缀: {prefix:?}"));
+            }
+        }
+        for shm in &self.macos.posix_shm_names {
+            if !is_valid_posix_shm_name(shm) {
+                return Err(format!("非法的 macOS POSIX 共享内存名: {shm:?}"));
+            }
+        }
+        Ok(())
+    }
+
     /// 不可读取路径（规范化、去重，只保留绝对路径）。
     pub fn denied_read_roots(&self) -> Vec<PathBuf> {
         let mut paths = self
@@ -288,6 +429,29 @@ impl SandboxPolicy {
         paths.dedup();
         paths
     }
+}
+
+/// 校验精确 Mach 服务名（允许任意 `com.apple.*` 等合法 reverse-DNS / XPC 名称）。
+fn is_valid_mach_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().any(|ch| ch.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+}
+
+/// 校验 Mach 服务前缀（须非空、含至少一个 `.` 与字母数字，防止误传空前缀或 `"."` 等价全放行）。
+fn is_valid_mach_prefix(prefix: &str) -> bool {
+    is_valid_mach_name(prefix) && prefix.contains('.')
+}
+
+/// 校验 POSIX 共享内存名。
+fn is_valid_posix_shm_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().any(|ch| ch.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
 }
 
 /// 规范化路径：能解析则用真实路径（macOS 上 `/var` → `/private/var`），
@@ -314,6 +478,8 @@ mod compat {
         #[serde(default)]
         extra_writable: Vec<PathBuf>,
         #[serde(default)]
+        scoped_writable: Vec<ScopedWritableRule>,
+        #[serde(default)]
         readable_roots: Vec<PathBuf>,
         #[serde(default)]
         protected_paths: Vec<PathBuf>,
@@ -323,6 +489,8 @@ mod compat {
         allow_network: bool,
         #[serde(default)]
         capabilities: BTreeSet<SandboxCapability>,
+        #[serde(default)]
+        macos: MacOsSandboxRules,
         #[serde(default)]
         resource_limits: SandboxResourceLimits,
         #[serde(default)]
@@ -355,11 +523,13 @@ mod compat {
                 mode: wire.mode,
                 workspace: wire.workspace,
                 extra_writable: wire.extra_writable,
+                scoped_writable: wire.scoped_writable,
                 readable_roots: wire.readable_roots,
                 protected_paths: wire.protected_paths,
                 denied_read_paths: wire.denied_read_paths,
                 allow_network: wire.allow_network,
                 capabilities,
+                macos: wire.macos,
                 resource_limits: wire.resource_limits,
             }
         }
@@ -577,5 +747,93 @@ mod tests {
                 .read_only_roots()
                 .contains(&canonical_or_keep(&git_file))
         );
+    }
+
+    #[test]
+    fn structured_primitives_round_trip_and_validate() {
+        let mut policy = SandboxPolicy::workspace_write("/workspace");
+        policy.set_capability(SandboxCapability::PolicyPrimitives, true);
+        policy.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("/Users/tester/Library/Keychains"),
+            recursive: false,
+            filename_globs: vec!["*.keychain*".into(), ".fl*".into(), "lck~*".into()],
+        });
+        policy
+            .macos
+            .mach_lookup_services
+            .insert("com.apple.CoreAuthentication.agent".into());
+        policy
+            .macos
+            .mach_lookup_prefixes
+            .insert("com.apple.audio.".into());
+        policy
+            .macos
+            .mach_register_prefixes
+            .insert("org.chromium.".into());
+        policy
+            .macos
+            .posix_shm_names
+            .insert("com.apple.AppleDatabaseChanged".into());
+        policy.macos.allow_iokit = true;
+        policy.macos.allow_microphone = true;
+        policy.macos.allow_camera = true;
+
+        assert!(policy.validate_primitives().is_ok());
+        let encoded = serde_json::to_value(&policy).unwrap();
+        let decoded: SandboxPolicy = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, policy);
+
+        // 非法原语均须 fail-closed 拒绝。
+        let mut bad_root = SandboxPolicy::workspace_write("/workspace");
+        bad_root.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("relative/dir"),
+            recursive: false,
+            filename_globs: vec!["*.keychain*".into()],
+        });
+        assert!(bad_root.validate_primitives().is_err());
+
+        let mut bad_slash_root = SandboxPolicy::workspace_write("/workspace");
+        bad_slash_root.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("/"),
+            recursive: false,
+            filename_globs: vec!["*.keychain*".into()],
+        });
+        assert!(bad_slash_root.validate_primitives().is_err());
+
+        let mut empty_globs = SandboxPolicy::workspace_write("/workspace");
+        empty_globs.scoped_writable.push(ScopedWritableRule {
+            root: PathBuf::from("/Users/tester/Library/Keychains"),
+            recursive: false,
+            filename_globs: Vec::new(),
+        });
+        assert!(empty_globs.validate_primitives().is_err());
+
+        for bad_glob in ["", ".", "..", "a/b", "a\\b", "bad\nline"] {
+            let mut bad = SandboxPolicy::workspace_write("/workspace");
+            bad.scoped_writable.push(ScopedWritableRule {
+                root: PathBuf::from("/Users/tester/Library/Keychains"),
+                recursive: false,
+                filename_globs: vec![bad_glob.into()],
+            });
+            assert!(bad.validate_primitives().is_err(), "{bad_glob:?}");
+        }
+
+        for bad_service in ["", " ", "com.apple.\n(allow default)", "com.apple.*"] {
+            let mut bad = SandboxPolicy::workspace_write("/workspace");
+            bad.macos.mach_lookup_services.insert(bad_service.into());
+            assert!(bad.validate_primitives().is_err(), "{bad_service:?}");
+        }
+
+        for bad_prefix in ["", ".", "com", "com.apple.*"] {
+            let mut bad = SandboxPolicy::workspace_write("/workspace");
+            bad.macos.mach_lookup_prefixes.insert(bad_prefix.into());
+            assert!(bad.validate_primitives().is_err(), "{bad_prefix:?}");
+        }
+
+        for bad_shm in ["", " ", "bad\nname", "bad\"quote"] {
+            let mut bad = SandboxPolicy::workspace_write("/workspace");
+            bad.macos.posix_shm_names.insert(bad_shm.into());
+            assert!(bad.validate_primitives().is_err(), "{bad_shm:?}");
+        }
     }
 }

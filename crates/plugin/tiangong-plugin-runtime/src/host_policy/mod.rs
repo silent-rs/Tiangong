@@ -180,7 +180,7 @@ mod tests {
     use super::*;
     use crate::launch_policy::{
         CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_METAL,
-        CAPABILITY_PROCESS_INSPECTION,
+        CAPABILITY_POLICY_PRIMITIVES, CAPABILITY_PROCESS_INSPECTION,
     };
 
     fn provider(policy: HostExecutionPolicy) -> HostPolicyProvider {
@@ -238,10 +238,12 @@ mod tests {
         let policy = HostExecutionPolicy::sandboxed_default()
             .with_capability(CAPABILITY_BROWSER_RUNTIME)
             .with_capability(CAPABILITY_PROCESS_INSPECTION)
-            .with_capability(CAPABILITY_METAL);
+            .with_capability(CAPABILITY_METAL)
+            .with_capability(CAPABILITY_POLICY_PRIMITIVES);
         assert!(policy.has(CAPABILITY_BROWSER_RUNTIME));
         assert!(policy.has(CAPABILITY_PROCESS_INSPECTION));
         assert!(policy.has(CAPABILITY_METAL));
+        assert!(policy.has(CAPABILITY_POLICY_PRIMITIVES));
         assert!(!policy.has(CAPABILITY_CREDENTIAL_SERVICES));
         assert!(!policy.has(CAPABILITY_AUDIO_INPUT));
     }

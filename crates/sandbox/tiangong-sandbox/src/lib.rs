@@ -15,8 +15,9 @@ pub mod sandbox;
 // 它，不编译平台沙箱实现）；这里重导出，Launcher 内部路径保持不变。
 pub use path::canonicalize_path;
 pub use sandbox::{
-    SandboxAvailability, SandboxCapability, SandboxMode, SandboxPolicy, SandboxResourceLimits,
-    SandboxedProgram, availability, explain_violation, supported_capabilities, wrap,
+    MacOsSandboxRules, SandboxAvailability, SandboxCapability, SandboxMode, SandboxPolicy,
+    SandboxResourceLimits, SandboxedProgram, ScopedWritableRule, availability, explain_violation,
+    supported_capabilities, wrap,
 };
 pub use tiangong_sandbox_update::{
     HOST_PID_ENV, MAX_POLICY_FRAME_BYTES, POLICY_ENV, WINDOWS_STOP_EVENT_ENV, configure_no_window,
