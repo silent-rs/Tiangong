@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use super::{HostExecutionPolicy, UserCredentialReadAccess, set_host_policy_provider};
 use crate::launch_policy::{
-    CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_PROCESS_INSPECTION,
+    CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_METAL,
+    CAPABILITY_PROCESS_INSPECTION,
 };
 
 /// 安装本策略表为当前进程的宿主权威策略。
@@ -26,12 +27,10 @@ pub fn install() {
 
 /// 解析插件在宿主侧的强制执行策略。
 pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecutionPolicy {
+    let official_terminal = official_signed && plugin_id == "terminal";
+    let official_command = official_signed && plugin_id == "command";
     // Git/SSH/GitHub CLI 完整工作流：凭据目录只读 + 凭据服务 + 包缓存写。
-    let git_workflow = official_signed && matches!(plugin_id, "terminal" | "command");
-    // 命令执行位（浏览器运行时、进程表查询）：排查后台进程、跑无头浏览器
-    // 属于命令执行的日常操作，与 Git 工作流同源，保持独立能力名以便分开
-    // 调整。command 处于淘汰序列，不新增授权。
-    let command_slot = official_signed && matches!(plugin_id, "terminal" | "command");
+    let git_workflow = official_terminal || official_command;
     // 插件开发目录写域：devkit 工具链在 terminal（命令通道手动构建/调试）
     // 与 plugin-creator（sidecar 内真实执行 init/build/add）两个执行位落地。
     let plugin_dev_write = official_signed && matches!(plugin_id, "terminal" | "plugin-creator");
@@ -67,7 +66,14 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
     policy.sandbox = !accessibility_host_child;
     policy.ephemeral_sidecar = command_execution_slot;
     policy.require_official_signature = command_execution_slot;
-    if command_slot {
+    // 官方 terminal 统一赋权：浏览器运行时、进程表查询与 Metal GPU/着色器编译；
+    // command 处于淘汰序列，只保留既有两项能力，不新增授权。
+    if official_terminal {
+        policy = policy
+            .with_capability(CAPABILITY_BROWSER_RUNTIME)
+            .with_capability(CAPABILITY_PROCESS_INSPECTION)
+            .with_capability(CAPABILITY_METAL);
+    } else if official_command {
         policy = policy
             .with_capability(CAPABILITY_BROWSER_RUNTIME)
             .with_capability(CAPABILITY_PROCESS_INSPECTION);
@@ -167,14 +173,24 @@ mod tests {
             );
             assert!(policy.has(CAPABILITY_PROCESS_INSPECTION), "{id} 需查进程表");
         }
+        assert!(
+            execution_policy("terminal", true).has(CAPABILITY_METAL),
+            "官方 terminal 需支持 Metal"
+        );
+        assert!(
+            !execution_policy("command", true).has(CAPABILITY_METAL),
+            "command 处于淘汰序列，不新增 Metal 授权"
+        );
         for id in ["terminal", "command"] {
             let third_party = execution_policy(id, false);
             assert!(!third_party.has(CAPABILITY_BROWSER_RUNTIME));
             assert!(!third_party.has(CAPABILITY_PROCESS_INSPECTION));
+            assert!(!third_party.has(CAPABILITY_METAL));
         }
         for id in ["volcengine", "computer-use", "fetch", "unknown-third-party"] {
             assert!(!execution_policy(id, true).has(CAPABILITY_BROWSER_RUNTIME));
             assert!(!execution_policy(id, true).has(CAPABILITY_PROCESS_INSPECTION));
+            assert!(!execution_policy(id, true).has(CAPABILITY_METAL));
         }
     }
 
