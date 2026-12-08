@@ -1,4 +1,10 @@
 (function() {
+    var wf = function(value) {
+        var bridge = window.__tiangong_bridge;
+        if (bridge && bridge._toWellFormed) return bridge._toWellFormed(value);
+        var s = String(value || '');
+        return typeof s.toWellFormed === 'function' ? s.toWellFormed() : s;
+    };
     try {
         var bridge = window.__tiangong_bridge;
         var page = bridge && bridge.getFullText
@@ -8,13 +14,14 @@
                 url: window.location.href || '',
                 text: ''
             };
+        var text = wf(page.text);
         return {
-            document_id: String(window.__tiangong_document_id || ''),
-            ready_state: String(document.readyState || ''),
-            url: String(page.url || window.location.href || ''),
-            title: String(page.title || document.title || ''),
-            text: String(page.text || ''),
-            has_content: String(page.text || '').trim().length > 0,
+            document_id: wf(window.__tiangong_document_id),
+            ready_state: wf(document.readyState),
+            url: wf(page.url || window.location.href),
+            title: wf(page.title || document.title),
+            text: text,
+            has_content: text.trim().length > 0,
             internal_error: !!(
                 document.documentElement &&
                 document.documentElement.getAttribute('data-tiangong-navigation-error') === 'true'
