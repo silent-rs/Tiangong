@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use super::{HostExecutionPolicy, UserCredentialReadAccess, set_host_policy_provider};
 use crate::launch_policy::{
-    CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_METAL,
-    CAPABILITY_PROCESS_INSPECTION, ScopedWritableRule,
+    CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_CREDENTIAL_SERVICES,
+    CAPABILITY_METAL, CAPABILITY_PROCESS_INSPECTION, ScopedWritableRule,
 };
 
 /// 安装本策略表为当前进程的宿主权威策略。
@@ -48,6 +48,11 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
     // 官方 volcengine 提供按住说话录音，sidecar 需在沙箱内经 CoreAudio 打开
     // 麦克风；仅按已验证官方身份授予。
     let audio_input = official_signed && plugin_id == "volcengine";
+    // 官方 mcp 需运行用户配置的已签名 stdio MCP 服务器（如官方 DBX MCP 读取本机
+    // 已授权钥匙串条目）：仅放行系统凭据服务只读查询通道（SecurityServer / securityd），
+    // 不授予钥匙串写入原语，也不放行 ~/.ssh / ~/.config/gh 凭据目录；具体条目解密与
+    // 授权由操作系统代码签名 ACL 与用户授权把关。仅按已验证官方身份授予。
+    let mcp_credential_services = official_signed && plugin_id == "mcp";
     // 命令执行位：每请求一次性进程（独立工作区与沙箱），且必须官方签名——
     // 未签名的同名插件在连接构造时即拒绝启动。
     let command_execution_slot = plugin_id == "command";
@@ -85,6 +90,9 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
     }
     if audio_input {
         policy = policy.with_capability(CAPABILITY_AUDIO_INPUT);
+    }
+    if mcp_credential_services {
+        policy = policy.with_capability(CAPABILITY_CREDENTIAL_SERVICES);
     }
     policy
 }
@@ -235,6 +243,45 @@ mod tests {
         assert!(!execution_policy("volcengine", false).has(CAPABILITY_AUDIO_INPUT));
         for id in ["terminal", "command", "computer-use", "unknown-third-party"] {
             assert!(!execution_policy(id, true).has(CAPABILITY_AUDIO_INPUT));
+        }
+    }
+
+    #[test]
+    fn 系统凭据服务只读能力授予官方_mcp_且不附带凭据目录或写入() {
+        let official_mcp = execution_policy("mcp", true);
+        assert!(
+            official_mcp.has(CAPABILITY_CREDENTIAL_SERVICES),
+            "官方 mcp 需只读访问系统凭据服务（如官方签名 stdio MCP 读取已授权钥匙串）"
+        );
+        assert!(official_mcp.sandbox, "官方 mcp 仍必须运行在沙箱内");
+        assert!(
+            !official_mcp.user_credential_reads.ssh
+                && !official_mcp.user_credential_reads.github_cli,
+            "官方 mcp 不得隐式获得 ~/.ssh 或 ~/.config/gh 凭据目录读取"
+        );
+        assert!(!official_mcp.allow_user_cache_write);
+        assert!(
+            official_mcp.scoped_writable.is_empty(),
+            "官方 mcp 不授予钥匙串写入原语"
+        );
+        assert!(official_mcp.macos_rules.is_empty());
+
+        assert!(
+            !execution_policy("mcp", false).has(CAPABILITY_CREDENTIAL_SERVICES),
+            "未通过官方签名的 mcp 不得获得凭据服务能力"
+        );
+        for id in [
+            "fetch",
+            "fs",
+            "memory",
+            "volcengine",
+            "computer-use",
+            "unknown-third-party",
+        ] {
+            assert!(
+                !execution_policy(id, true).has(CAPABILITY_CREDENTIAL_SERVICES),
+                "官方 {id} 不应获得系统凭据服务能力"
+            );
         }
     }
 
