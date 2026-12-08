@@ -17,7 +17,7 @@ use std::sync::Arc;
 use super::{HostExecutionPolicy, UserCredentialReadAccess, set_host_policy_provider};
 use crate::launch_policy::{
     CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_METAL,
-    CAPABILITY_PROCESS_INSPECTION,
+    CAPABILITY_PROCESS_INSPECTION, ScopedWritableRule,
 };
 
 /// 安装本策略表为当前进程的宿主权威策略。
@@ -66,13 +66,18 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
     policy.sandbox = !accessibility_host_child;
     policy.ephemeral_sidecar = command_execution_slot;
     policy.require_official_signature = command_execution_slot;
-    // 官方 terminal 统一赋权：浏览器运行时、进程表查询与 Metal GPU/着色器编译；
-    // command 处于淘汰序列，只保留既有两项能力，不新增授权。
+    // 官方 terminal 统一赋权：浏览器运行时、进程表查询、Metal GPU/着色器编译，以及
+    // macOS 顶层文件型钥匙串受限写入原语（供沙箱内终端执行 `security`、`gh auth`、
+    // `git-credential-osxkeychain`、`dbx-mcp --authorize-keychain` 等钥匙串授权与写入，
+    // 不放行 `<UUID>` 本地/iCloud 钥匙串子目录）；command 处于淘汰序列，只保留既有两项能力。
     if official_terminal {
         policy = policy
             .with_capability(CAPABILITY_BROWSER_RUNTIME)
             .with_capability(CAPABILITY_PROCESS_INSPECTION)
             .with_capability(CAPABILITY_METAL);
+        if let Some(rule) = macos_terminal_keychain_write_rule() {
+            policy = policy.with_scoped_writable(rule);
+        }
     } else if official_command {
         policy = policy
             .with_capability(CAPABILITY_BROWSER_RUNTIME)
@@ -82,6 +87,76 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
         policy = policy.with_capability(CAPABILITY_AUDIO_INPUT);
     }
     policy
+}
+
+/// macOS 官方 terminal 的受限钥匙串写入原语：按真实 UID 系统账户记录（`getpwuid_r`，
+/// 不信任 `$HOME`）定位 `~/Library/Keychains`，仅放行顶层文件型钥匙串数据库与 CSSM 锁文件
+/// （`recursive: false` 彻底隔绝 `<UUID>/` 本地/iCloud 钥匙串子目录与目录内无关文件）。
+#[cfg(target_os = "macos")]
+fn macos_terminal_keychain_write_rule() -> Option<ScopedWritableRule> {
+    let home = current_macos_user_home_dir()?;
+    let keychains_dir = crate::launch_policy::canonical_or_keep(&home.join("Library/Keychains"));
+    Some(ScopedWritableRule {
+        root: keychains_dir,
+        recursive: false,
+        filename_globs: vec![
+            "*.keychain*".to_string(),
+            ".fl*".to_string(),
+            "lck~*".to_string(),
+        ],
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_terminal_keychain_write_rule() -> Option<ScopedWritableRule> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_user_home_dir() -> Option<std::path::PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid = unsafe { libc::getuid() };
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => n as usize,
+        _ => 4096,
+    };
+    for _ in 0..4 {
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            let dir_ptr = unsafe { (*result).pw_dir };
+            if dir_ptr.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(dir_ptr).to_bytes() };
+            if bytes.is_empty() {
+                return None;
+            }
+            let path = std::path::PathBuf::from(OsStr::from_bytes(bytes));
+            return path.is_absolute().then_some(path);
+        }
+        if rc == libc::ERANGE {
+            buf_len = buf_len.saturating_mul(2);
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -186,11 +261,39 @@ mod tests {
             assert!(!third_party.has(CAPABILITY_BROWSER_RUNTIME));
             assert!(!third_party.has(CAPABILITY_PROCESS_INSPECTION));
             assert!(!third_party.has(CAPABILITY_METAL));
+            assert!(third_party.scoped_writable.is_empty());
+            assert!(third_party.macos_rules.is_empty());
         }
-        for id in ["volcengine", "computer-use", "fetch", "unknown-third-party"] {
-            assert!(!execution_policy(id, true).has(CAPABILITY_BROWSER_RUNTIME));
-            assert!(!execution_policy(id, true).has(CAPABILITY_PROCESS_INSPECTION));
-            assert!(!execution_policy(id, true).has(CAPABILITY_METAL));
+        assert!(
+            execution_policy("command", true).scoped_writable.is_empty(),
+            "command 处于淘汰序列，不新增钥匙串写入原语"
+        );
+        for id in [
+            "volcengine",
+            "computer-use",
+            "fetch",
+            "mcp",
+            "unknown-third-party",
+        ] {
+            let policy = execution_policy(id, true);
+            assert!(!policy.has(CAPABILITY_BROWSER_RUNTIME));
+            assert!(!policy.has(CAPABILITY_PROCESS_INSPECTION));
+            assert!(!policy.has(CAPABILITY_METAL));
+            assert!(policy.scoped_writable.is_empty());
+            assert!(policy.macos_rules.is_empty());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let official_terminal = execution_policy("terminal", true);
+            assert_eq!(official_terminal.scoped_writable.len(), 1);
+            let rule = &official_terminal.scoped_writable[0];
+            assert!(!rule.recursive, "钥匙串写入原语不得递归到 <UUID> 子目录");
+            assert!(
+                rule.root.ends_with("Library/Keychains"),
+                "应指向用户 Library/Keychains: {}",
+                rule.root.display()
+            );
+            assert_eq!(rule.filename_globs, vec!["*.keychain*", ".fl*", "lck~*"]);
         }
     }
 

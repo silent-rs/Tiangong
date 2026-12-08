@@ -289,6 +289,8 @@ fn sidecar_connection_inner(
     .with_user_credential_reads(host_policy.user_credential_reads)
     .with_sandbox_user_cache_write(host_policy.allow_user_cache_write)
     .with_sandbox_capabilities(host_policy.capabilities.clone())
+    .with_sandbox_scoped_writable(host_policy.scoped_writable.clone())
+    .with_sandbox_macos_rules(host_policy.macos_rules.clone())
     .with_sandbox_user_policy(&tiangong_config::registry::try_sandbox_policy())
     // 传输层不读全局状态：沙箱开关、退出标志与授权路径由状态机注入。
     .with_runtime_env(std::sync::Arc::new(

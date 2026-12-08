@@ -23,7 +23,10 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
-use crate::launch_policy::CAPABILITY_CREDENTIAL_SERVICES;
+use crate::launch_policy::{
+    CAPABILITY_CREDENTIAL_SERVICES, CAPABILITY_POLICY_PRIMITIVES, MacOsSandboxRules,
+    ScopedWritableRule,
+};
 
 pub mod common_directories;
 pub mod table;
@@ -70,6 +73,12 @@ pub struct HostExecutionPolicy {
     /// `launch_policy::CAPABILITY_*`）。整条链路只传这一个集合；能力怎样
     /// 变成系统规则由 Launcher 定义。
     pub capabilities: BTreeSet<String>,
+    /// 受限目录写入原语（按目录与文件名简单通配精确收窄写权限）；默认为空。
+    /// 非空时 [`resolve`] 自动补齐 `CAPABILITY_POLICY_PRIMITIVES`。
+    pub scoped_writable: Vec<ScopedWritableRule>,
+    /// macOS Seatbelt 结构化系统服务与设备原语；默认为空。
+    /// 非空时 [`resolve`] 自动补齐 `CAPABILITY_POLICY_PRIMITIVES`。
+    pub macos_rules: MacOsSandboxRules,
     /// sidecar 采用「每请求一次性进程」形态（命令执行位：每次调用独立
     /// 进程、独立沙箱与工作区）。由宿主策略决定，插件清单不参与。
     pub ephemeral_sidecar: bool,
@@ -88,6 +97,8 @@ impl HostExecutionPolicy {
             allow_user_cache_write: false,
             plugin_dev_write: false,
             capabilities: BTreeSet::new(),
+            scoped_writable: Vec::new(),
+            macos_rules: MacOsSandboxRules::default(),
             ephemeral_sidecar: false,
             require_official_signature: false,
         }
@@ -108,6 +119,18 @@ impl HostExecutionPolicy {
     /// 追加一项沙箱特殊能力。
     pub fn with_capability(mut self, capability: &str) -> Self {
         self.capabilities.insert(capability.to_string());
+        self
+    }
+
+    /// 追加一条受限目录写入原语规则。
+    pub fn with_scoped_writable(mut self, rule: ScopedWritableRule) -> Self {
+        self.scoped_writable.push(rule);
+        self
+    }
+
+    /// 设置 macOS Seatbelt 结构化系统服务与设备原语。
+    pub fn with_macos_rules(mut self, rules: MacOsSandboxRules) -> Self {
+        self.macos_rules = rules;
         self
     }
 }
@@ -164,13 +187,20 @@ pub fn resolve(plugin_id: &str, official_signed: bool) -> HostExecutionPolicy {
     normalize(policy)
 }
 
-/// 补齐策略派生关系：凭据目录读取必然需要凭据服务能力。放在 runtime 而
-/// 不是宿主表里，保证宿主只声明"能读哪些凭据"也不会漏掉服务授权。
+/// 补齐策略派生关系：
+/// - 凭据目录读取必然需要凭据服务能力；
+/// - 携带任意结构化策略原语（`scoped_writable` / `macos_rules`）必然需要
+///   `CAPABILITY_POLICY_PRIMITIVES`，防止不支持原语的旧版 Launcher 静默忽略。
 fn normalize(mut policy: HostExecutionPolicy) -> HostExecutionPolicy {
     if policy.user_credential_reads.ssh || policy.user_credential_reads.github_cli {
         policy
             .capabilities
             .insert(CAPABILITY_CREDENTIAL_SERVICES.to_string());
+    }
+    if !policy.scoped_writable.is_empty() || !policy.macos_rules.is_empty() {
+        policy
+            .capabilities
+            .insert(CAPABILITY_POLICY_PRIMITIVES.to_string());
     }
     policy
 }
@@ -229,6 +259,32 @@ mod tests {
         let without = HostExecutionPolicy::sandboxed_default();
         set_host_policy_provider(provider(without));
         assert!(!resolve("任意插件", true).has(CAPABILITY_CREDENTIAL_SERVICES));
+        clear_host_policy_provider();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn 结构化原语连带要求_policy_primitives_能力() {
+        let with_scoped =
+            HostExecutionPolicy::sandboxed_default().with_scoped_writable(ScopedWritableRule {
+                root: std::path::PathBuf::from("/Users/tester/Library/Keychains"),
+                recursive: false,
+                filename_globs: vec!["*.keychain*".into()],
+            });
+        set_host_policy_provider(provider(with_scoped));
+        assert!(resolve("任意插件", true).has(CAPABILITY_POLICY_PRIMITIVES));
+
+        let mut macos = MacOsSandboxRules::default();
+        macos
+            .mach_lookup_services
+            .insert("com.apple.CoreAuthentication.agent".into());
+        let with_macos = HostExecutionPolicy::sandboxed_default().with_macos_rules(macos);
+        set_host_policy_provider(provider(with_macos));
+        assert!(resolve("任意插件", true).has(CAPABILITY_POLICY_PRIMITIVES));
+
+        let plain = HostExecutionPolicy::sandboxed_default();
+        set_host_policy_provider(provider(plain));
+        assert!(!resolve("任意插件", true).has(CAPABILITY_POLICY_PRIMITIVES));
         clear_host_policy_provider();
     }
 

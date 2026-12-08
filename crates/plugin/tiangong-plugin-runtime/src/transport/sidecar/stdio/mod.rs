@@ -709,6 +709,13 @@ impl StdioSidecarConnection {
             );
             policy.allow_network = self.config.sandbox_network;
             policy.capabilities = self.config.sandbox_capabilities.clone();
+            policy.scoped_writable = self.config.sandbox_scoped_writable.clone();
+            policy.macos = self.config.sandbox_macos_rules.clone();
+            if !policy.scoped_writable.is_empty() || !policy.macos.is_empty() {
+                policy
+                    .capabilities
+                    .insert(crate::launch_policy::CAPABILITY_POLICY_PRIMITIVES.to_string());
+            }
             exempt_authorized_user_credentials(&mut policy, self.config.user_credential_reads);
             policy
                 .denied_read_paths

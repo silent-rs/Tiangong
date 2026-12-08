@@ -302,6 +302,10 @@ pub struct SidecarConfig {
     pub sandbox_ensured_writable: Vec<PathBuf>,
     /// 宿主授予的沙箱特殊能力；原样写入 Launcher 策略。
     pub sandbox_capabilities: std::collections::BTreeSet<String>,
+    /// 宿主授予的受限目录写入原语规则；原样写入 Launcher 策略。
+    pub sandbox_scoped_writable: Vec<crate::launch_policy::ScopedWritableRule>,
+    /// 宿主授予的 macOS Seatbelt 结构化原语；原样写入 Launcher 策略。
+    pub sandbox_macos_rules: crate::launch_policy::MacOsSandboxRules,
     pub start_timeout: Duration,
     pub request_timeout: Duration,
     /// 本机 server 的 HTTP 地址（供需要回调 host 的 sidecar 使用，如 scheduler）。
@@ -378,6 +382,8 @@ impl SidecarConfig {
             sandbox_user_cache_write: false,
             sandbox_ensured_writable: Vec::new(),
             sandbox_capabilities: std::collections::BTreeSet::new(),
+            sandbox_scoped_writable: Vec::new(),
+            sandbox_macos_rules: crate::launch_policy::MacOsSandboxRules::default(),
             start_timeout: DEFAULT_START_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             server_url: None,
@@ -443,6 +449,24 @@ impl SidecarConfig {
         capabilities: std::collections::BTreeSet<String>,
     ) -> Self {
         self.sandbox_capabilities = capabilities;
+        self
+    }
+
+    /// 设置宿主授予的受限目录写入原语规则。
+    pub fn with_sandbox_scoped_writable(
+        mut self,
+        rules: Vec<crate::launch_policy::ScopedWritableRule>,
+    ) -> Self {
+        self.sandbox_scoped_writable = rules;
+        self
+    }
+
+    /// 设置宿主授予的 macOS Seatbelt 结构化系统服务与设备原语。
+    pub fn with_sandbox_macos_rules(
+        mut self,
+        rules: crate::launch_policy::MacOsSandboxRules,
+    ) -> Self {
+        self.sandbox_macos_rules = rules;
         self
     }
 
