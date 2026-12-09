@@ -65,6 +65,8 @@
   "resolutions": {
     "postcss-selector-parser": "^7.1.6",
     "markdown-it": "^14.3.3",
-    "minimatch": "^11.0.1"
+    "minimatch": "^11.0.8",
+    "cross-spawn": "^7.1.1",
+    "ws": "^8.23.0"
   }
 }
