@@ -57,7 +57,14 @@ export async function ensureCentralConversation(): Promise<void> {
       .catch(() => undefined),
   );
   // 中枢对话历史从中枢存储加载；尚未创建（首次进入）按空对话处理。
-  const loaded = await api.loadSession(CENTRAL_SESSION_ID).catch(() => null);
+  // 同步拉取后端输入缓存 revision（与 switchSession 一致），避免前端重载后
+  // revision 从 0 起算落后于后端导致自动放行与发送全部报版本过期。
+  const [loaded, storedCache] = await Promise.all([
+    api.loadSession(CENTRAL_SESSION_ID).catch(() => null),
+    useStore.getState().inputCaches[CENTRAL_SESSION_ID]
+      ? Promise.resolve(null)
+      : api.getInputCache(CENTRAL_SESSION_ID).catch(() => null),
+  ]);
   // 加载期间模式被来回切换：放弃本次写入
   if (version !== centralSwitchVersion) return;
   // 激活问候（§4.2，Z7 移至加载后）：先加载落位 messages 再触发——
@@ -65,28 +72,44 @@ export async function ensureCentralConversation(): Promise<void> {
   // setState 会吞掉问候期间的流式消息（十八轮 Z7 竞态）。后端幂等，
   // 每进程首次；失败静默不阻塞切换。
   void api.centralActivationGreeting().catch(() => undefined);
-  const knownRunStatus = useStore.getState().sessionRunStatuses[CENTRAL_SESSION_ID];
-  useStore.setState({
-    isNewConversation: false,
-    activeSessionId: CENTRAL_SESSION_ID,
-    newConversationId: null,
-    messages: loaded?.messages ?? [],
-    historyStart: 0,
-    userOutline: null,
-    runStatus: knownRunStatus || 'idle',
-    runSummary: knownRunStatus ? '正在处理' : '',
-    lastDurationMs: null,
-    toolCallStartedAt: {},
-    toolCallFinished: {},
-    // 会话存储恢复（对齐普通会话 hydrateSessionViewCache）：中枢进入
-    // 即显示累计 token/上轮用量——不等下一次生成的 usage 流事件。
-    lastUsage: loaded?.last_usage ?? null,
-    tokenStats: loaded?.token_stats ?? null,
-    streamingMessageId: null,
-    streamingContent: '',
-    streamingReasoningContent: '',
-    sessionCwd: useStore.getState().workspaceDir,
-    agents: [],
+  useStore.setState((state) => {
+    const knownRunStatus = state.sessionRunStatuses[CENTRAL_SESSION_ID];
+    const existingCache = state.inputCaches[CENTRAL_SESSION_ID];
+    const nextInputCaches = storedCache
+      ? {
+          ...state.inputCaches,
+          [CENTRAL_SESSION_ID]:
+            existingCache && existingCache.revision > storedCache.revision
+              ? existingCache
+              : {
+                  ...storedCache,
+                  attachments: storedCache.attachments.map((attachment) => ({ ...attachment })),
+                },
+        }
+      : state.inputCaches;
+    return {
+      isNewConversation: false,
+      activeSessionId: CENTRAL_SESSION_ID,
+      newConversationId: null,
+      inputCaches: nextInputCaches,
+      messages: loaded?.messages ?? [],
+      historyStart: 0,
+      userOutline: null,
+      runStatus: knownRunStatus || 'idle',
+      runSummary: knownRunStatus ? '正在处理' : '',
+      lastDurationMs: null,
+      toolCallStartedAt: {},
+      toolCallFinished: {},
+      // 会话存储恢复（对齐普通会话 hydrateSessionViewCache）：中枢进入
+      // 即显示累计 token/上轮用量——不等下一次生成的 usage 流事件。
+      lastUsage: loaded?.last_usage ?? null,
+      tokenStats: loaded?.token_stats ?? null,
+      streamingMessageId: null,
+      streamingContent: '',
+      streamingReasoningContent: '',
+      sessionCwd: state.workspaceDir,
+      agents: [],
+    };
   });
 }
 

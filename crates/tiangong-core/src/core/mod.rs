@@ -503,6 +503,10 @@ impl TiangongCore {
             let mut cmd_rx = cmd_rx;
             Ok(async move {
                 run_turn(ctx, &mut cmd_rx).await;
+                // 先在 TURN_TASKS 锁内原子关闭 cmd_rx 并释放活跃槽位，再排空队列：
+                // 锁前到达的引导消息必在 try_recv 中取出、绝不静默丢弃；锁后到达的
+                // 新消息直接看到槽位空闲、走 start_user_turn 起轮，绝不误报 WorkerStopped。
+                crate::shared_runtime::close_and_release_turn(&core.session_id, &mut cmd_rx);
                 // 收尾排空：turn 已定终态，通道中未被消费的用户消息不丢弃。
                 // 与引导语义一致——连发消息以最后一条为准：其余消息保存进会话
                 // 作为历史（不丢），最后一条直接续轮（start_user_turn 自带保存
@@ -517,13 +521,43 @@ impl TiangongCore {
                     if !pending_user_messages.is_empty() {
                         core.save_pending_user_messages(&pending_user_messages);
                     }
-                    crate::shared_runtime::release_agent(&core.session_id);
-                    if let Err(error) = core.start_user_turn(message) {
+                    if let Err(error) = core.deliver_user_message(message) {
                         tracing::warn!(%error, session_id = %core.session_id, "接续排队消息起轮失败");
+                        let _ = core.stream_tx.send(StreamEvent::Error {
+                            message: format!("接续排队消息起轮失败：{error}"),
+                        });
                     }
                 }
             })
         })
+    }
+
+    /// 原子投递用户消息：活跃则入命令通道引导，空闲则起新轮。
+    ///
+    /// 不再分两步先查 `is_busy()` 再 `send_command()`——两步之间前轮可能刚好
+    /// 释放槽位导致误报 `WorkerStopped`。若前轮已释放槽位，`try_send_command`
+    /// 归还消息所有权并直接回落 `start_user_turn`；若并发另一方刚抢占槽位返回
+    /// `Busy`，则重走通道投递。
+    fn deliver_user_message(&self, message: tiangong_types::Message) -> Result<(), CoreError> {
+        let mut pending = message;
+        for _ in 0..3 {
+            match crate::shared_runtime::try_send_command(
+                &self.session_id,
+                Command::InjectUserMessage {
+                    message: Box::new(pending),
+                },
+            ) {
+                Ok(()) => return Ok(()),
+                Err(Command::InjectUserMessage { message }) => pending = *message,
+                Err(_) => unreachable!(),
+            }
+            match self.start_user_turn(pending.clone()) {
+                Ok(()) => return Ok(()),
+                Err(CoreError::Busy) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CoreError::Busy)
     }
 
     /// 把未被消费的用户消息保存进会话并落盘（不丢）。
@@ -620,18 +654,11 @@ impl TiangongCore {
                     notice,
                 )
                 .await;
-                let interrupted_by_message = matches!(
-                    outcome,
-                    Outcome::Interrupted(crate::react::compression::CompressionInterrupt::Command(
-                        Command::InjectUserMessage { .. }
-                    ))
-                );
-                // 等待方被唤醒后往往立刻切换模型，而 spawn_turn 的 wrapper 要等
-                // 本 future 返回才注销任务槽——必须先腾出槽位再通知，否则等待方
-                // 读到的仍是 Busy，切换会被拒绝。引导消息分支同样需要空槽位起新轮。
-                if completion_tx.is_some() || interrupted_by_message {
-                    crate::shared_runtime::release_agent(&session_id);
-                }
+                // 在 TURN_TASKS 锁内原子关闭 cmd_rx 并释放活跃槽位：
+                // - 等待方被唤醒后立即切换模型，不会读到旧的 Busy；
+                // - 锁前误入通道的用户消息在下方排空续轮，绝不静默丢弃；
+                // - 锁后到达的消息直接走空闲起轮，不撞关闭通道。
+                crate::shared_runtime::close_and_release_turn(&session_id, &mut cmd_rx);
                 if let Some(tx) = completion_tx {
                     let result = match &outcome {
                         Outcome::Succeeded | Outcome::Noop => Ok(()),
@@ -642,16 +669,29 @@ impl TiangongCore {
                     };
                     let _ = tx.send(result);
                 }
+                let mut pending_user_messages = Vec::new();
                 if let Outcome::Interrupted(
                     crate::react::compression::CompressionInterrupt::Command(
                         Command::InjectUserMessage { message },
                     ),
                 ) = outcome
                 {
-                    // 压缩已被引导消息终止且未应用任何结果；槽位已腾出，
-                    // 直接起新轮。取消类终止无需接续。
-                    if let Err(error) = core.start_user_turn(*message) {
-                        tracing::warn!(%error, session_id = %session_id, "压缩中断后起新轮失败");
+                    pending_user_messages.push(*message);
+                }
+                while let Ok(command) = cmd_rx.try_recv() {
+                    if let Command::InjectUserMessage { message } = command {
+                        pending_user_messages.push(*message);
+                    }
+                }
+                if let Some(message) = pending_user_messages.pop() {
+                    if !pending_user_messages.is_empty() {
+                        core.save_pending_user_messages(&pending_user_messages);
+                    }
+                    if let Err(error) = core.deliver_user_message(message) {
+                        tracing::warn!(%error, session_id = %session_id, "压缩结束后接续用户消息失败");
+                        let _ = core.stream_tx.send(StreamEvent::Error {
+                            message: format!("压缩结束后接续用户消息失败：{error}"),
+                        });
                     }
                 }
             })
@@ -753,19 +793,7 @@ impl crate::agent_input::AgentInput for TiangongCore {
                 let message_id = message_id.unwrap_or_else(scru128::new_string);
                 let message = tiangong_types::Message::user_prepared(message_id, prepared)
                     .with_render(render);
-                if self.is_busy() {
-                    return if crate::shared_runtime::send_command(
-                        &self.session_id,
-                        Command::InjectUserMessage {
-                            message: Box::new(message),
-                        },
-                    ) {
-                        Ok(())
-                    } else {
-                        Err(CoreError::WorkerStopped)
-                    };
-                }
-                self.start_user_turn(message)
+                self.deliver_user_message(message)
             }
             AgentInputKind::Tool(tool) => self.deliver_to_turn(
                 Command::InjectTool {

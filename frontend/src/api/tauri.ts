@@ -872,8 +872,14 @@ export const api = {
     cacheKey: string,
     cache: InputCache,
     claimRevision?: number,
+    retainedAttachmentPaths?: string[],
   ): Promise<InputCache> =>
-    invoke('set_input_cache', { cacheKey, cache, claimRevision }),
+    invoke('set_input_cache', {
+      cacheKey,
+      cache,
+      claimRevision,
+      retainedAttachmentPaths,
+    }),
 
   setSessionCwd: (sessionId: string, cwd: string): Promise<void> =>
     invoke('set_session_cwd', { sessionId, cwd }),

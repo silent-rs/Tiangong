@@ -125,13 +125,41 @@ where
 ///
 /// 无活跃任务或命令通道已关闭时返回 false（命令被忽略）。
 pub fn send_command(session_id: &str, cmd: Command) -> bool {
+    try_send_command(session_id, cmd).is_ok()
+}
+
+/// 原子尝试向当前活跃任务发送命令；无活跃任务或通道已关闭时归还命令所有权，
+/// 供调用方安全回落到空闲起轮（消除 `is_running` + `send_command` 两步 TOCTOU）。
+pub fn try_send_command(session_id: &str, cmd: Command) -> Result<(), Command> {
     if let Ok(tasks) = turn_tasks().lock()
         && let Some(task) = tasks.get(session_id)
         && !task.handle.is_finished()
     {
-        return task.cmd_tx.send(cmd).is_ok();
+        return task.cmd_tx.send(cmd).map_err(|err| err.0);
     }
-    false
+    Err(cmd)
+}
+
+/// 在 `TURN_TASKS` 锁内原子关闭当前任务的 `cmd_rx` 并注销活跃槽位。
+///
+/// - 锁前调用 `try_send_command` 的消息必然进入 `cmd_rx`，随后的 `try_recv()`
+///   排空循环可完整取出，绝不静默丢弃；
+/// - 锁后调用 `try_send_command` / `deliver` 的消息必然看到槽位已释放，直接走
+///   `start_user_turn` 起新轮，绝不会撞上已关闭通道返回 `WorkerStopped`。
+/// - 仅当注册表条目对应本 `cmd_rx`（`cmd_tx.is_closed()` 为真）时移除，
+///   避免误删已被后继代际替换的新任务槽。
+pub fn close_and_release_turn(session_id: &str, cmd_rx: &mut UnboundedReceiver<Command>) {
+    if let Ok(mut tasks) = turn_tasks().lock() {
+        cmd_rx.close();
+        if tasks
+            .get(session_id)
+            .is_some_and(|task| task.cmd_tx.is_closed())
+        {
+            tasks.remove(session_id);
+        }
+    } else {
+        cmd_rx.close();
+    }
 }
 
 fn remove_turn_if_current(session_id: &str, generation: u64) {
@@ -184,5 +212,107 @@ pub fn is_running(session_id: &str) -> bool {
             .is_some_and(|task| !task.handle.is_finished())
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_and_release_turn_preserves_prior_commands_and_rejects_after() {
+        let sid = format!("shared-runtime-close-{}", scru128::new());
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        let handle = shared_runtime().spawn(async move {
+            let _ = hold_rx.await;
+        });
+        {
+            let mut tasks = turn_tasks().lock().unwrap();
+            tasks.insert(
+                sid.clone(),
+                TurnTask {
+                    generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+                    cmd_tx,
+                    handle,
+                },
+            );
+        }
+
+        // 关闭前投递的命令必须进入队列且可完整排空。
+        let before = tiangong_types::Message::user_prepared(
+            "before-close",
+            vec![tiangong_types::ContentBlock::text("前一条")],
+        );
+        assert!(
+            try_send_command(
+                &sid,
+                Command::InjectUserMessage {
+                    message: Box::new(before),
+                },
+            )
+            .is_ok()
+        );
+
+        close_and_release_turn(&sid, &mut cmd_rx);
+        assert!(!is_running(&sid), "关闭后槽位应立即释放");
+
+        // 关闭后投递必须返回 Err(cmd) 归还所有权，不再向已关闭通道发送。
+        let after = tiangong_types::Message::user_prepared(
+            "after-close",
+            vec![tiangong_types::ContentBlock::text("后一条")],
+        );
+        let returned = try_send_command(
+            &sid,
+            Command::InjectUserMessage {
+                message: Box::new(after),
+            },
+        );
+        assert!(
+            matches!(
+                returned,
+                Err(Command::InjectUserMessage { message }) if message.id == "after-close"
+            ),
+            "关闭后应归还命令所有权以便调用方回落到 start_user_turn"
+        );
+
+        // 关闭前进入通道的命令仍可无损取出。
+        let drained = cmd_rx.try_recv().expect("关闭前投递的命令不得丢失");
+        assert!(matches!(
+            drained,
+            Command::InjectUserMessage { message } if message.id == "before-close"
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+
+        let _ = hold_tx.send(());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_and_release_turn_does_not_remove_newer_generation() {
+        let sid = format!("shared-runtime-gen-{}", scru128::new());
+        let (_old_tx, mut old_rx) = mpsc::unbounded_channel::<Command>();
+        let (new_tx, _new_rx) = mpsc::unbounded_channel::<Command>();
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        let handle = shared_runtime().spawn(async move {
+            let _ = hold_rx.await;
+        });
+        {
+            let mut tasks = turn_tasks().lock().unwrap();
+            tasks.insert(
+                sid.clone(),
+                TurnTask {
+                    generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+                    cmd_tx: new_tx,
+                    handle,
+                },
+            );
+        }
+
+        // 旧代际关闭自身的 old_rx，不得误删已注册的新代际槽位。
+        close_and_release_turn(&sid, &mut old_rx);
+        assert!(is_running(&sid), "新代际活跃任务不得被旧代际误删");
+
+        release_agent(&sid);
+        let _ = hold_tx.send(());
     }
 }
