@@ -711,12 +711,28 @@ async fn send_message_inner(
             Ok(crate::state_ops::has_pending_turn(core_state, &session_id))
         })
         .await?;
+    let runtime_running = tiangong_core::shared_runtime::is_running(&session_id);
+    // 清理孤儿 pending_turns：当运行时无活跃 turn 且会话 Core 已不存活时，
+    // 不可能再有终态事件清除 pending_turns，先清理残留避免永久阻塞新轮投递。
+    let has_pending_turn =
+        if has_pending_turn && !runtime_running && !session_core_alive(state, &session_id) {
+            let _ = state
+                .with_state(|core_state| {
+                    crate::state_ops::clear_pending_turn(core_state, &session_id);
+                    Ok(())
+                })
+                .await;
+            false
+        } else {
+            has_pending_turn
+        };
+    let is_turn_active = has_pending_turn || runtime_running;
     match delivery_kind {
         UserMessageDeliveryKind::NewTurn if has_pending_turn => {
             abort_session_send(state, &session_id, revision, false).await;
             return Err("目标会话已在执行，请使用追加消息".to_string());
         }
-        UserMessageDeliveryKind::Append if !has_pending_turn => {
+        UserMessageDeliveryKind::Append if !is_turn_active => {
             abort_session_send(state, &session_id, revision, false).await;
             return Err("目标会话当前没有可追加的执行任务".to_string());
         }
@@ -1720,17 +1736,33 @@ pub async fn append_message(
         return Err("当前会话 ID 不能为空".to_string());
     }
 
-    let is_running = state
+    let has_pending_turn = state
         .with_state_read(|core_state| {
             Ok(crate::state_ops::has_pending_turn(core_state, &session_id))
         })
         .await?;
+    let runtime_running = tiangong_core::shared_runtime::is_running(&session_id);
+    let has_pending_turn = if has_pending_turn
+        && !runtime_running
+        && !session_core_alive(state.inner(), &session_id)
+    {
+        let _ = state
+            .with_state(|core_state| {
+                crate::state_ops::clear_pending_turn(core_state, &session_id);
+                Ok(())
+            })
+            .await;
+        false
+    } else {
+        has_pending_turn
+    };
+    let is_running = has_pending_turn || runtime_running;
     if !is_running {
         abort_session_send(state.inner(), &session_id, revision, false).await;
         return Ok(false);
     }
 
-    send_message_inner(
+    match send_message_inner(
         UserMessageDeliveryRequest {
             session_id,
             content,
@@ -1747,8 +1779,14 @@ pub async fn append_message(
         app,
         state.inner(),
     )
-    .await?;
-    Ok(true)
+    .await
+    {
+        Ok(()) => Ok(true),
+        // 锁竞争期间前轮刚好结束：与上方 !is_running 同口径返回 Ok(false)，
+        // 供前端纠正状态或由队列「立即发送」无缝回落到新轮发送。
+        Err(error) if error == "目标会话当前没有可追加的执行任务" => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// 获取当前信任模式
@@ -2720,6 +2758,7 @@ pub async fn set_input_cache(
     cache_key: String,
     mut cache: tiangong_app_state::app_state::InputCache,
     claim_revision: Option<u64>,
+    retained_attachment_paths: Option<Vec<String>>,
     state: State<'_, TiangongApp>,
 ) -> Result<tiangong_app_state::app_state::InputCache, String> {
     if cache_key.trim().is_empty() {
@@ -2776,6 +2815,12 @@ pub async fn set_input_cache(
     drop(transaction);
 
     let mut cleanup_candidates = if applied { old_attachments } else { Vec::new() };
+    if applied {
+        if let Some(paths) = retained_attachment_paths {
+            let dropped = state.set_retained_input_attachments(&cache_key, paths);
+            cleanup_candidates.extend(raw_attachments_for_paths(dropped));
+        }
+    }
     let mut claim_error = None;
     if let Some(revision) = claim_revision {
         if stored.revision != revision {
@@ -2826,6 +2871,7 @@ pub(crate) async fn cleanup_unreferenced_input_attachments(
         return;
     }
     let claimed_paths = state.claimed_input_attachment_paths();
+    let retained_paths = state.retained_input_attachment_paths();
     // 引用扫描需要遍历消息内容（完整 Session 字段）。session 真相源归磁盘
     //（issue #245）：先在锁外拿到会话 id 列表，再逐个从磁盘 load 扫描媒体引用，
     // 避免在 app-state 锁内做文件 IO。
@@ -2843,6 +2889,7 @@ pub(crate) async fn cleanup_unreferenced_input_attachments(
     let mut referenced = state
         .with_state_read(|core_state| {
             let mut paths = claimed_paths;
+            paths.extend(retained_paths);
             for cache in core_state.input_caches.values() {
                 paths.extend(cache.attachments.iter().map(|item| item.source.clone()));
             }
@@ -3174,6 +3221,9 @@ pub async fn remove_input_cache(
         .await?;
     attachments.extend(raw_attachments_for_paths(
         state.release_any_input_send_claim(&cache_key),
+    ));
+    attachments.extend(raw_attachments_for_paths(
+        state.clear_retained_input_attachments(&cache_key),
     ));
     state.mark_input_cache_discarded(&cache_key);
     cleanup_unreferenced_input_attachments(state.inner(), attachments).await;

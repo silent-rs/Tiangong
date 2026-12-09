@@ -33,6 +33,9 @@ pub struct TiangongApp {
     /// 前端冻结发送快照后、真正进入 send_message 前的附件租约。
     /// 该租约让输入缓存清理不会删掉已被本次发送冻结的归档路径。
     input_send_claims: Mutex<HashMap<String, InputSendClaim>>,
+    /// 前端输入队列及暂存草稿仍引用的归档附件路径（cache_key → 路径列表）。
+    /// 避免草稿清空或临时覆盖时 `cleanup_unreferenced_input_attachments` 提前删盘。
+    retained_input_attachments: Mutex<HashMap<String, Vec<String>>>,
     /// 当前进程已明确丢弃/删除的输入缓存键，阻止迟到写入复活。
     discarded_input_caches: Mutex<HashSet<String>>,
     pub config: CoreConfigProvider,
@@ -178,6 +181,7 @@ impl TiangongApp {
             input_cache_update_locks: Mutex::new(HashMap::new()),
             delivered_input_revisions: Mutex::new(HashMap::new()),
             input_send_claims: Mutex::new(HashMap::new()),
+            retained_input_attachments: Mutex::new(HashMap::new()),
             discarded_input_caches: Mutex::new(HashSet::new()),
             config,
             remote_turn_waiters: Mutex::new(HashMap::new()),
@@ -706,6 +710,12 @@ impl TiangongApp {
         };
         claims.remove(session_id);
         drop(claims);
+        let mut retained = match self.retained_input_attachments.lock() {
+            Ok(guard) => guard,
+            Err(err) => err.into_inner(),
+        };
+        retained.remove(session_id);
+        drop(retained);
         let mut discarded = match self.discarded_input_caches.lock() {
             Ok(guard) => guard,
             Err(err) => err.into_inner(),
@@ -831,6 +841,53 @@ impl TiangongApp {
         claims
             .values()
             .flat_map(|claim| claim.attachment_paths.iter().cloned())
+            .collect()
+    }
+
+    /// 更新指定会话输入队列/暂存草稿仍引用的附件路径集合，返回不再被引用的旧路径。
+    pub fn set_retained_input_attachments(
+        &self,
+        cache_key: &str,
+        paths: Vec<String>,
+    ) -> Vec<String> {
+        let mut retained = match self.retained_input_attachments.lock() {
+            Ok(guard) => guard,
+            Err(err) => err.into_inner(),
+        };
+        let next_set: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let removed = retained
+            .get(cache_key)
+            .map(|prev| {
+                prev.iter()
+                    .filter(|path| !next_set.contains(path.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if paths.is_empty() {
+            retained.remove(cache_key);
+        } else {
+            retained.insert(cache_key.to_string(), paths);
+        }
+        removed
+    }
+
+    pub fn clear_retained_input_attachments(&self, cache_key: &str) -> Vec<String> {
+        let mut retained = match self.retained_input_attachments.lock() {
+            Ok(guard) => guard,
+            Err(err) => err.into_inner(),
+        };
+        retained.remove(cache_key).unwrap_or_default()
+    }
+
+    pub fn retained_input_attachment_paths(&self) -> HashSet<String> {
+        let retained = match self.retained_input_attachments.lock() {
+            Ok(guard) => guard,
+            Err(err) => err.into_inner(),
+        };
+        retained
+            .values()
+            .flat_map(|paths| paths.iter().cloned())
             .collect()
     }
 
@@ -1523,5 +1580,31 @@ mod tests {
             .await
             .expect("正确所有者释放后等待方应继续")
             .expect("等待任务不应失败");
+    }
+
+    #[test]
+    fn retained_input_attachments_track_and_release_per_session() {
+        let app = TiangongApp::new();
+        assert!(app.retained_input_attachment_paths().is_empty());
+
+        let dropped = app.set_retained_input_attachments(
+            "session-q",
+            vec!["/media/a.png".to_string(), "/media/b.png".to_string()],
+        );
+        assert!(dropped.is_empty());
+        let retained = app.retained_input_attachment_paths();
+        assert!(retained.contains("/media/a.png"));
+        assert!(retained.contains("/media/b.png"));
+
+        let dropped =
+            app.set_retained_input_attachments("session-q", vec!["/media/b.png".to_string()]);
+        assert_eq!(dropped, vec!["/media/a.png".to_string()]);
+        let retained = app.retained_input_attachment_paths();
+        assert!(!retained.contains("/media/a.png"));
+        assert!(retained.contains("/media/b.png"));
+
+        let cleared = app.clear_retained_input_attachments("session-q");
+        assert_eq!(cleared, vec!["/media/b.png".to_string()]);
+        assert!(app.retained_input_attachment_paths().is_empty());
     }
 }

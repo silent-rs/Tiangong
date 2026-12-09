@@ -1073,6 +1073,10 @@ export function MessageInput({
       return;
     }
     enqueueInputMessage(targetCacheKey);
+    // 若在等待微任务或批处理期间当前轮已回到空闲，立即放行，避免消息死在队列中。
+    if (!useStore.getState().sessionRunStatuses[targetCacheKey]) {
+      void useStore.getState().dequeueNextQueuedInput(targetCacheKey);
+    }
   };
 
   const handleAttachFiles = async () => {

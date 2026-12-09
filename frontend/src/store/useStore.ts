@@ -151,6 +151,25 @@ interface InputCacheSyncQueue {
 }
 
 const inputCacheSyncQueues = new Map<string, InputCacheSyncQueue>();
+// 正在执行队列投递（steerQueuedInputMessage）的会话集合：用于避免重入并发投递，
+// 并由 steerQueuedInputMessage 在回填暂存草稿后统一接续下一条队列消息。
+const activeQueuedDeliveries = new Set<string>();
+// 队列投递期间需要临时保护的归档附件路径（含正在投递项与暂存草稿的附件），
+// 防止 set_input_cache 清理逻辑把尚未落库或暂离草稿区的归档文件误删。
+const transientRetainedAttachments = new Map<string, string[]>();
+
+function collectRetainedAttachmentPaths(state: AppState, cacheKey: string): string[] {
+  const paths = new Set<string>();
+  for (const item of state.inputQueues[cacheKey] ?? []) {
+    for (const attachment of item.attachments) {
+      if (attachment.source) paths.add(attachment.source);
+    }
+  }
+  for (const source of transientRetainedAttachments.get(cacheKey) ?? []) {
+    if (source) paths.add(source);
+  }
+  return Array.from(paths);
+}
 
 function sameAttachments(left: RawAttachment[], right: RawAttachment[]): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
@@ -635,13 +654,19 @@ function applyEventToSessionView(
   let streamingContent = current.streamingContent;
   let streamingReasoningContent = current.streamingReasoningContent;
 
-  // title_changed 是纯通知事件，不改变对话运行状态（自动/手动标题变更都会发）。
-  if (
-    event.type !== 'done'
-    && event.type !== 'error'
-    && event.type !== 'title_changed'
-    && runStatus === 'idle'
-  ) {
+  // 纯通知、统计、快照或终态类事件不应把已空闲会话重新拉回执行中，
+  // 否则晚到事件会把会话锁死在 executing，导致输入队列无法放行且「立即发送」走 append 失败。
+  const passiveWhenIdle = event.type === 'done'
+    || event.type === 'error'
+    || event.type === 'title_changed'
+    || event.type === 'context_compressed'
+    || event.type === 'turn_elapsed'
+    || event.type === 'index_status'
+    || event.type === 'token_usage'
+    || event.type === 'deferred_tool_injections_changed'
+    || event.type === 'agent_notification'
+    || event.type === 'session_message_upsert';
+  if (!passiveWhenIdle && runStatus === 'idle') {
     runStatus = 'executing';
   }
 
@@ -1666,6 +1691,7 @@ export const useStore = create<AppState>((set, get) => ({
         cacheKey,
         submitted,
         submittedClaimRevision ?? undefined,
+        collectRetainedAttachmentPaths(get(), cacheKey),
       );
       if (
         inputCacheSyncQueues.get(cacheKey) !== queue
@@ -1794,22 +1820,26 @@ export const useStore = create<AppState>((set, get) => ({
           true,
         );
         settledCache = inputCaches[cacheKey];
-        const isCurrent = state.activeSessionId === cacheKey;
-        return {
-          inputCaches,
-          runStatus: isCurrent ? 'executing' : state.runStatus,
-          sessionRunStatuses: {
-            ...state.sessionRunStatuses,
-            [cacheKey]: 'executing',
-          },
-        };
+        // 发送前已置为 executing；若 await 期间（含新对话 switchSession/getSessions）
+        // 本轮已收到终态事件回到空闲，此处不得无条件覆写回 executing，否则会话会永久卡死。
+        return { inputCaches };
       });
       if (settledCache) {
         syncInputCacheInBackground(get().syncInputCache(cacheKey, settledCache));
       }
+      // 若本轮在 is_sending 期间已结束导致早先的自动放行被避让，发送态收尾后立即补放行。
+      if (
+        !activeQueuedDeliveries.has(cacheKey)
+        && !get().sessionRunStatuses[cacheKey]
+        && (get().inputQueues[cacheKey]?.length ?? 0) > 0
+      ) {
+        void get().dequeueNextQueuedInput(cacheKey);
+      }
       return true;
     } catch (error) {
       console.error('发送消息失败:', error);
+      const errorText = error instanceof Error ? error.message : String(error);
+      const backendAlreadyRunning = errorText.includes('目标会话已在执行');
       let settledCache: InputCache | undefined;
       set((state) => {
         const inputCaches = settleInputCacheSend(
@@ -1819,9 +1849,37 @@ export const useStore = create<AppState>((set, get) => ({
           false,
         );
         settledCache = inputCaches[cacheKey];
+        const isCurrent = state.activeSessionId === cacheKey;
+        const viewCache = sessionViewCaches.get(cacheKey);
+        if (backendAlreadyRunning) {
+          // 后端明确回报该会话正在执行：以运行态为准，不得清回 idle，
+          // 否则后续队列放行与「立即发送」仍会反复撞上 NewTurn 拒绝。
+          if (viewCache && viewCache.runStatus === 'idle') {
+            sessionViewCaches.set(cacheKey, {
+              ...viewCache,
+              runStatus: 'executing',
+              runSummary: viewCache.runSummary || '正在处理',
+            });
+          }
+          return {
+            inputCaches,
+            runStatus: isCurrent ? 'executing' : state.runStatus,
+            runSummary: isCurrent ? (state.runSummary || '正在处理') : state.runSummary,
+            sessionRunStatuses: {
+              ...state.sessionRunStatuses,
+              [cacheKey]: state.sessionRunStatuses[cacheKey] || 'executing',
+            },
+          };
+        }
         // 投递失败：回滚发送前置的执行态，否则界面会永久停在「执行中」
         // ——本轮没有 Core 事件流，不会有 done/error 事件来收尾。
-        const isCurrent = state.activeSessionId === cacheKey;
+        if (viewCache && viewCache.runStatus !== 'idle') {
+          sessionViewCaches.set(cacheKey, {
+            ...viewCache,
+            runStatus: 'idle',
+            runSummary: '',
+          });
+        }
         const sessionRunStatuses = { ...state.sessionRunStatuses };
         delete sessionRunStatuses[cacheKey];
         return {
@@ -1875,10 +1933,38 @@ export const useStore = create<AppState>((set, get) => ({
           appended,
         );
         settledCache = inputCaches[sessionId];
+        if (!appended) {
+          // 后端明确回报当前无活跃任务：纠正前端残留的 executing 状态，
+          // 避免队列永远等不到终态、点击「立即发送」反复走 append 失败。
+          const viewCache = sessionViewCaches.get(sessionId);
+          if (viewCache && viewCache.runStatus !== 'idle') {
+            sessionViewCaches.set(sessionId, {
+              ...viewCache,
+              runStatus: 'idle',
+              runSummary: '',
+            });
+          }
+          const sessionRunStatuses = { ...state.sessionRunStatuses };
+          delete sessionRunStatuses[sessionId];
+          const isCurrent = state.activeSessionId === sessionId;
+          return {
+            inputCaches,
+            sessionRunStatuses,
+            ...(isCurrent ? { runStatus: 'idle', runSummary: '' } : {}),
+          };
+        }
         return { inputCaches };
       });
       if (settledCache) {
         syncInputCacheInBackground(get().syncInputCache(sessionId, settledCache));
+      }
+      // 若追加期间本轮已结束（或后端回报已空闲），发送态解除后补放行队列。
+      if (
+        !activeQueuedDeliveries.has(sessionId)
+        && !get().sessionRunStatuses[sessionId]
+        && (get().inputQueues[sessionId]?.length ?? 0) > 0
+      ) {
+        void get().dequeueNextQueuedInput(sessionId);
       }
       return appended;
     } catch (error) {
@@ -1891,6 +1977,13 @@ export const useStore = create<AppState>((set, get) => ({
       });
       if (settledCache) {
         syncInputCacheInBackground(get().syncInputCache(sessionId, settledCache));
+      }
+      if (
+        !activeQueuedDeliveries.has(sessionId)
+        && !get().sessionRunStatuses[sessionId]
+        && (get().inputQueues[sessionId]?.length ?? 0) > 0
+      ) {
+        void get().dequeueNextQueuedInput(sessionId);
       }
       return false;
     }
@@ -1960,9 +2053,12 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   removeQueuedInputMessage: (cacheKey, messageId) => {
+    let removedHadAttachments = false;
     set((state) => {
       const queue = state.inputQueues[cacheKey];
-      if (!queue?.some((message) => message.id === messageId)) return state;
+      const target = queue?.find((message) => message.id === messageId);
+      if (!queue || !target) return state;
+      removedHadAttachments = target.attachments.length > 0;
       return {
         inputQueues: {
           ...state.inputQueues,
@@ -1970,6 +2066,12 @@ export const useStore = create<AppState>((set, get) => ({
         },
       };
     });
+    if (removedHadAttachments) {
+      const currentCache = get().inputCaches[cacheKey];
+      if (currentCache) {
+        syncInputCacheInBackground(get().syncInputCache(cacheKey, currentCache));
+      }
+    }
   },
 
   moveQueuedInputMessage: (cacheKey, fromIndex, toIndex) => {
@@ -2014,11 +2116,13 @@ export const useStore = create<AppState>((set, get) => ({
 
   steerQueuedInputMessage: async (cacheKey, messageId, options) => {
     const state = get();
+    if (activeQueuedDeliveries.has(cacheKey)) return false;
+    const cache = state.inputCaches[cacheKey];
+    if (cache?.is_sending) return false;
     const queue = state.inputQueues[cacheKey] ?? [];
     const index = queue.findIndex((message) => message.id === messageId);
     if (index < 0) return false;
     const message = queue[index];
-    const cache = state.inputCaches[cacheKey];
     const hasDraft = !!cache && (cache.text.trim().length > 0 || cache.attachments.length > 0);
     const preserveDraft = options?.preserveDraft === true;
     // 默认：草稿非空时先入队保底，避免被队列消息覆盖丢失；排到队首，本轮投递后最先放行。
@@ -2042,48 +2146,106 @@ export const useStore = create<AppState>((set, get) => ({
       get().setInputCacheText(cacheKey, savedDraft.text);
       get().setInputCacheAttachments(cacheKey, savedDraft.attachments);
     };
-    set((current) => {
-      const remaining = (current.inputQueues[cacheKey] ?? []).filter((item) => item.id !== messageId);
-      return {
-        inputQueues: {
-          ...current.inputQueues,
-          [cacheKey]: draftMessage ? [draftMessage, ...remaining] : remaining,
-        },
-      };
-    });
+    activeQueuedDeliveries.add(cacheKey);
+    const retainedDuringDelivery = [
+      ...message.attachments.map((attachment) => attachment.source),
+      ...(savedDraft?.attachments.map((attachment) => attachment.source) ?? []),
+    ];
+    if (retainedDuringDelivery.length > 0) {
+      transientRetainedAttachments.set(cacheKey, retainedDuringDelivery);
+    }
 
-    get().setInputCacheText(cacheKey, message.text);
-    get().setInputCacheAttachments(cacheKey, message.attachments);
-    const latest = get().inputCaches[cacheKey];
-    if (!latest) return false;
-    // 仅附件时发送空文本，宿主负责追加中性的模型指令（见 MessageInput.handleSend）。
-    const content = message.text.trim();
-    const isIdle = !get().sessionRunStatuses[cacheKey];
-    // 队列项原样投递时保留插件渲染声明（未经用户编辑）。
-    const delivered = isIdle
-      ? await get().sendMessage(cacheKey, content, latest.attachments, latest.revision, undefined, undefined, message.render)
-      : await get().appendMessage(cacheKey, content, latest.attachments, latest.revision, message.render);
-    if (!delivered) {
-      // 失败回插队首并清空草稿（内容仍在队列，不丢失）。
+    let delivered = false;
+    try {
       set((current) => {
-        const currentQueue = current.inputQueues[cacheKey] ?? [];
-        if (currentQueue.some((item) => item.id === message.id)) return current;
+        const remaining = (current.inputQueues[cacheKey] ?? []).filter((item) => item.id !== messageId);
         return {
-          inputQueues: { ...current.inputQueues, [cacheKey]: [message, ...currentQueue] },
+          inputQueues: {
+            ...current.inputQueues,
+            [cacheKey]: draftMessage ? [draftMessage, ...remaining] : remaining,
+          },
         };
       });
-      get().setInputCacheText(cacheKey, '');
-      get().setInputCacheAttachments(cacheKey, []);
+
+      get().setInputCacheText(cacheKey, message.text);
+      get().setInputCacheAttachments(cacheKey, message.attachments);
+      const latest = get().inputCaches[cacheKey];
+      if (!latest) return false;
+      // 仅附件时发送空文本，宿主负责追加中性的模型指令（见 MessageInput.handleSend）。
+      const content = message.text.trim();
+      const wasIdle = !get().sessionRunStatuses[cacheKey];
+      // 队列项原样投递时保留插件渲染声明（未经用户编辑）。
+      delivered = wasIdle
+        ? await get().sendMessage(cacheKey, content, latest.attachments, latest.revision, undefined, undefined, message.render)
+        : await get().appendMessage(cacheKey, content, latest.attachments, latest.revision, message.render);
+
+      // 双向状态纠正回落：
+      // 1) 前端误判为运行中（走 appendMessage），但后端回报无活跃任务并将状态纠正为空闲
+      //    → 立即回落到 sendMessage 开启新轮，避免点击「立即发送」反复失败。
+      if (!delivered && !wasIdle && !get().sessionRunStatuses[cacheKey]) {
+        const retryCache = get().inputCaches[cacheKey];
+        if (retryCache && !retryCache.is_sending) {
+          delivered = await get().sendMessage(
+            cacheKey,
+            content,
+            retryCache.attachments,
+            retryCache.revision,
+            undefined,
+            undefined,
+            message.render,
+          );
+        }
+      }
+      // 2) 手动「立即发送」时前端误判为空闲（走 sendMessage），但后端回报正在执行并将状态纠正为运行中
+      //    → 立即改走 appendMessage 作为引导投递（自动放行不打断正在执行的轮次，回插等待该轮结束）。
+      if (!delivered && wasIdle && !preserveDraft && Boolean(get().sessionRunStatuses[cacheKey])) {
+        const retryCache = get().inputCaches[cacheKey];
+        if (retryCache && !retryCache.is_sending) {
+          delivered = await get().appendMessage(
+            cacheKey,
+            content,
+            retryCache.attachments,
+            retryCache.revision,
+            message.render,
+          );
+        }
+      }
+
+      if (!delivered) {
+        // 失败回插队首并清空草稿（内容仍在队列，不丢失）。
+        set((current) => {
+          const currentQueue = current.inputQueues[cacheKey] ?? [];
+          if (currentQueue.some((item) => item.id === message.id)) return current;
+          return {
+            inputQueues: { ...current.inputQueues, [cacheKey]: [message, ...currentQueue] },
+          };
+        });
+        get().setInputCacheText(cacheKey, '');
+        get().setInputCacheAttachments(cacheKey, []);
+        restoreSavedDraft();
+        return false;
+      }
       restoreSavedDraft();
-      return false;
+      return true;
+    } finally {
+      transientRetainedAttachments.delete(cacheKey);
+      activeQueuedDeliveries.delete(cacheKey);
+      // 若本条投递触发的轮次在 await 返回前就已结束，解除保护后立即接续下一条队列消息。
+      if (
+        delivered
+        && !get().sessionRunStatuses[cacheKey]
+        && !get().inputCaches[cacheKey]?.is_sending
+        && (get().inputQueues[cacheKey]?.length ?? 0) > 0
+      ) {
+        void get().dequeueNextQueuedInput(cacheKey);
+      }
     }
-    restoreSavedDraft();
-    return true;
   },
 
   dequeueNextQueuedInput: async (cacheKey) => {
     const state = get();
     if (state.sessionRunStatuses[cacheKey]) return false;
+    if (activeQueuedDeliveries.has(cacheKey)) return false;
     const cache = state.inputCaches[cacheKey];
     // 只避让进行中的发送事务；输入框草稿不阻塞放行（投递后回填）。
     if (cache?.is_sending) return false;
@@ -2105,7 +2267,12 @@ export const useStore = create<AppState>((set, get) => ({
     set((state) => {
       const inputCaches = setInputCacheSending(state.inputCaches, sessionId, true);
       sendingCache = inputCaches[sessionId];
-      return { inputCaches };
+      const isCurrent = state.activeSessionId === sessionId;
+      return {
+        inputCaches,
+        runStatus: isCurrent ? 'executing' : state.runStatus,
+        sessionRunStatuses: { ...state.sessionRunStatuses, [sessionId]: 'executing' },
+      };
     });
     try {
       if (sendingCache) {
@@ -2125,24 +2292,38 @@ export const useStore = create<AppState>((set, get) => ({
       set((state) => {
         const inputCaches = setInputCacheSending(state.inputCaches, sessionId, false);
         settledCache = inputCaches[sessionId];
-        const isCurrent = state.activeSessionId === sessionId;
-        return {
-          inputCaches,
-          runStatus: isCurrent ? 'executing' : state.runStatus,
-          sessionRunStatuses: { ...state.sessionRunStatuses, [sessionId]: 'executing' },
-        };
+        return { inputCaches };
       });
       if (settledCache) {
         syncInputCacheInBackground(get().syncInputCache(sessionId, settledCache));
       }
+      if (
+        !activeQueuedDeliveries.has(sessionId)
+        && !get().sessionRunStatuses[sessionId]
+        && (get().inputQueues[sessionId]?.length ?? 0) > 0
+      ) {
+        void get().dequeueNextQueuedInput(sessionId);
+      }
       return true;
     } catch (error) {
       console.error('编辑重发失败:', error);
+      const errorText = error instanceof Error ? error.message : String(error);
+      const backendAlreadyRunning = errorText.includes('目标会话正在执行');
       let settledCache: InputCache | undefined;
       set((state) => {
         const inputCaches = setInputCacheSending(state.inputCaches, sessionId, false);
         settledCache = inputCaches[sessionId];
-        return { inputCaches };
+        if (backendAlreadyRunning) {
+          return { inputCaches };
+        }
+        const isCurrent = state.activeSessionId === sessionId;
+        const sessionRunStatuses = { ...state.sessionRunStatuses };
+        delete sessionRunStatuses[sessionId];
+        return {
+          inputCaches,
+          runStatus: isCurrent ? 'idle' : state.runStatus,
+          sessionRunStatuses,
+        };
       });
       if (settledCache) {
         syncInputCacheInBackground(get().syncInputCache(sessionId, settledCache));
@@ -2190,6 +2371,25 @@ export const useStore = create<AppState>((set, get) => ({
         });
         if (cacheKey && settledCache) {
           syncInputCacheInBackground(get().syncInputCache(cacheKey, settledCache));
+        }
+      } else if (!get().inputCaches[cacheKey]?.is_sending) {
+        // 后端在投递临界区之后仍确认无活跃任务：说明前端停留在陈旧的 executing 状态，
+        // 主动归位空闲并放行队列，避免会话永远卡在「正在取消...」。
+        const cache = sessionViewCaches.get(cacheKey);
+        if (cache && cache.runStatus !== 'idle') {
+          sessionViewCaches.set(cacheKey, { ...cache, runStatus: 'idle', runSummary: '' });
+        }
+        set((state) => {
+          const sessionRunStatuses = { ...state.sessionRunStatuses };
+          delete sessionRunStatuses[cacheKey];
+          const isCurrent = state.activeSessionId === cacheKey || state.newConversationId === cacheKey;
+          return {
+            sessionRunStatuses,
+            ...(isCurrent ? { runStatus: 'idle', runSummary: '' } : {}),
+          };
+        });
+        if ((get().inputQueues[cacheKey]?.length ?? 0) > 0) {
+          void get().dequeueNextQueuedInput(cacheKey);
         }
       }
       return cancelled;
@@ -2405,6 +2605,9 @@ export const useStore = create<AppState>((set, get) => ({
     const previousStatuses = state.sessionRunStatuses;
     const currentSessionId = state.activeSessionId || state.newConversationId;
     const sessionRunStatuses = { ...previousStatuses };
+    // 记录本批事件中明确收尾（done / error / 手动上下文管理完成）的会话，
+    // 即使起轮与终态落在同一批 16ms 事件里（previousStatuses 中尚无记录）也能触发队列放行。
+    const settledSessions = new Set<string>();
     let currentCache: SessionViewCache | null = null;
     let refreshCurrentAgents = false;
     // 标题变更直接更新内存中的会话标题，不触发整表 sessions_updated 刷新。
@@ -2469,6 +2672,17 @@ export const useStore = create<AppState>((set, get) => ({
       const next = applyEventToSessionView(initial, event);
       sessionViewCaches.set(sessionId, next);
 
+      if (
+        next.runStatus === 'idle'
+        && (
+          event.type === 'done'
+          || event.type === 'error'
+          || (event.type === 'context_compressed' && initial.contextManagementPending)
+        )
+      ) {
+        settledSessions.add(sessionId);
+      }
+
       if (next.runStatus === 'idle') delete sessionRunStatuses[sessionId];
       else sessionRunStatuses[sessionId] = next.runStatus;
 
@@ -2509,13 +2723,20 @@ export const useStore = create<AppState>((set, get) => ({
 
     const nextState = get();
     const appIsForeground = document.visibilityState === 'visible' && document.hasFocus();
-    for (const sessionId of Object.keys(previousStatuses)) {
+    const transitionedSessions = new Set<string>([
+      ...Object.keys(previousStatuses),
+      ...settledSessions,
+    ]);
+    for (const sessionId of transitionedSessions) {
       if (!nextState.sessionRunStatuses[sessionId]) {
-        // 执行结束的会话若留有输入队列且草稿为空，自动放行队首。
+        // 执行结束的会话若留有输入队列，自动放行队首（草稿不阻塞，投递后回填）。
         if ((nextState.inputQueues[sessionId]?.length ?? 0) > 0) {
           void get().dequeueNextQueuedInput(sessionId);
         }
-        if (sessionId !== nextState.activeSessionId || !appIsForeground) {
+        if (
+          previousStatuses[sessionId]
+          && (sessionId !== nextState.activeSessionId || !appIsForeground)
+        ) {
           // 中枢对话不发系统完成通知：中枢的反馈在自身对话里呈现（§9），
           // 系统通知留给普通后台会话。
           if (sessionId === CENTRAL_SESSION_ID) continue;

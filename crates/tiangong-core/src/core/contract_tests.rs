@@ -156,3 +156,67 @@ async fn steer_during_manual_compression_cancels_and_starts_turn() {
     routes["deferred-steer"].assert_hits(1);
     core.shutdown_join().expect("关闭失败");
 }
+
+/// 收到 `StreamEvent::Done` 瞬间立即投递下一条排队消息（模拟前端输入队列自动放行）：
+/// 即使紧贴终态收尾窗口连发多轮，也绝不能误报 `WorkerStopped` 或被 `drop(cmd_rx)` 吞掉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_deliver_on_done_reliably_chains_queued_turns() {
+    let (env, sid) = TestEnv::new("chain-on-done");
+    let server = wiremock::MockServer::start().await;
+    const CASES: &[(&str, &str)] = &[
+        ("CHAIN-MSG-1", "完成第1轮"),
+        ("CHAIN-MSG-2", "完成第2轮"),
+        ("CHAIN-MSG-3", "完成第3轮"),
+        ("CHAIN-MSG-4", "完成第4轮"),
+        ("CHAIN-MSG-5", "完成第5轮"),
+    ];
+    let routes = mount_prompt_router(
+        &server,
+        CASES
+            .iter()
+            .map(|&(tag, reply)| {
+                PromptRoute::new(
+                    tag,
+                    latest_user_contains(tag),
+                    MockReply::sse(stream_text_chunks(&[reply])),
+                )
+            })
+            .collect(),
+    )
+    .await;
+    let (core, mut events) = super::test_support::core_for(&env, &sid, &server.uri());
+
+    for (idx, &(tag, _)) in CASES.iter().enumerate() {
+        let step = idx + 1;
+        let message_id = format!("chain-msg-{step}");
+        core.deliver(AgentInputKind::prepared_with_id(
+            message_id,
+            vec![tiangong_types::ContentBlock::text(format!(
+                "{tag} 队列自动接续测试"
+            ))],
+        ))
+        .unwrap_or_else(|error| panic!("第 {step} 轮在 Done 后立即投递失败：{error}"));
+        // 一收到本轮 Done 立刻不加任何延迟地投递下一条，直接撞击收尾竞态窗口。
+        events.wait_done_count(step);
+    }
+
+    wait_idle(&sid).await;
+    for &(tag, _) in CASES {
+        routes[tag].assert_hits(1);
+    }
+    let session = env.load_session(&sid);
+    for idx in 1..=CASES.len() {
+        let message_id = format!("chain-msg-{idx}");
+        let status = session
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .and_then(|message| message.turn_status());
+        assert_eq!(
+            status,
+            Some(TurnStatus::Success),
+            "第 {idx} 条排队消息必须完整执行并落盘为 Success"
+        );
+    }
+    core.shutdown_join().expect("关闭失败");
+}
