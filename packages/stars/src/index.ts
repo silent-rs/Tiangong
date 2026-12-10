@@ -1,0 +1,72 @@
+export * from './types';
+export {
+  StarsEngine,
+  createStarsEngine,
+  isValidAnchorId,
+  DEFAULT_EPHEMERAL_POLICY,
+  type PopoverController,
+  type ManagedRuntimeBridgeClient,
+} from './core/engine';
+export { evaluateWhen } from './core/condition';
+export { StarsCommandBus, HOST_COMMAND_OWNER } from './core/command-bus';
+export { StarsEventBus } from './core/event-bus';
+export {
+  validateScopedCss,
+  validateCssTokenValue,
+  sanitizeCssNamespace,
+  type CssValidationOptions,
+  type CssValidationResult,
+} from './style/css-guard';
+export { StyleManager, DEFAULT_ALLOWED_THEME_TOKENS, type StyleManagerOptions } from './style/style-manager';
+export {
+  StarsStateHub,
+  type StateDomainProvider,
+  type StateSubscriptionHandle,
+} from './state/state-hub';
+export { DEFAULT_STRICT_CSP, buildSandboxedSrcDoc, type BuildIframeDocumentOptions } from './sandbox/csp';
+export {
+  mountIframeHost,
+  type IframeHostOptions,
+  type IframeRenderSpec,
+  type MountedSandboxHandle,
+} from './sandbox/iframe-host';
+export { mountShadowHost, type ShadowHostOptions, type ShadowRenderSpec } from './sandbox/shadow-host';
+export { PopoverHost } from './popover/popover-host';
+export {
+  StarAnchorElement,
+  defineStarAnchor,
+  setDefaultStarsEngine,
+  getDefaultStarsEngine,
+} from './element/star-anchor';
+export { createGuestBridge, type GuestBridge } from './guest/bridge';
+
+import type { StarsEngineOptions } from './types';
+import { createStarsEngine, type StarsEngine } from './core/engine';
+import { PopoverHost } from './popover/popover-host';
+import { defineStarAnchor } from './element/star-anchor';
+
+export interface StarsRuntime {
+  engine: StarsEngine;
+  popovers: PopoverHost;
+  dispose(): void;
+}
+
+/**
+ * 一站式启动繁星（Stars）纯前端运行时：
+ * 创建 `StarsEngine` + 挂载顶层 `PopoverHost` + 注册 `<star-anchor>`（可自定义别名）。
+ */
+export function bootstrapStars(
+  options?: StarsEngineOptions & { tagName?: string },
+): StarsRuntime {
+  const engine = createStarsEngine(options);
+  const popovers = new PopoverHost(engine);
+  defineStarAnchor(engine, options?.tagName ?? 'star-anchor');
+  return {
+    engine,
+    popovers,
+    dispose() {
+      popovers.dispose();
+      engine.dispose();
+    },
+  };
+}
