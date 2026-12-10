@@ -1,21 +1,51 @@
-import { renderDocsView } from './views/docs';
-import { renderHomeView, type PlaygroundScenarioId, type PortalTab } from './views/home';
+import { bootstrapStars } from '@stars';
+import { createDocsLiveSandboxBundle, createDocsPlugin } from './plugins/docs-plugin';
+import { createHomeLayoutPlugin } from './plugins/home/layout-plugin';
+import { createHomeNestedBundle } from './plugins/home/nested-plugins';
+import { createNavPlugin, type PlaygroundScenarioId, type PortalTab } from './plugins/nav-plugin';
+import {
+  createSourceDrawerPlugin,
+  type PageSourceConfig,
+} from './plugins/source-drawer-plugin';
 import { initPlayground } from './views/playground';
+
+// 通过 Vite `?raw` 直接读取各页面正在执行的真实源码
+import indexHtmlRaw from './index.html?raw';
+import mainTsRaw from './main.ts?raw';
+import homeLayoutRaw from './plugins/home/layout-plugin.ts?raw';
+import homeNestedRaw from './plugins/home/nested-plugins.ts?raw';
+import navPluginRaw from './plugins/nav-plugin.ts?raw';
+import docsPluginRaw from './plugins/docs-plugin.ts?raw';
+import sourceDrawerRaw from './plugins/source-drawer-plugin.ts?raw';
+import playgroundTsRaw from './views/playground.ts?raw';
 
 const viewHome = document.getElementById('view-home')!;
 const viewDocs = document.getElementById('view-docs')!;
 const viewPlayground = document.getElementById('view-playground')!;
-const tabButtons = [...document.querySelectorAll<HTMLButtonElement>('.nav-tab[data-tab]')];
 const themeBtn = document.getElementById('theme-btn')!;
 const safeBtn = document.getElementById('safe-btn')!;
 const safeBanner = document.getElementById('safe-banner')!;
 const exitSafeBtn = document.getElementById('exit-safe-btn')!;
-const mountCountBadge = document.getElementById('pg-mount-count')!;
+const portalSafeBanner = document.getElementById('portal-safe-banner')!;
+const exitPortalSafeBtn = document.getElementById('exit-portal-safe-btn')!;
 
 let currentTab: PortalTab = 'home';
+let playgroundMountCount = 0;
+
+// ── 1. 启动「门户自举引擎」（具名 engineId: 'portal'）──
+
+const portalRuntime = bootstrapStars({
+  engineId: 'portal',
+  rootAnchor: 'portal.root',
+  protectedAnchors: ['portal.security.guard'],
+});
+const { engine: portalEngine } = portalRuntime;
+
+// ── 2. 启动独立的「Playground 实验引擎」（默认引擎，与门户自举引擎完全隔离）──
 
 function syncThemeUi(theme: 'light' | 'dark'): void {
   themeBtn.textContent = theme === 'dark' ? '切换亮色' : '切换暗色';
+  portalEngine.setTheme(theme);
 }
 
 function syncSafeModeUi(active: boolean): void {
@@ -24,27 +54,23 @@ function syncSafeModeUi(active: boolean): void {
   safeBtn.textContent = active ? '退出安全模式' : '安全模式';
 }
 
+function syncPortalSafeModeUi(active: boolean): void {
+  portalSafeBanner.setAttribute('data-active', String(active));
+}
+
 const playground = initPlayground(viewPlayground, {
   onThemeChange: syncThemeUi,
   onSafeModeChange: syncSafeModeUi,
   onStatsChange(mountCount) {
-    mountCountBadge.textContent = String(mountCount);
-    mountCountBadge.hidden = mountCount === 0;
+    playgroundMountCount = mountCount;
+    portalEngine.eventBus.emitHost('playground.statsChanged', { mountCount });
   },
 });
 
-const docs = renderDocsView(viewDocs, {
-  onRunScenario: runInPlayground,
-});
-
-renderHomeView(viewHome, {
-  onNavigate: switchTab,
-  onRunScenario: runInPlayground,
-});
+// ── 3. 注册门户宿主级 CommandBus 命令 ──
 
 function switchTab(tab: PortalTab, docSection?: string, updateHash = true): void {
   if (currentTab === 'playground' && tab !== 'playground') {
-    // 离开 Playground 时关闭浮层，避免遮挡 Home / Docs
     playground.runtime.popovers.dismissAll();
   }
   currentTab = tab;
@@ -53,12 +79,18 @@ function switchTab(tab: PortalTab, docSection?: string, updateHash = true): void
   viewDocs.hidden = tab !== 'docs';
   viewPlayground.hidden = tab !== 'playground';
 
-  tabButtons.forEach((btn) => {
-    btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-  });
+  portalEngine.eventBus.emitHost('portal.routeChanged', { tab, docSection });
 
   if (tab === 'docs' && docSection) {
-    requestAnimationFrame(() => docs.scrollToSection(docSection));
+    requestAnimationFrame(() => {
+      void portalEngine.commands
+        .execute(
+          { ownerId: '__host__', mountId: 'portal:router', anchor: 'portal.root', trust: 'trusted' },
+          'stars-docs.scrollTo',
+          { section: docSection },
+        )
+        .catch(() => {});
+    });
   }
   if (tab === 'playground') {
     requestAnimationFrame(() => playground.engine.refreshAllAnchors());
@@ -72,12 +104,190 @@ function switchTab(tab: PortalTab, docSection?: string, updateHash = true): void
   }
 }
 
-function runInPlayground(scenario: PlaygroundScenarioId): void {
-  switchTab('playground');
-  requestAnimationFrame(() => {
-    playground.runScenario(scenario);
-  });
+portalEngine.commands.registerHost(
+  'portal.navigate',
+  (args) => {
+    const obj = (args && typeof args === 'object' ? args : {}) as {
+      tab?: PortalTab;
+      section?: string;
+    };
+    const tab: PortalTab =
+      obj.tab === 'docs' || obj.tab === 'playground' || obj.tab === 'home' ? obj.tab : 'home';
+    switchTab(tab, obj.section);
+    return { ok: true, tab, section: obj.section };
+  },
+  { title: '切换门户页签（Home / Docs / Playground）' },
+);
+
+portalEngine.commands.registerHost(
+  'portal.runScenario',
+  (args) => {
+    const scenario =
+      args && typeof args === 'object' && 'scenario' in args
+        ? ((args as { scenario?: PlaygroundScenarioId }).scenario ?? 'insert-popover')
+        : 'insert-popover';
+    switchTab('playground');
+    requestAnimationFrame(() => playground.runScenario(scenario));
+    return { ok: true, scenario };
+  },
+  { title: '跳转至 Playground 并执行指定演练场景' },
+);
+
+portalEngine.commands.registerHost(
+  'portal.toggleTheme',
+  () => {
+    const next = playground.engine.getTheme() === 'dark' ? 'light' : 'dark';
+    playground.applyTheme(next);
+    return { theme: next };
+  },
+  { title: '同步切换整站亮暗主题' },
+);
+
+portalEngine.commands.registerHost(
+  'portal.toggleSource',
+  (args, caller) => portalEngine.commands.execute(caller, 'stars-source.toggle', args),
+  { title: '展开或隐藏当前页面的繁星自举源码' },
+);
+
+portalEngine.commands.registerHost(
+  'portal.togglePortalSafeMode',
+  () => {
+    const next = !portalEngine.isSafeMode();
+    portalEngine.setSafeMode(next);
+    syncPortalSafeModeUi(next);
+    return { safeMode: next };
+  },
+  { title: '切换门户自举安全模式（演示整站回退至 Light DOM）' },
+);
+
+// ── 4. 装配各页面自举插件，并按页签隔离源码面板上下文 ──
+
+const homeNested = createHomeNestedBundle(portalEngine);
+const docsSandbox = createDocsLiveSandboxBundle(portalEngine);
+
+portalEngine.use(
+  createNavPlugin({
+    getActiveTab: () => currentTab,
+    getPlaygroundMountCount: () => playgroundMountCount,
+  }),
+);
+portalEngine.use(createHomeLayoutPlugin());
+for (const plugin of homeNested.plugins) {
+  portalEngine.use(plugin);
 }
+portalEngine.use(createDocsPlugin());
+portalEngine.use(docsSandbox.plugin);
+
+const PAGE_SOURCE_CONFIGS: Record<PortalTab, PageSourceConfig> = {
+  home: {
+    pageLabel: 'Home 自举源码 · 实时编辑',
+    inspectEngine: portalEngine,
+    inspectLabel: 'portal.inspect()',
+    defaultTargetId: 'home-hero',
+    editables: homeNested.editables,
+    files: [
+      {
+        id: 'home-layout.ts',
+        label: 'layout.ts',
+        description: 'Home L1 骨架插件（plugins/home/layout-plugin.ts）：只声明 5 个 <star-anchor> 子锚点与兜底槽',
+        lang: 'ts',
+        code: homeLayoutRaw,
+      },
+      {
+        id: 'nested-plugins.ts',
+        label: 'nested-plugins.ts',
+        description: 'Home L2 / L3 独立嵌套插件装配与热更新工厂',
+        lang: 'ts',
+        code: homeNestedRaw,
+      },
+      {
+        id: 'source-drawer-plugin.ts',
+        label: 'source-drawer.ts',
+        description: '右侧实时编辑器自身也是通过 defineStarPlugin 挂载的插件',
+        lang: 'ts',
+        code: sourceDrawerRaw,
+      },
+      {
+        id: 'main.ts',
+        label: 'main.ts',
+        description: '门户双引擎启动与 Home 嵌套插件装配入口',
+        lang: 'ts',
+        code: mainTsRaw,
+      },
+    ],
+  },
+  docs: {
+    pageLabel: 'Docs 自举源码 · 文档页',
+    inspectEngine: portalEngine,
+    inspectLabel: 'portal.inspect()',
+    defaultTargetId: 'docs-plugin.ts',
+    editables: [docsSandbox.editable],
+    files: [
+      {
+        id: 'docs-plugin.ts',
+        label: 'docs-plugin.ts',
+        description: 'Docs 页面自举插件：声明章节目录、滚动命令与第 5 章子锚点',
+        lang: 'ts',
+        code: docsPluginRaw,
+      },
+      {
+        id: 'nav-plugin.ts',
+        label: 'nav-plugin.ts',
+        description: '三页签导航插件（CommandBus 路由切换 + EventBus 激活态同步）',
+        lang: 'ts',
+        code: navPluginRaw,
+      },
+      {
+        id: 'index.html',
+        label: 'index.html',
+        description: '原生 <star-anchor name="portal.page.docs" engine="portal"> 壳与兜底视图',
+        lang: 'html',
+        code: indexHtmlRaw,
+      },
+    ],
+  },
+  playground: {
+    pageLabel: 'Playground 实验台源码',
+    inspectEngine: playground.engine,
+    inspectLabel: 'playground.inspect()',
+    defaultTargetId: 'playground.ts',
+    editables: [],
+    files: [
+      {
+        id: 'playground.ts',
+        label: 'playground.ts',
+        description: 'Playground 独立实验引擎：五算子、日报插件包、LLM 咨询回流与跨插件协作源码',
+        lang: 'ts',
+        code: playgroundTsRaw,
+      },
+      {
+        id: 'main.ts',
+        label: 'main.ts',
+        description: '双引擎隔离配置（门户 engineId="portal" 与 Playground 默认引擎互不干扰）',
+        lang: 'ts',
+        code: mainTsRaw,
+      },
+      {
+        id: 'index.html',
+        label: 'index.html',
+        description: 'Playground 模拟宿主工作台 HTML 锚点结构',
+        lang: 'html',
+        code: indexHtmlRaw,
+      },
+    ],
+  },
+};
+
+portalEngine.use(
+  createSourceDrawerPlugin({
+    portalEngine,
+    pages: PAGE_SOURCE_CONFIGS,
+    initialOpen: true,
+    getActiveTab: () => currentTab,
+  }),
+);
+
+// ── 5. 宿主级逃生按钮、主题与 Hash 路由同步 ──
 
 function parseHashRoute(): { tab: PortalTab; docSection?: string } {
   const raw = window.location.hash.replace(/^#\/?/, '').trim();
@@ -89,13 +299,6 @@ function parseHashRoute(): { tab: PortalTab; docSection?: string } {
   }
   return { tab: 'home' };
 }
-
-tabButtons.forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const tab = btn.dataset.tab as PortalTab;
-    switchTab(tab);
-  });
-});
 
 document.getElementById('brand-home')!.addEventListener('click', () => {
   switchTab('home');
@@ -119,6 +322,11 @@ exitSafeBtn.addEventListener('click', () => {
   playground.setSafeMode(false);
 });
 
+exitPortalSafeBtn.addEventListener('click', () => {
+  portalEngine.setSafeMode(false);
+  syncPortalSafeModeUi(false);
+});
+
 window.addEventListener('keydown', (ev) => {
   if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.altKey && ev.key.toLowerCase() === 'r') {
     ev.preventDefault();
@@ -126,6 +334,5 @@ window.addEventListener('keydown', (ev) => {
   }
 });
 
-// 初始化路由（默认 Home，也可直接通过 #docs / #playground 深链直达）
 const initial = parseHashRoute();
 switchTab(initial.tab, initial.docSection, false);

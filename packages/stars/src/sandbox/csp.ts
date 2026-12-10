@@ -33,7 +33,7 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
 
   const baseStyle =
     options.autoSize === 'both'
-      ? '<style data-stars-base>:where(html,body){margin:0;padding:0;background:transparent;} :where(body){display:inline-block;overflow:hidden;}</style>'
+      ? '<style data-stars-base>:where(html){margin:0;padding:0;overflow:hidden;background:transparent;} :where(body){margin:0;padding:0;background:transparent;display:inline-block;width:max-content;}</style>'
       : options.autoSize === 'height'
         ? '<style data-stars-base>:where(html,body){margin:0;padding:0;background:transparent;} :where(body){overflow:hidden;}</style>'
         : '<style data-stars-base>:where(html,body){margin:0;background:transparent;}</style>';
@@ -215,8 +215,11 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
   function measureAndReportSize() {
     if (autoSize === 'none' || !document.body) return;
     var body = document.body;
-    var w = Math.ceil(Math.max(body.scrollWidth || 0, body.offsetWidth || 0));
-    var h = Math.ceil(Math.max(body.scrollHeight || 0, body.offsetHeight || 0));
+    var rect = body.getBoundingClientRect ? body.getBoundingClientRect() : { width: 0, height: 0 };
+    var rawW = Math.max(body.scrollWidth || 0, body.offsetWidth || 0, rect.width || 0);
+    var rawH = Math.max(body.scrollHeight || 0, body.offsetHeight || 0, rect.height || 0);
+    var w = Math.ceil(rawW + (autoSize === 'both' ? 2 : 0));
+    var h = Math.ceil(rawH + (autoSize === 'both' ? 2 : 0));
     if (w === lastW && h === lastH) return;
     lastW = w;
     lastH = h;

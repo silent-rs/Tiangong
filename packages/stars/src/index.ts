@@ -38,6 +38,8 @@ export {
   defineStarAnchor,
   setDefaultStarsEngine,
   getDefaultStarsEngine,
+  registerStarsEngine,
+  getRegisteredStarsEngine,
 } from './element/star-anchor';
 export { createGuestBridge, type GuestBridge } from './guest/bridge';
 
@@ -54,20 +56,21 @@ export interface StarsRuntime {
 
 /**
  * 一站式启动繁星（Stars）纯前端运行时：
- * 创建 `StarsEngine` + 挂载顶层 `PopoverHost` + 注册 `<star-anchor>`（可自定义别名）。
+ * 创建 `StarsEngine` + 挂载顶层 `PopoverHost` + 注册 `<star-anchor>`（支持 `engineId` 多引擎并存）。
  */
 export function bootstrapStars(
-  options?: StarsEngineOptions & { tagName?: string },
+  options?: StarsEngineOptions & { tagName?: string; engineId?: string },
 ): StarsRuntime {
   const engine = createStarsEngine(options);
   const popovers = new PopoverHost(engine);
-  defineStarAnchor(engine, options?.tagName ?? 'star-anchor');
+  const unregisterEngine = defineStarAnchor(engine, options?.tagName ?? 'star-anchor', options?.engineId);
   return {
     engine,
     popovers,
     dispose() {
       popovers.dispose();
       engine.dispose();
+      unregisterEngine();
     },
   };
 }

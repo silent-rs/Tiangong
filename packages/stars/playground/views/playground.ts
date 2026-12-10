@@ -6,7 +6,7 @@ import {
   type StarsRuntime,
   type ThemeMode,
 } from '@stars';
-import type { PlaygroundScenarioId } from './home';
+import type { PlaygroundScenarioId } from '../plugins/nav-plugin';
 
 export interface PlaygroundController {
   readonly runtime: StarsRuntime;
@@ -123,6 +123,53 @@ export function initPlayground(
     composerInput.style.height = `${Math.min(220, Math.max(52, composerInput.scrollHeight))}px`;
   }
   composerInput.addEventListener('input', autoGrowComposer);
+
+  // 为 Playground 左右分栏绑定可拖动调宽手柄
+  function bindColumnResizer(
+    handleEl: HTMLElement,
+    targetEl: HTMLElement,
+    direction: 'left' | 'right',
+    minW: number,
+    maxW: number,
+    defaultW: number,
+  ): void {
+    let dragging = false;
+    let startX = 0;
+    let startW = defaultW;
+
+    handleEl.addEventListener('pointerdown', (ev) => {
+      dragging = true;
+      startX = ev.clientX;
+      startW = targetEl.getBoundingClientRect().width || defaultW;
+      handleEl.setAttribute('data-dragging', 'true');
+      document.body.classList.add('is-resizing');
+      handleEl.setPointerCapture(ev.pointerId);
+      ev.preventDefault();
+    });
+    handleEl.addEventListener('pointermove', (ev) => {
+      if (!dragging) return;
+      const delta = direction === 'left' ? ev.clientX - startX : startX - ev.clientX;
+      const next = Math.min(maxW, Math.max(minW, Math.round(startW + delta)));
+      targetEl.style.width = `${next}px`;
+    });
+    const end = (ev: PointerEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      handleEl.removeAttribute('data-dragging');
+      document.body.classList.remove('is-resizing');
+      if (handleEl.hasPointerCapture(ev.pointerId)) {
+        handleEl.releasePointerCapture(ev.pointerId);
+      }
+    };
+    handleEl.addEventListener('pointerup', end);
+    handleEl.addEventListener('pointercancel', end);
+    handleEl.addEventListener('dblclick', () => {
+      targetEl.style.width = `${defaultW}px`;
+    });
+  }
+
+  bindColumnResizer(q('#pg-resize-left'), q('#pg-sidebar'), 'left', 220, 460, 296);
+  bindColumnResizer(q('#pg-resize-right'), q('#pg-right-col'), 'right', 280, 620, 390);
 
   function appendChatBubble(
     text: string,

@@ -22,14 +22,50 @@ interface ActiveRenderedMount {
 }
 
 let defaultEngine: StarsEngine | null = null;
+const namedEngines = new Map<string, StarsEngine>();
+const connectedAnchors = new Set<StarAnchorElement>();
 
 /** 更新全局默认繁星引擎（新挂载且未显式绑定 engine 的 `<star-anchor>` 自动接入）。 */
 export function setDefaultStarsEngine(engine: StarsEngine | null): void {
   defaultEngine = engine;
+  for (const anchor of connectedAnchors) {
+    if (!anchor.hasAttribute('engine')) {
+      anchor.rebindEngine();
+    }
+  }
 }
 
 export function getDefaultStarsEngine(): StarsEngine | null {
   return defaultEngine;
+}
+
+/**
+ * 按具名 ID 注册繁星引擎，供 `<star-anchor name="..." engine="<id>">` 声明式绑定，
+ * 适用于同页面并存多个隔离引擎（例如外层门户引擎 + 内嵌 Playground 引擎）。
+ */
+export function registerStarsEngine(name: string, engine: StarsEngine): () => void {
+  const key = name.trim();
+  if (!key) throw new Error('registerStarsEngine 缺少合法引擎名称');
+  namedEngines.set(key, engine);
+  for (const anchor of connectedAnchors) {
+    if (anchor.getAttribute('engine')?.trim() === key) {
+      anchor.rebindEngine();
+    }
+  }
+  return () => {
+    if (namedEngines.get(key) === engine) {
+      namedEngines.delete(key);
+      for (const anchor of connectedAnchors) {
+        if (anchor.getAttribute('engine')?.trim() === key) {
+          anchor.rebindEngine();
+        }
+      }
+    }
+  };
+}
+
+export function getRegisteredStarsEngine(name: string): StarsEngine | null {
+  return namedEngines.get(name.trim()) ?? null;
 }
 
 const ANCHOR_SHADOW_STYLES = `
@@ -229,7 +265,7 @@ const ANCHOR_SHADOW_STYLES = `
  */
 export class StarAnchorElement extends HTMLElement {
   static get observedAttributes(): string[] {
-    return ['name', 'scope', 'data-star-context'];
+    return ['name', 'scope', 'engine', 'data-star-context'];
   }
 
   private boundEngine: StarsEngine | null = null;
@@ -293,15 +329,24 @@ export class StarAnchorElement extends HTMLElement {
   }
 
   get engine(): StarsEngine | null {
-    return this.boundEngine ?? defaultEngine;
+    if (this.boundEngine) return this.boundEngine;
+    const engineId = this.getAttribute('engine')?.trim();
+    if (engineId) return namedEngines.get(engineId) ?? null;
+    return defaultEngine;
   }
 
   set engine(next: StarsEngine | null) {
     if (this.boundEngine === next) return;
+    this.boundEngine = next;
+    this.rebindEngine();
+  }
+
+  /** 当具名/默认引擎变更时重新登记锚点并刷新投影。 */
+  rebindEngine(): void {
     this.teardownAllRendered();
     this.unregister();
-    this.boundEngine = next;
-    if (this.isConnected) {
+    if (this.connected) {
+      this.syncAnchorAttributes();
       this.register();
       this.refresh();
     }
@@ -318,6 +363,7 @@ export class StarAnchorElement extends HTMLElement {
 
   connectedCallback(): void {
     this.connected = true;
+    connectedAnchors.add(this);
     this.syncAnchorAttributes();
     this.register();
     this.refresh();
@@ -325,13 +371,14 @@ export class StarAnchorElement extends HTMLElement {
 
   disconnectedCallback(): void {
     this.connected = false;
+    connectedAnchors.delete(this);
     this.teardownAllRendered();
     this.unregister();
   }
 
   attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void {
     if (oldValue === newValue) return;
-    if (name === 'name' || name === 'scope') {
+    if (name === 'name' || name === 'scope' || name === 'engine') {
       this.syncAnchorAttributes();
       if (this.connected) {
         this.teardownAllRendered();
@@ -551,6 +598,7 @@ export class StarAnchorElement extends HTMLElement {
       true,
     );
     let cleanup: (() => void) | undefined;
+    let updateCtxFn: ((nextCtx: AnchorContext) => void) | undefined;
     let mountedEl: HTMLElement | null = null;
     try {
       const result = render.render({
@@ -567,6 +615,7 @@ export class StarAnchorElement extends HTMLElement {
         wrapper.appendChild(result);
       } else if (result && typeof result === 'object' && 'element' in result) {
         mountedEl = result.element;
+        updateCtxFn = result.updateContext;
         cleanup = result.cleanup;
         wrapper.appendChild(result.element);
       }
@@ -575,7 +624,13 @@ export class StarAnchorElement extends HTMLElement {
     }
 
     return {
-      updateContext() {},
+      updateContext(nextCtx: AnchorContext) {
+        try {
+          updateCtxFn?.(nextCtx);
+        } catch (error) {
+          onFault('runtime-error', error instanceof Error ? error.message : String(error));
+        }
+      },
       setVisible(visible: boolean) {
         bridge.setVisible(visible);
       },
@@ -795,14 +850,18 @@ function computeMountSignature(
 
 /**
  * 向浏览器注册 `<star-anchor>`（或宿主自定义别名如 `<tg-anchor>`）原生 Web Component。
- * 重复调用时只更新默认引擎，不重复触发 `customElements.define`。
+ * 传 `engineId` 时注册为具名引擎而不覆盖默认全局引擎。
  */
-export function defineStarAnchor(engine: StarsEngine, tagName = 'star-anchor'): void {
-  setDefaultStarsEngine(engine);
-  if (typeof customElements === 'undefined') return;
-  if (!customElements.get(tagName)) {
+export function defineStarAnchor(
+  engine: StarsEngine,
+  tagName = 'star-anchor',
+  engineId?: string,
+): () => void {
+  const unregister = engineId ? registerStarsEngine(engineId, engine) : (setDefaultStarsEngine(engine), () => {});
+  if (typeof customElements !== 'undefined' && !customElements.get(tagName)) {
     customElements.define(tagName, class extends StarAnchorElement {});
   }
+  return unregister;
 }
 
 declare global {

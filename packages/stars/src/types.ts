@@ -109,7 +109,11 @@ export interface ElementMountContext {
 export type ElementRenderResult =
   | HTMLElement
   | (() => void)
-  | { element: HTMLElement; cleanup?: () => void };
+  | {
+      element: HTMLElement;
+      updateContext?: (ctx: AnchorContext) => void;
+      cleanup?: () => void;
+    };
 
 /** 三种可插拔渲染载体声明。 */
 export type StarRenderSpec =

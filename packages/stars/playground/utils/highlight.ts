@@ -1,4 +1,4 @@
-export type CodeLanguage = 'ts' | 'html' | 'bash';
+export type CodeLanguage = 'ts' | 'html' | 'css' | 'bash';
 
 export function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -75,30 +75,69 @@ function highlightTs(code: string): string {
   return out;
 }
 
-function highlightHtml(code: string): string {
-  const tagRe = /(<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9-]*\b[^>]*>)/g;
+/** 单遍词法扫描高亮 CSS（支持注释、@规则、CSS 变量、属性名、字符串、颜色/数值）。 */
+function highlightCss(code: string): string {
+  const tokenRe =
+    /(\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@[a-zA-Z-]+|--[a-zA-Z0-9_-]+|#[0-9a-fA-F]{3,8}\b|[a-zA-Z-]+(?=\s*:)|\b\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|s|ms|deg)?\b)/g;
+
   let out = '';
   let lastIndex = 0;
-  for (const match of code.matchAll(tagRe)) {
+  for (const match of code.matchAll(tokenRe)) {
     const idx = match.index ?? 0;
     if (idx > lastIndex) {
       out += escapeHtml(code.slice(lastIndex, idx));
     }
-    const raw = match[0];
-    if (raw.startsWith('<!--')) {
-      out += span('com', raw);
+    const token = match[0];
+    if (token.startsWith('/*')) {
+      out += span('com', token);
+    } else if (token.startsWith('"') || token.startsWith("'")) {
+      out += span('str', token);
+    } else if (token.startsWith('@')) {
+      out += span('kw', token);
+    } else if (token.startsWith('--')) {
+      out += span('var', token);
+    } else if (token.startsWith('#') || /^\d/.test(token)) {
+      out += span('num', token);
     } else {
-      const innerRe = /^(\<\/?)([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)(\/?>)$/;
-      const parts = innerRe.exec(raw);
-      if (!parts) {
-        out += escapeHtml(raw);
-      } else {
-        const [, open, tagName, attrs, close] = parts;
-        const highlightedAttrs = highlightHtmlAttrs(attrs);
-        out += `${escapeHtml(open)}${span('tag', tagName)}${highlightedAttrs}${escapeHtml(close)}`;
-      }
+      out += span('prop', token);
     }
-    lastIndex = idx + raw.length;
+    lastIndex = idx + token.length;
+  }
+  if (lastIndex < code.length) {
+    out += escapeHtml(code.slice(lastIndex));
+  }
+  return out;
+}
+
+function highlightHtmlTag(raw: string): string {
+  if (raw.startsWith('<!--')) return span('com', raw);
+  const innerRe = /^(<\/?)([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)(\/?>)$/;
+  const parts = innerRe.exec(raw);
+  if (!parts) return escapeHtml(raw);
+  const [, open, tagName, attrs, close] = parts;
+  return `${escapeHtml(open)}${span('tag', tagName)}${highlightHtmlAttrs(attrs)}${escapeHtml(close)}`;
+}
+
+/** 高亮 HTML 片段并自动对其中的 `<style>...</style>` 与 `<script>...</script>` 内部语法高亮。 */
+function highlightHtml(code: string): string {
+  const blockRe =
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)|(<script\b[^>]*>)([\s\S]*?)(<\/script>)|(<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9-]*\b[^>]*>)/gi;
+
+  let out = '';
+  let lastIndex = 0;
+  for (const match of code.matchAll(blockRe)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      out += escapeHtml(code.slice(lastIndex, idx));
+    }
+    if (match[1] !== undefined) {
+      out += `${highlightHtmlTag(match[1])}${highlightCss(match[2] ?? '')}${highlightHtmlTag(match[3] ?? '')}`;
+    } else if (match[4] !== undefined) {
+      out += `${highlightHtmlTag(match[4])}${highlightTs(match[5] ?? '')}${highlightHtmlTag(match[6] ?? '')}`;
+    } else {
+      out += highlightHtmlTag(match[7] ?? match[0]);
+    }
+    lastIndex = idx + match[0].length;
   }
   if (lastIndex < code.length) {
     out += escapeHtml(code.slice(lastIndex));
@@ -148,6 +187,7 @@ function highlightBash(code: string): string {
 
 export function highlightCode(code: string, lang: CodeLanguage = 'ts'): string {
   if (lang === 'html') return highlightHtml(code);
+  if (lang === 'css') return highlightCss(code);
   if (lang === 'bash') return highlightBash(code);
   return highlightTs(code);
 }

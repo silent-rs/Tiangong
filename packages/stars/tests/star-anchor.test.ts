@@ -204,4 +204,89 @@ describe('<star-anchor> 原生 Web Component 端到端行为', () => {
 
     runtime.dispose();
   });
+
+  it('支持多引擎具名隔离（<star-anchor engine="portal">）与 element 载体 updateContext 响应式同步', () => {
+    // 故意先插入 DOM 再启动具名引擎，验证自动重绑无竞态
+    document.body.innerHTML = `
+      <star-anchor id="portal-anchor" name="portal.hero" engine="portal">
+        <div id="portal-fallback">门户兜底</div>
+      </star-anchor>
+      <star-anchor id="pg-anchor" name="portal.hero">
+        <div id="pg-fallback">实验台兜底</div>
+      </star-anchor>
+    `;
+
+    const portal = bootstrapStars({ engineId: 'portal' });
+    const playground = bootstrapStars();
+    const seenThemes: string[] = [];
+
+    portal.engine.mount({
+      id: 'portal.hero.el',
+      ownerId: 'stars-home',
+      anchor: 'portal.hero',
+      op: 'replace',
+      trust: 'trusted',
+      render: {
+        kind: 'element',
+        render({ anchorContext }) {
+          const el = document.createElement('div');
+          el.textContent = `portal:${anchorContext.theme}`;
+          seenThemes.push(anchorContext.theme);
+          return {
+            element: el,
+            updateContext(nextCtx) {
+              el.textContent = `portal:${nextCtx.theme}`;
+              seenThemes.push(nextCtx.theme);
+            },
+          };
+        },
+      },
+    });
+
+    playground.engine.mount({
+      id: 'pg.hero.el',
+      ownerId: 'pg',
+      anchor: 'portal.hero',
+      op: 'replace',
+      trust: 'trusted',
+      render: {
+        kind: 'element',
+        render() {
+          const el = document.createElement('div');
+          el.textContent = 'playground-view';
+          return el;
+        },
+      },
+    });
+
+    const portalAnchor = document.getElementById('portal-anchor') as StarAnchorElement;
+    const pgAnchor = document.getElementById('pg-anchor') as StarAnchorElement;
+
+    expect(portalAnchor.shadowRoot!.querySelector('[data-star-mount="portal.hero.el"]')?.textContent).toBe(
+      'portal:light',
+    );
+    expect(pgAnchor.shadowRoot!.querySelector('[data-star-mount="pg.hero.el"]')?.textContent).toBe(
+      'playground-view',
+    );
+
+    // 切换 portal 主题触发 element.updateContext，不重挂载 DOM
+    portal.engine.setTheme('dark');
+    expect(seenThemes).toEqual(['light', 'dark']);
+    expect(portalAnchor.shadowRoot!.querySelector('[data-star-mount="portal.hero.el"]')?.textContent).toBe(
+      'portal:dark',
+    );
+
+    // 开启 playground 安全模式不影响 portal 引擎
+    playground.engine.setSafeMode(true);
+    expect(pgAnchor.shadowRoot!.querySelectorAll('[data-star-mount]').length).toBe(0);
+    expect(portalAnchor.shadowRoot!.querySelector('[data-star-mount="portal.hero.el"]')).not.toBeNull();
+
+    // 开启 portal 安全模式则门户锚点优雅回退 Light DOM 兜底
+    portal.engine.setSafeMode(true);
+    expect((portalAnchor.shadowRoot!.querySelector('.star-slot-default') as HTMLElement).hidden).toBe(false);
+    expect(document.getElementById('portal-fallback')?.textContent).toBe('门户兜底');
+
+    portal.dispose();
+    playground.dispose();
+  });
 });
