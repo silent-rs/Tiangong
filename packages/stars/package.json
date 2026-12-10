@@ -11,10 +11,10 @@
     "./guest": "./src/guest/bridge.ts"
   },
   "scripts": {
-    "dev": "vite --port 15188",
-    "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest"
+    "dev": "node scripts/run-tool.mjs vite --port 15188",
+    "build": "node scripts/run-tool.mjs tsc --noEmit && node scripts/run-tool.mjs vite build",
+    "typecheck": "node scripts/run-tool.mjs tsc --noEmit",
+    "test": "node scripts/run-tool.mjs vitest run",
+    "test:watch": "node scripts/run-tool.mjs vitest"
   }
 }

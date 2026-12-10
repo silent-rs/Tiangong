@@ -274,6 +274,124 @@ export interface RuntimeBridgeClient {
   dispose(): void;
 }
 
+/** 宿主通过探针下发给沙箱的主题与锚点上下文消息。 */
+export interface StarsHostContextMessage {
+  type?: string;
+  channel?: string;
+  theme: ThemeMode;
+  tokens: Record<string, string>;
+  fontFamily?: string;
+  anchor?: string;
+  scope_id?: string;
+  data?: Record<string, unknown>;
+}
+
+/**
+ * 沙箱内部零依赖全局对象 `window.stars` 与 `createGuestBridge()` 的统一类型契约。
+ * 无论手写单文件 HTML、LLM 生成 A2UI，还是打包型 TypeScript 插件均共享同一套 API。
+ */
+export interface StarsGuestApi {
+  callRaw(method: string, payload?: unknown): Promise<string>;
+  call<T = unknown>(method: string, payload?: unknown): Promise<T>;
+  on(channel: string, handler: (payload: string) => void): () => void;
+  handle(
+    commandId: string,
+    handler: (args: unknown, caller: BridgeCallContext | null) => unknown | Promise<unknown>,
+    meta?: { title?: string; description?: string },
+  ): () => void;
+  execute<T = unknown>(commandId: string, args?: unknown): Promise<T>;
+  listCommands(): Promise<CommandDescriptor[]>;
+  emit(channel: string, payload?: unknown): Promise<unknown>;
+  respond(data: unknown): Promise<unknown>;
+  cancel(reason?: string): Promise<unknown>;
+  getContext(): StarsHostContextMessage | null;
+  onContextChange(cb: (ctx: StarsHostContextMessage) => void): () => void;
+  dismiss(): Promise<string>;
+  present(opts: PresentPopoverRequest): Promise<string>;
+  attachContext(ctx: Record<string, unknown>): Promise<string>;
+  insertText(text: string): Promise<string>;
+  reportSize(): void;
+}
+
+type OmitPluginOwner<T> = Omit<T, 'ownerId' | 'id'> & { id?: string };
+
+/** 声明式插件包中的挂载项（省略 `ownerId`，`id` 可选自动生成）。 */
+export type StarPluginMountSpec =
+  | OmitPluginOwner<InsertMount>
+  | OmitPluginOwner<ReplaceMount>
+  | OmitPluginOwner<LayerMount>
+  | OmitPluginOwner<PopoverMount>
+  | OmitPluginOwner<StyleMount>;
+
+/** 声明式插件命令项。 */
+export type StarPluginCommandSpec =
+  | CommandHandler
+  | {
+      handler: CommandHandler;
+      title?: string;
+      description?: string;
+    };
+
+/** 插件 `setup(ctx)` 生命周期收到的上下文工具包（所有注册在卸载时自动清理）。 */
+export interface StarPluginContext {
+  readonly pluginId: string;
+  readonly trust: TrustLevel;
+  mount(spec: StarPluginMountSpec): () => void;
+  handle(
+    commandId: string,
+    handler: CommandHandler,
+    meta?: { title?: string; description?: string },
+  ): () => void;
+  execute<T = unknown>(commandId: string, args?: unknown): Promise<T>;
+  emit(channel: string, payload?: unknown): void;
+  on(channel: string, handler: (payload: string) => void): () => void;
+  onDispose(cleanup: () => void): void;
+}
+
+/** 声明式插件定义（搭配 `defineStarPlugin` + `engine.use()` 使用）。 */
+export interface StarPlugin {
+  /** 唯一插件 ID（自动作为所有挂载项的 ownerId 与命令/事件命名空间前缀）。 */
+  id: string;
+  name?: string;
+  version?: string;
+  description?: string;
+  /** 默认信任级别（缺省 `sandboxed`）。 */
+  trust?: TrustLevel;
+  /** 静态声明的视图/浮层/样式挂载项（自动注入 ownerId 与默认 trust）。 */
+  mounts?: readonly StarPluginMountSpec[];
+  /** 声明式 1 对 1 命令（支持短名如 `addTask` 自动补全为 `<id>.addTask`）。 */
+  commands?: Record<string, StarPluginCommandSpec>;
+  /** 可选初始化钩子：支持动态挂载与订阅，返回清理函数在卸载时自动执行。 */
+  setup?: (ctx: StarPluginContext) => void | (() => void);
+}
+
+/** 运行时引擎诊断快照（供 DevTools / Inspector 面板观测）。 */
+export interface StarsEngineSnapshot {
+  theme: ThemeMode;
+  safeMode: boolean;
+  protectedAnchors: string[];
+  plugins: Array<{ id: string; name?: string; version?: string; trust: TrustLevel }>;
+  liveAnchors: Array<{ anchor: string; scopeId?: string }>;
+  mounts: Array<{
+    id: string;
+    ownerId: string;
+    anchor: string;
+    op: StarMount['op'];
+    trust: TrustLevel;
+    title?: string;
+    degraded: boolean;
+  }>;
+  commands: CommandDescriptor[];
+  stateDomains: Array<{ channel: string; subscribers: number }>;
+  faults: StarFault[];
+}
+
+declare global {
+  interface Window {
+    stars?: StarsGuestApi;
+  }
+}
+
 /** `trust: 'ephemeral'`（LLM 直出 A2UI）最小权限白名单策略。 */
 export interface EphemeralPolicy {
   allowedMethods: readonly string[];

@@ -3,485 +3,174 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>繁星（Stars）纯前端动态 UI 引擎 · 独立 MVP 验证台</title>
-  <style>
-    :root {
-      color-scheme: light;
-      --background: 0 0% 100%;
-      --foreground: 222.2 47.4% 11.2%;
-      --card: 0 0% 100%;
-      --card-foreground: 222.2 47.4% 11.2%;
-      --popover: 0 0% 100%;
-      --popover-foreground: 222.2 47.4% 11.2%;
-      --primary: 222.2 47.4% 11.2%;
-      --primary-foreground: 210 40% 98%;
-      --muted: 210 40% 96.1%;
-      --muted-foreground: 215.4 16.3% 46.9%;
-      --accent: 210 40% 96.1%;
-      --accent-foreground: 222.2 47.4% 11.2%;
-      --border: 214.3 31.8% 91.4%;
-      --radius: 10px;
-      --status-success: 142 76% 36%;
-      --status-warning: 38 92% 50%;
-      --status-error: 0 84% 60%;
-      --status-info: 199 89% 48%;
-    }
-    .dark {
-      color-scheme: dark;
-      --background: 224 71% 4%;
-      --foreground: 213 31% 91%;
-      --card: 222 47% 8%;
-      --card-foreground: 213 31% 91%;
-      --popover: 222 47% 9%;
-      --popover-foreground: 213 31% 91%;
-      --primary: 210 40% 98%;
-      --primary-foreground: 222.2 47.4% 11.2%;
-      --muted: 217 32% 15%;
-      --muted-foreground: 215 20% 65%;
-      --accent: 216 34% 17%;
-      --accent-foreground: 210 40% 98%;
-      --border: 216 34% 19%;
-    }
-
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      height: 100%;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: hsl(var(--background));
-      color: hsl(var(--foreground));
-    }
-
-    .app-frame {
-      display: flex;
-      flex-direction: column;
-      height: 100vh;
-      overflow: hidden;
-    }
-
-    .safe-banner {
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      padding: 6px 14px;
-      background: hsl(var(--status-warning) / 0.16);
-      border-bottom: 1px solid hsl(var(--status-warning) / 0.45);
-      font-size: 12px;
-      font-weight: 500;
-    }
-    .safe-banner[data-active="true"] { display: flex; }
-
-    .titlebar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      height: 48px;
-      padding: 0 16px;
-      border-bottom: 1px solid hsl(var(--border));
-      background: hsl(var(--card));
-      flex-shrink: 0;
-    }
-    .titlebar-left {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 600;
-      font-size: 14px;
-    }
-    .badge {
-      font-size: 11px;
-      font-weight: 500;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: hsl(var(--muted));
-      color: hsl(var(--muted-foreground));
-      border: 1px solid hsl(var(--border));
-    }
-    .titlebar-right {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .btn {
-      appearance: none;
-      border: 1px solid hsl(var(--border));
-      background: hsl(var(--card));
-      color: hsl(var(--foreground));
-      border-radius: 8px;
-      padding: 5px 10px;
-      font-size: 12px;
-      cursor: pointer;
-      transition: background 0.15s ease, border-color 0.15s ease;
-    }
-    .btn:hover { background: hsl(var(--accent)); }
-    .btn.primary {
-      background: hsl(var(--primary));
-      color: hsl(var(--primary-foreground));
-      border-color: transparent;
-    }
-    .btn.danger {
-      color: hsl(var(--status-error));
-      border-color: hsl(var(--status-error) / 0.4);
-    }
-    .btn[data-active="true"] {
-      border-color: hsl(var(--status-info));
-      background: hsl(var(--status-info) / 0.12);
-    }
-
-    .workbench {
-      display: grid;
-      grid-template-columns: 280px minmax(0, 1fr) 390px;
-      flex: 1;
-      min-height: 0;
-      overflow: hidden;
-    }
-
-    .sidebar {
-      border-right: 1px solid hsl(var(--border));
-      background: hsl(var(--muted) / 0.35);
-      padding: 12px;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .section-title {
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      color: hsl(var(--muted-foreground));
-      margin: 0 0 6px;
-    }
-    .control-grid {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .control-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-
-    .main-col {
-      display: flex;
-      flex-direction: column;
-      min-width: 0;
-      min-height: 0;
-      position: relative;
-    }
-    .viewport-wrap {
-      flex: 1;
-      min-height: 0;
-      overflow-y: auto;
-      padding: 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .default-empty-card {
-      margin: auto;
-      max-width: 440px;
-      text-align: center;
-      padding: 28px 24px;
-      border-radius: var(--radius);
-      border: 1px dashed hsl(var(--border));
-      background: hsl(var(--card) / 0.85);
-    }
-    .default-empty-card h2 {
-      margin: 0 0 8px;
-      font-size: 17px;
-    }
-    .default-empty-card p {
-      margin: 0;
-      font-size: 13px;
-      color: hsl(var(--muted-foreground));
-      line-height: 1.6;
-    }
-
-    .composer-shell {
-      border-top: 1px solid hsl(var(--border));
-      padding: 12px 18px 14px;
-      background: hsl(var(--card));
-    }
-    .composer-card {
-      border: 1px solid hsl(var(--border));
-      border-radius: var(--radius);
-      padding: 10px 12px;
-      background: hsl(var(--muted) / 0.35);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      transition: all 0.2s ease;
-    }
-    .capsules {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-    .capsule {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 3px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      background: hsl(var(--status-info) / 0.14);
-      border: 1px solid hsl(var(--status-info) / 0.35);
-    }
-    .capsule button {
-      border: 0;
-      background: transparent;
-      color: inherit;
-      cursor: pointer;
-      padding: 0 2px;
-      font-size: 12px;
-    }
-    .composer-input-row {
-      display: flex;
-      gap: 8px;
-      align-items: flex-end;
-    }
-    .composer-textarea {
-      flex: 1;
-      min-height: 52px;
-      resize: none;
-      border: 0;
-      outline: none;
-      background: transparent;
-      color: hsl(var(--foreground));
-      font: inherit;
-      font-size: 13px;
-    }
-
-    .right-col {
-      border-left: 1px solid hsl(var(--border));
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      background: hsl(var(--card));
-    }
-    .dock-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 10px 12px;
-      border-bottom: 1px solid hsl(var(--border));
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .dock-body {
-      flex: 1;
-      min-height: 0;
-      overflow: auto;
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .a2ui-editor {
-      border-top: 1px solid hsl(var(--border));
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      background: hsl(var(--muted) / 0.25);
-    }
-    .a2ui-code {
-      width: 100%;
-      height: 118px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
-      padding: 8px;
-      border-radius: 8px;
-      border: 1px solid hsl(var(--border));
-      background: hsl(var(--background));
-      color: hsl(var(--foreground));
-      resize: vertical;
-    }
-
-    .event-log {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
-      line-height: 1.45;
-      max-height: 140px;
-      overflow-y: auto;
-      padding: 8px;
-      border-radius: 8px;
-      border: 1px solid hsl(var(--border));
-      background: hsl(var(--background));
-      color: hsl(var(--muted-foreground));
-    }
-    .event-log div {
-      margin-bottom: 3px;
-      word-break: break-word;
-    }
-
-    .protected-box {
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid hsl(var(--status-error) / 0.35);
-      background: hsl(var(--status-error) / 0.06);
-      font-size: 11px;
-      line-height: 1.5;
-    }
-
-    .chat-feed {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .chat-feed:empty {
-      display: none;
-    }
-    .chat-bubble {
-      padding: 9px 12px;
-      border-radius: 10px;
-      border: 1px solid hsl(var(--border));
-      background: hsl(var(--card));
-      font-size: 12px;
-      line-height: 1.5;
-      white-space: pre-wrap;
-    }
-    .chat-bubble[data-role="feedback"] {
-      border-color: hsl(var(--status-success) / 0.45);
-      background: hsl(var(--status-success) / 0.08);
-    }
-    .chat-bubble[data-role="fallback"] {
-      border-color: hsl(var(--status-warning) / 0.5);
-      background: hsl(var(--status-warning) / 0.08);
-    }
-  </style>
+  <title>繁星（Stars）· 纯前端动态 UI 插件引擎</title>
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="app-frame" data-star-anchor="app.root">
+  <div class="portal-shell" data-star-anchor="app.root">
     <!-- 永不挂 <star-anchor> 的安全逃生栏 -->
     <div id="safe-banner" class="safe-banner" data-active="false">
-      <span>🛡️ 安全模式已开启：所有插件界面、样式、主题与动态 A2UI 均已旁路回退至宿主原生视图。</span>
+      <span>🛡️ 安全模式已开启：所有插件界面、样式、主题、插件命令与动态 A2UI 均已旁路回退至宿主原生视图。</span>
       <button id="exit-safe-btn" class="btn">恢复正常模式</button>
     </div>
 
-    <!-- 顶栏 -->
-    <header class="titlebar">
-      <div class="titlebar-left">
-        <span>✦ 繁星（Stars）MVP 独立验证台</span>
-        <span class="badge">零 React · 零 Tauri · 原生 &lt;star-anchor&gt;</span>
+    <!-- 顶层三页签门户导航（Home / Docs / Playground） -->
+    <header class="portal-nav">
+      <div class="nav-brand" id="brand-home" title="返回繁星首页">
+        <span class="brand-mark">✦</span>
+        <span class="brand-title">繁星 Stars</span>
+        <span class="brand-sub">v0.1 · Zero Deps</span>
       </div>
-      <div class="titlebar-right">
-        <star-anchor name="app.titlebar.right" inline style="gap: 8px;"></star-anchor>
-        <button id="theme-btn" class="btn">切换暗色</button>
-        <button id="safe-btn" class="btn danger" title="快捷键 Cmd/Ctrl+Shift+Alt+R">安全模式</button>
+
+      <nav class="nav-tabs" role="tablist" aria-label="繁星门户导航">
+        <button type="button" class="nav-tab" role="tab" data-tab="home" aria-selected="true">Home</button>
+        <button type="button" class="nav-tab" role="tab" data-tab="docs" aria-selected="false">Docs</button>
+        <button type="button" class="nav-tab" role="tab" data-tab="playground" aria-selected="false">
+          Playground
+          <span class="tab-count" id="pg-mount-count" hidden>0</span>
+        </button>
+      </nav>
+
+      <div class="nav-actions">
+        <button type="button" id="theme-btn" class="btn">切换暗色</button>
+        <button type="button" id="safe-btn" class="btn danger" title="快捷键 Cmd/Ctrl+Shift+Alt+R">安全模式</button>
       </div>
     </header>
 
-    <div class="workbench">
-      <!-- 左侧实验控制面板 -->
-      <aside class="sidebar">
-        <div>
-          <p class="section-title">1. 五算子与递归锚点验证</p>
-          <div class="control-grid">
-            <button id="btn-insert-popover" class="btn">insert + popover（顶栏自适应微件）</button>
-            <button id="btn-replace-empty" class="btn">replace（替换空会话欢迎页）</button>
-            <button id="btn-layer-backdrop" class="btn">layer(backdrop) 氛围流光层</button>
-            <button id="btn-style-composer" class="btn">style（输入框毛玻璃受控样式）</button>
-            <button id="btn-theme-tokens" class="btn">app.root cssTokens（深海换肤）</button>
-            <button id="btn-nested-shadow" class="btn">递归嵌套 &lt;star-anchor&gt;（Shadow 子槽）</button>
-          </div>
-        </div>
+    <div class="portal-body">
+      <!-- Tab 1: Home -->
+      <section id="view-home" class="tab-panel" role="tabpanel"></section>
 
-        <div>
-          <p class="section-title">2. 咨询回流与跨插件协作</p>
-          <div class="control-grid">
-            <button id="btn-llm-consult" class="btn">LLM 咨询卡片（respond 回流对话）</button>
-            <button id="btn-llm-autosubmit" class="btn danger">恶意 onload 自提交拦截测试</button>
-            <button id="btn-llm-consult-crash" class="btn danger">咨询崩溃 → 宿主原生兜底框</button>
-            <button id="btn-cross-plugin" class="btn">跨区插件协作（CommandBus + EventBus）</button>
-          </div>
-        </div>
+      <!-- Tab 2: Docs -->
+      <section id="view-docs" class="tab-panel" role="tabpanel" hidden></section>
 
-        <div>
-          <p class="section-title">3. 容错回退与安全边界验证</p>
-          <div class="control-grid">
-            <button id="btn-fault-replace" class="btn danger">注入会崩溃的 replace（秒级回退）</button>
-            <button id="btn-protected-test" class="btn danger">尝试挂载受保护安全区（应拦截）</button>
-            <button id="btn-bad-css-test" class="btn danger">CSS 逃逸 / 兄弟泄露 / 动画冲突拦截</button>
-            <button id="btn-dispose-demo" class="btn">Owner 原子卸载（清空演示插件）</button>
-          </div>
-        </div>
-
-        <div class="protected-box">
-          <strong>受保护安全区（security.guard）</strong><br />
-          已登记为 <code>protectedAnchors</code>，任何插件与 LLM 动态界面均无法覆盖或篡改此区域。
-        </div>
-
-        <div>
-          <p class="section-title">4. 实时诊断日志</p>
-          <div id="event-log" class="event-log"></div>
-        </div>
-      </aside>
-
-      <!-- 中间对话工作区 -->
-      <main class="main-col">
-        <star-anchor name="chat.viewport" class="viewport-wrap">
-          <star-anchor name="chat.empty" data-star-context='{"empty":true}'>
-            <div class="default-empty-card">
-              <h2>宿主默认空会话界面</h2>
-              <p>
-                本卡片是放在 <code>&lt;star-anchor name="chat.empty"&gt;</code> Light DOM 中的宿主默认视图。
-                触发 <code>replace</code> 时会被无损接管；若插件报错、超时或开启安全模式，这里会瞬间恢复。
-              </p>
+      <!-- Tab 3: Playground（常驻 DOM，切页不丢现场状态） -->
+      <section id="view-playground" class="tab-panel playground-panel" role="tabpanel" hidden>
+        <div class="pg-frame">
+          <!-- 模拟宿主顶栏：包含在线锚点 app.titlebar.right -->
+          <div class="pg-host-bar">
+            <div class="pg-host-bar-left">
+              <span>模拟宿主工作台（零 React · 零 Tauri）</span>
+              <span class="badge">锚点：app.titlebar.right · chat.* · composer.box · workbench.dock.right</span>
             </div>
-          </star-anchor>
+            <div class="pg-host-bar-right">
+              <star-anchor name="app.titlebar.right" inline style="gap: 8px;"></star-anchor>
+            </div>
+          </div>
 
-          <div id="chat-feed" class="chat-feed"></div>
-          <star-anchor name="chat.messages"></star-anchor>
-        </star-anchor>
-
-        <!-- 输入区 -->
-        <div class="composer-shell">
-          <star-anchor name="composer.box">
-            <div class="composer-card">
-              <div id="capsules" class="capsules"></div>
-              <div class="composer-input-row">
-                <textarea
-                  id="composer-input"
-                  class="composer-textarea"
-                  placeholder="输入框：点击右侧 A2UI 动态组件中的按钮，可把上下文胶囊或草稿文本回流到这里…"
-                ></textarea>
-                <button id="send-btn" class="btn primary">发送</button>
+          <div class="workbench">
+            <!-- 左侧实验控制面板 -->
+            <aside class="sidebar">
+              <div>
+                <p class="section-title">1. 五算子、插件包与递归锚点</p>
+                <div class="control-grid">
+                  <button id="btn-insert-popover" class="btn">insert + popover（顶栏自适应微件）</button>
+                  <button id="btn-define-plugin" class="btn">📦 defineStarPlugin 一键插件包</button>
+                  <button id="btn-replace-empty" class="btn">replace（替换空会话欢迎页）</button>
+                  <button id="btn-layer-backdrop" class="btn">layer(backdrop) 氛围流光层</button>
+                  <button id="btn-style-composer" class="btn">style（输入框毛玻璃受控样式）</button>
+                  <button id="btn-theme-tokens" class="btn">app.root cssTokens（深海换肤）</button>
+                  <button id="btn-nested-shadow" class="btn">递归嵌套 &lt;star-anchor&gt;（Shadow 子槽）</button>
+                </div>
               </div>
-            </div>
-          </star-anchor>
-        </div>
-      </main>
 
-      <!-- 右侧 Generative A2UI 动态画布 + 实时代码编辑 -->
-      <section class="right-col">
-        <div class="dock-header">
-          <span>🤖 Generative A2UI 画布（workbench.dock.right）</span>
-          <button id="btn-clear-a2ui" class="btn">清空</button>
-        </div>
-        <div class="dock-body">
-          <star-anchor name="workbench.dock.right" style="flex:1; min-height: 180px;">
-            <div style="padding:20px;text-align:center;font-size:12px;color:hsl(var(--muted-foreground));border:1px dashed hsl(var(--border));border-radius:10px;">
-              右侧动态画布默认空态。<br />在下方选择或编写 HTML/CSS/JS，点击「挂载 / 热更新」以 <code>trust: 'ephemeral'</code> 强隔离运行。
-            </div>
-          </star-anchor>
-        </div>
-        <div class="a2ui-editor">
-          <div class="control-row">
-            <button id="tpl-dashboard" class="btn">模板 1：交互仪表盘+回流</button>
-            <button id="tpl-attack" class="btn">模板 2：越权/联网拦截测试</button>
-            <button id="tpl-crash" class="btn">模板 3：崩溃自动回退</button>
-            <button id="tpl-empty" class="btn">模板 4：白屏自动回退</button>
-          </div>
-          <textarea id="a2ui-code" class="a2ui-code" spellcheck="false"></textarea>
-          <div class="control-row" style="justify-content: space-between; align-items: center;">
-            <span style="font-size:11px;color:hsl(var(--muted-foreground));">强制断网 CSP + MessagePort + 探针兜底</span>
-            <button id="btn-run-a2ui" class="btn primary">LLM 挂载 / 热更新</button>
+              <div>
+                <p class="section-title">2. 咨询回流与跨插件协作</p>
+                <div class="control-grid">
+                  <button id="btn-llm-consult" class="btn">LLM 咨询卡片（respond 回流对话）</button>
+                  <button id="btn-llm-autosubmit" class="btn danger">恶意 onload 自提交拦截测试</button>
+                  <button id="btn-llm-consult-crash" class="btn danger">咨询崩溃 → 宿主原生兜底框</button>
+                  <button id="btn-cross-plugin" class="btn">跨区插件协作（CommandBus + EventBus）</button>
+                </div>
+              </div>
+
+              <div>
+                <p class="section-title">3. 容错回退与安全边界验证</p>
+                <div class="control-grid">
+                  <button id="btn-fault-replace" class="btn danger">注入会崩溃的 replace（秒级回退）</button>
+                  <button id="btn-protected-test" class="btn danger">尝试挂载受保护安全区（应拦截）</button>
+                  <button id="btn-bad-css-test" class="btn danger">CSS 逃逸 / 兄弟泄露 / 动画冲突拦截</button>
+                  <button id="btn-dispose-demo" class="btn">Owner 原子卸载（清空演示插件）</button>
+                </div>
+              </div>
+
+              <div class="protected-box">
+                <strong>受保护安全区（security.guard）</strong><br />
+                已登记为 <code>protectedAnchors</code>，任何插件与 LLM 动态界面均无法覆盖或篡改此区域。
+              </div>
+
+              <div>
+                <p class="section-title">4. 诊断日志 / Engine Inspector</p>
+                <div class="diag-tabs">
+                  <button type="button" id="diag-tab-log" class="diag-tab" data-active="true">实时日志</button>
+                  <button type="button" id="diag-tab-inspector" class="diag-tab" data-active="false">引擎检视器</button>
+                </div>
+                <div id="event-log" class="event-log"></div>
+                <div id="engine-inspector" class="inspector-box" hidden></div>
+              </div>
+            </aside>
+
+            <!-- 中间对话工作区 -->
+            <main class="main-col">
+              <star-anchor name="chat.viewport" class="viewport-wrap">
+                <star-anchor name="chat.empty" data-star-context='{"empty":true}'>
+                  <div class="default-empty-card">
+                    <h2>宿主默认空会话界面</h2>
+                    <p>
+                      本卡片位于 <code>&lt;star-anchor name="chat.empty"&gt;</code> Light DOM 中。
+                      触发 <code>replace</code> 时会被无损接管；若插件报错、超时或开启安全模式，这里会瞬间恢复。
+                    </p>
+                  </div>
+                </star-anchor>
+
+                <div id="chat-feed" class="chat-feed"></div>
+                <star-anchor name="chat.messages"></star-anchor>
+              </star-anchor>
+
+              <div class="composer-shell">
+                <star-anchor name="composer.box">
+                  <div class="composer-card">
+                    <div id="capsules" class="capsules"></div>
+                    <div class="composer-input-row">
+                      <textarea
+                        id="composer-input"
+                        class="composer-textarea"
+                        placeholder="输入框：点击插件或右侧 A2UI 动态组件中的按钮，可把上下文胶囊或草稿文本回流到这里…"
+                      ></textarea>
+                      <button id="send-btn" class="btn primary">发送</button>
+                    </div>
+                  </div>
+                </star-anchor>
+              </div>
+            </main>
+
+            <!-- 右侧 Generative A2UI 动态画布 + 实时代码编辑 -->
+            <section class="right-col">
+              <div class="dock-header">
+                <span>🤖 Generative A2UI 画布（workbench.dock.right）</span>
+                <button id="btn-clear-a2ui" class="btn">清空</button>
+              </div>
+              <div class="dock-body">
+                <star-anchor name="workbench.dock.right" style="flex:1; min-height: 180px;">
+                  <div style="padding:20px;text-align:center;font-size:12px;color:hsl(var(--muted-foreground));border:1px dashed hsl(var(--border));border-radius:10px;">
+                    右侧动态画布默认空态。<br />在下方选择或编写 HTML/CSS/JS，点击「挂载 / 热更新」以 <code>trust: 'ephemeral'</code> 强隔离运行。
+                  </div>
+                </star-anchor>
+              </div>
+              <div class="a2ui-editor">
+                <div class="control-row">
+                  <button id="tpl-dashboard" class="btn">模板 1：交互仪表盘+回流</button>
+                  <button id="tpl-attack" class="btn">模板 2：越权/联网拦截</button>
+                  <button id="tpl-crash" class="btn">模板 3：崩溃自动回退</button>
+                  <button id="tpl-empty" class="btn">模板 4：白屏自动回退</button>
+                </div>
+                <textarea id="a2ui-code" class="a2ui-code" spellcheck="false"></textarea>
+                <div class="control-row" style="justify-content: space-between; align-items: center;">
+                  <span style="font-size:11px;color:hsl(var(--muted-foreground));">强制断网 CSP + MessagePort + 探针兜底</span>
+                  <button id="btn-run-a2ui" class="btn primary">LLM 挂载 / 热更新</button>
+                </div>
+              </div>
+            </section>
           </div>
         </div>
       </section>

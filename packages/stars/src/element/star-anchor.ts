@@ -804,3 +804,9 @@ export function defineStarAnchor(engine: StarsEngine, tagName = 'star-anchor'): 
     customElements.define(tagName, class extends StarAnchorElement {});
   }
 }
+
+declare global {
+  interface HTMLElementTagNameMap {
+    'star-anchor': StarAnchorElement;
+  }
+}

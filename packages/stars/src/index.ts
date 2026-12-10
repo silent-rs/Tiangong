@@ -8,6 +8,7 @@ export {
   type ManagedRuntimeBridgeClient,
 } from './core/engine';
 export { evaluateWhen } from './core/condition';
+export { defineStarPlugin, normalizePluginNamespace } from './core/plugin';
 export { StarsCommandBus, HOST_COMMAND_OWNER } from './core/command-bus';
 export { StarsEventBus } from './core/event-bus';
 export {

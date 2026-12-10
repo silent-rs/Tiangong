@@ -1,24 +1,72 @@
+import type {
+  BridgeCallContext,
+  CommandDescriptor,
+  PresentPopoverRequest,
+  RuntimeBridgeClient,
+  StarsGuestApi,
+  StarsHostContextMessage,
+} from '../types';
+
 /**
  * 繁星（Stars）Guest 侧纯前端桥接客户端：
- * - Shadow 容器：直接复用宿主注入的 `bridge`；
- * - 新版 Iframe 容器：优先走 `MessageChannel` 私有 `MessagePort`（通过探针 `window.__STARS_PORT__` 或握手 `event.ports[0]` 获取）；
- * - 存量 Iframe 容器：自动降级为 `window.parent.postMessage` 协议，实现零破坏双轨兼容。
+ * - 优先直接复用探针注入的 `window.stars`（与单文件 HTML / LLM A2UI 共享同一条私有端口与手势校验）；
+ * - Shadow 容器：自动包装宿主注入的 `bridge`（`RuntimeBridgeClient`），对外暴露完全一致的 `StarsGuestApi`；
+ * - 无探针的存量外部 Iframe 容器：自动使用 `MessageChannel` 私有 `MessagePort` 并降级兼容 `window.parent.postMessage`。
  */
 
-export interface GuestBridge {
-  call(method: string, payload: string): Promise<string>;
-  on(channel: string, handler: (payload: string) => void): () => void;
-}
+export type GuestBridge = StarsGuestApi;
 
-declare const bridge: GuestBridge | undefined;
+declare const bridge: RuntimeBridgeClient | undefined;
 
 interface WindowWithStarsPort extends Window {
   __STARS_PORT__?: MessagePort;
+  stars?: StarsGuestApi;
 }
 
-class MessagePortOrPostMessageBridge implements GuestBridge {
+function wrapShadowBridge(runtimeBridge: RuntimeBridgeClient): StarsGuestApi {
+  const callRaw = (method: string, payload?: unknown): Promise<string> => {
+    const raw =
+      typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? {} : payload);
+    return runtimeBridge.call(method, raw);
+  };
+  const call = async <T = unknown>(method: string, payload?: unknown): Promise<T> => {
+    const res = await callRaw(method, payload);
+    if (!res) return null as T;
+    try {
+      return JSON.parse(res) as T;
+    } catch {
+      return res as unknown as T;
+    }
+  };
+  return {
+    callRaw,
+    call,
+    on: (channel, handler) => runtimeBridge.on(channel, handler),
+    handle: (commandId, handler, meta) =>
+      runtimeBridge.handle(commandId, (args, caller) => handler(args, caller), meta),
+    execute: <T = unknown>(commandId: string, args?: unknown) =>
+      runtimeBridge.execute(commandId, args) as Promise<T>,
+    listCommands: () => Promise.resolve(runtimeBridge.listCommands()),
+    emit: (channel, payload) => {
+      runtimeBridge.emit(channel, payload);
+      return Promise.resolve({ ok: true });
+    },
+    respond: (data) => runtimeBridge.respond(data, true).then(() => ({ ok: true })),
+    cancel: (reason) => runtimeBridge.cancel(reason, true).then(() => ({ ok: true })),
+    getContext: () => null,
+    onContextChange: () => () => {},
+    dismiss: () => callRaw('ui.dismiss', '{}'),
+    present: (opts: PresentPopoverRequest) => callRaw('ui.present', opts),
+    attachContext: (ctx: Record<string, unknown>) => callRaw('session.input.attachContext', ctx),
+    insertText: (text: string) => callRaw('session.input.insertText', { text }),
+    reportSize: () => {},
+  };
+}
+
+class MessagePortOrPostMessageBridge implements StarsGuestApi {
   private port: MessagePort | null = null;
   private channel: string | null = null;
+  private hostCtx: StarsHostContextMessage | null = null;
   private readyWaiters: Array<() => void> = [];
   private nextCallId = 0;
   private readonly pending = new Map<
@@ -26,6 +74,11 @@ class MessagePortOrPostMessageBridge implements GuestBridge {
     { resolve: (value: string) => void; reject: (error: Error) => void }
   >();
   private readonly listeners = new Map<string, Set<(payload: string) => void>>();
+  private readonly ctxListeners = new Set<(ctx: StarsHostContextMessage) => void>();
+  private readonly commandHandlers = new Map<
+    string,
+    (args: unknown, caller: BridgeCallContext | null) => unknown | Promise<unknown>
+  >();
 
   constructor() {
     const existingPort = (window as WindowWithStarsPort).__STARS_PORT__;
@@ -45,6 +98,7 @@ class MessagePortOrPostMessageBridge implements GuestBridge {
       if (data.type === 'tiangong_host_context') {
         if (typeof data.channel === 'string') this.channel = data.channel;
         if (event.ports?.[0]) this.attachPort(event.ports[0]);
+        this.updateHostContext(data as unknown as StarsHostContextMessage);
         this.flushReadyWaiters();
         return;
       }
@@ -58,9 +112,19 @@ class MessagePortOrPostMessageBridge implements GuestBridge {
       }
     });
 
-    // 主动发送 ready 信号，消除 iframe 挂载与父窗首次 postMessage 之间的竞态
     if (window.parent !== window) {
       window.parent.postMessage({ type: 'plugin_host_ready' }, '*');
+    }
+  }
+
+  private updateHostContext(ctx: StarsHostContextMessage): void {
+    this.hostCtx = ctx;
+    for (const cb of this.ctxListeners) {
+      try {
+        cb(ctx);
+      } catch {
+        // ignore listener failure
+      }
     }
   }
 
@@ -98,12 +162,56 @@ class MessagePortOrPostMessageBridge implements GuestBridge {
 
   private handleIncoming(data: Record<string, unknown> | null): void {
     if (!data) return;
+    if (data.type === 'tiangong_host_context') {
+      if (typeof data.channel === 'string') this.channel = data.channel;
+      this.updateHostContext(data as unknown as StarsHostContextMessage);
+      return;
+    }
     if (
       data.type === 'bridge_event' &&
       typeof data.channel === 'string' &&
       typeof data.payload === 'string'
     ) {
       this.listeners.get(data.channel)?.forEach((cb) => cb(data.payload as string));
+      return;
+    }
+    if (
+      data.type === 'star_command_invoke' &&
+      typeof data.callId === 'string' &&
+      typeof data.commandId === 'string'
+    ) {
+      const fn = this.commandHandlers.get(data.commandId);
+      if (!fn) {
+        this.post({
+          type: 'star_command_result',
+          channel: this.channel,
+          callId: data.callId,
+          error: `命令处理函数未注册: ${data.commandId}`,
+        });
+        return;
+      }
+      Promise.resolve()
+        .then(() => fn(data.args, (data.caller as BridgeCallContext | null) ?? null))
+        .then((res) => {
+          this.post({
+            type: 'star_command_result',
+            channel: this.channel,
+            callId: data.callId,
+            result: res === undefined ? null : res,
+          });
+        })
+        .catch((err) => {
+          this.post({
+            type: 'star_command_result',
+            channel: this.channel,
+            callId: data.callId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      return;
+    }
+    if (data.type === 'star_command_rejected' && typeof data.commandId === 'string') {
+      this.commandHandlers.delete(data.commandId);
       return;
     }
     if (typeof data.id === 'string' && this.pending.has(data.id)) {
@@ -115,18 +223,30 @@ class MessagePortOrPostMessageBridge implements GuestBridge {
     }
   }
 
-  async call(method: string, payload: string): Promise<string> {
+  async callRaw(method: string, payload?: unknown): Promise<string> {
     await this.ensureReady();
+    const raw =
+      typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? {} : payload);
     const id = `star-guest-${++this.nextCallId}`;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.post({ type: 'plugin_call', channel: this.channel, id, method, payload });
+      this.post({ type: 'plugin_call', channel: this.channel, id, method, payload: raw });
       setTimeout(() => {
         if (this.pending.delete(id)) {
           reject(new Error(`guestBridge.call(${method}) 超时`));
         }
       }, 30_000);
     });
+  }
+
+  async call<T = unknown>(method: string, payload?: unknown): Promise<T> {
+    const res = await this.callRaw(method, payload);
+    if (!res) return null as T;
+    try {
+      return JSON.parse(res) as T;
+    } catch {
+      return res as unknown as T;
+    }
   }
 
   on(eventChannel: string, handler: (payload: string) => void): () => void {
@@ -156,12 +276,113 @@ class MessagePortOrPostMessageBridge implements GuestBridge {
       }
     };
   }
+
+  handle(
+    commandId: string,
+    handler: (args: unknown, caller: BridgeCallContext | null) => unknown | Promise<unknown>,
+    meta?: { title?: string; description?: string },
+  ): () => void {
+    this.commandHandlers.set(commandId, handler);
+    void this.ensureReady().then(() => {
+      if (this.commandHandlers.get(commandId) === handler) {
+        this.post({
+          type: 'star_command_register',
+          channel: this.channel,
+          commandId,
+          title: meta?.title,
+          description: meta?.description,
+        });
+      }
+    });
+    return () => {
+      if (this.commandHandlers.get(commandId) === handler) {
+        this.commandHandlers.delete(commandId);
+        void this.ensureReady().then(() => {
+          this.post({ type: 'star_command_unregister', channel: this.channel, commandId });
+        });
+      }
+    };
+  }
+
+  execute<T = unknown>(commandId: string, args?: unknown): Promise<T> {
+    return this.call<T>('commands.execute', { command: commandId, args });
+  }
+
+  listCommands(): Promise<CommandDescriptor[]> {
+    return this.call<CommandDescriptor[]>('commands.list', {});
+  }
+
+  emit(channel: string, payload?: unknown): Promise<unknown> {
+    return this.call('events.emit', { channel, payload });
+  }
+
+  respond(data: unknown): Promise<unknown> {
+    const ua = typeof navigator !== 'undefined' ? navigator.userActivation : undefined;
+    return this.call('ui.respond', {
+      data,
+      userActivated: ua ? Boolean(ua.isActive) : null,
+    });
+  }
+
+  cancel(reason?: string): Promise<unknown> {
+    const ua = typeof navigator !== 'undefined' ? navigator.userActivation : undefined;
+    return this.call('ui.cancel', {
+      reason,
+      userActivated: ua ? Boolean(ua.isActive) : null,
+    });
+  }
+
+  getContext(): StarsHostContextMessage | null {
+    return this.hostCtx;
+  }
+
+  onContextChange(cb: (ctx: StarsHostContextMessage) => void): () => void {
+    this.ctxListeners.add(cb);
+    if (this.hostCtx) {
+      try {
+        cb(this.hostCtx);
+      } catch {
+        // ignore
+      }
+    }
+    return () => this.ctxListeners.delete(cb);
+  }
+
+  dismiss(): Promise<string> {
+    return this.callRaw('ui.dismiss', '{}');
+  }
+
+  present(opts: PresentPopoverRequest): Promise<string> {
+    return this.callRaw('ui.present', opts);
+  }
+
+  attachContext(ctx: Record<string, unknown>): Promise<string> {
+    return this.callRaw('session.input.attachContext', ctx);
+  }
+
+  insertText(text: string): Promise<string> {
+    return this.callRaw('session.input.insertText', { text });
+  }
+
+  reportSize(): void {
+    if (typeof document === 'undefined' || !document.body) return;
+    const width = Math.ceil(Math.max(document.body.scrollWidth || 0, document.body.offsetWidth || 0));
+    const height = Math.ceil(
+      Math.max(document.body.scrollHeight || 0, document.body.offsetHeight || 0),
+    );
+    this.post({ type: 'star_resize', width, height });
+  }
 }
 
-/** 创建自动适配容器（Shadow / MessagePort / 旧 postMessage）的 Guest 桥接客户端。 */
+/**
+ * 创建自动适配容器（探针 `window.stars` / Shadow `bridge` / `MessagePort` / 旧 `postMessage`）的 Guest 客户端。
+ */
 export async function createGuestBridge(): Promise<GuestBridge> {
+  if (typeof window !== 'undefined' && (window as WindowWithStarsPort).stars) {
+    return (window as WindowWithStarsPort).stars!;
+  }
   if (typeof bridge !== 'undefined' && bridge) {
-    return bridge;
+    return wrapShadowBridge(bridge);
   }
   if (typeof window !== 'undefined' && window.parent !== window) {
     return new MessagePortOrPostMessageBridge();

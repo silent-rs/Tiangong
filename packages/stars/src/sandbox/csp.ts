@@ -32,9 +32,11 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
   const exposePort = options.exposePort === false ? 'false' : 'true';
 
   const baseStyle =
-    options.autoSize !== 'none'
-      ? '<style data-stars-base>:where(html,body){margin:0;padding:0;background:transparent;} :where(body){overflow:hidden;}</style>'
-      : '<style data-stars-base>:where(html,body){margin:0;background:transparent;}</style>';
+    options.autoSize === 'both'
+      ? '<style data-stars-base>:where(html,body){margin:0;padding:0;background:transparent;} :where(body){display:inline-block;overflow:hidden;}</style>'
+      : options.autoSize === 'height'
+        ? '<style data-stars-base>:where(html,body){margin:0;padding:0;background:transparent;} :where(body){overflow:hidden;}</style>'
+        : '<style data-stars-base>:where(html,body){margin:0;background:transparent;}</style>';
 
   const probeScript = `<script data-stars-probe>(function(){
   var port = null;

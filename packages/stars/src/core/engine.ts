@@ -18,13 +18,18 @@ import type {
   StarFault,
   StarFaultCode,
   StarMount,
+  StarPlugin,
+  StarPluginContext,
+  StarPluginMountSpec,
   StarsEngineOptions,
+  StarsEngineSnapshot,
   ThemeMode,
   TrustLevel,
 } from '../types';
 import { evaluateWhen } from './condition';
 import { StarsCommandBus } from './command-bus';
 import { StarsEventBus } from './event-bus';
+import { defineStarPlugin, normalizePluginNamespace } from './plugin';
 import { DEFAULT_ALLOWED_THEME_TOKENS, StyleManager } from '../style/style-manager';
 import { StarsStateHub, type StateSubscriptionHandle } from '../state/state-hub';
 
@@ -99,6 +104,10 @@ export class StarsEngine {
   private readonly faultFallbackRenderer?: FaultFallbackRenderer;
 
   private readonly mounts = new Map<string, MountRecord>();
+  private readonly installedPlugins = new Map<
+    string,
+    { plugin: StarPlugin; trust: TrustLevel; cleanups: Array<() => void> }
+  >();
   private readonly liveAnchors = new Set<LiveAnchorHandle>();
   private readonly faultCounts = new Map<string, number>();
   private readonly degradedMounts = new Map<string, StarFault>();
@@ -276,6 +285,7 @@ export class StarsEngine {
   }
 
   disposeOwner(ownerId: string): number {
+    this.runPluginCleanups(ownerId);
     const targetIds: string[] = [];
     const affectedAnchors = new Set<string>();
     for (const [id, record] of this.mounts.entries()) {
@@ -301,6 +311,164 @@ export class StarsEngine {
     }
     if (targetIds.length > 0) this.emitChange();
     return targetIds.length;
+  }
+
+  // ── 声明式插件包一键装载 / 热更新 / 原子卸载 ──
+
+  /**
+   * 安装一个通过 `defineStarPlugin` 定义的完整插件包（若同 ID 已安装则先热替换卸载旧版）。
+   * 任意挂载、命令或 `setup` 抛错时自动事务回滚，不留半残状态。
+   */
+  use(plugin: StarPlugin): () => void {
+    const validated = defineStarPlugin(plugin);
+    if (this.installedPlugins.has(validated.id)) {
+      this.unuse(validated.id);
+    }
+
+    const trust: TrustLevel = validated.trust ?? 'sandboxed';
+    const cleanups: Array<() => void> = [];
+    let autoMountIndex = 0;
+
+    const mountForPlugin = (spec: StarPluginMountSpec): (() => void) => {
+      autoMountIndex += 1;
+      const fullMount = {
+        ...spec,
+        id: spec.id?.trim() ? spec.id.trim() : `${validated.id}.mount-${autoMountIndex}`,
+        ownerId: validated.id,
+        trust: spec.trust ?? trust,
+      } as StarMount;
+      return this.mount(fullMount);
+    };
+
+    const pluginCallCtx: BridgeCallContext = {
+      ownerId: validated.id,
+      mountId: `${validated.id}:plugin`,
+      anchor: this.rootAnchor,
+      trust,
+    };
+
+    const registerPluginCommand = (
+      commandId: string,
+      handler: CommandHandler,
+      meta?: { title?: string; description?: string },
+    ): (() => void) => {
+      if (trust === 'ephemeral') {
+        throw new Error(`权限拒绝：ephemeral 插件 "${validated.id}" 不允许注册全局命令`);
+      }
+      const fullId = normalizePluginNamespace(validated.id, commandId);
+      const unreg = this.commands.registerOwner(
+        validated.id,
+        pluginCallCtx.mountId,
+        fullId,
+        handler,
+        meta,
+      );
+      cleanups.push(unreg);
+      return unreg;
+    };
+
+    const setupCtx: StarPluginContext = {
+      pluginId: validated.id,
+      trust,
+      mount: mountForPlugin,
+      handle: registerPluginCommand,
+      execute: async <T = unknown>(commandId: string, args?: unknown) => {
+        const res = await this.commands.execute(
+          pluginCallCtx,
+          commandId,
+          args,
+          this.authorizeCommandFn,
+        );
+        return res as T;
+      },
+      emit: (channel: string, payload?: unknown) => {
+        const fullChannel = normalizePluginNamespace(validated.id, channel);
+        this.eventBus.emitOwner(pluginCallCtx, fullChannel, payload);
+      },
+      on: (channel: string, handler: (payload: string) => void) => {
+        const stop = this.eventBus.subscribe(channel, (payload) => handler(payload));
+        cleanups.push(stop);
+        return stop;
+      },
+      onDispose: (cleanup: () => void) => {
+        cleanups.push(cleanup);
+      },
+    };
+
+    this.installedPlugins.set(validated.id, { plugin: validated, trust, cleanups });
+
+    try {
+      for (const spec of validated.mounts ?? []) {
+        mountForPlugin(spec);
+      }
+      for (const [cmdKey, cmdSpec] of Object.entries(validated.commands ?? {})) {
+        if (typeof cmdSpec === 'function') {
+          registerPluginCommand(cmdKey, cmdSpec);
+        } else {
+          registerPluginCommand(cmdKey, cmdSpec.handler, {
+            title: cmdSpec.title,
+            description: cmdSpec.description,
+          });
+        }
+      }
+      const teardown = validated.setup?.(setupCtx);
+      if (typeof teardown === 'function') {
+        cleanups.push(teardown);
+      }
+    } catch (error) {
+      this.unuse(validated.id);
+      throw error;
+    }
+
+    this.emitChange();
+    return () => {
+      this.unuse(validated.id);
+    };
+  }
+
+  /** 卸载通过 `engine.use()` 安装的插件（执行全部 setup 清理 + 回收视图/样式/命令/浮层）。 */
+  unuse(pluginId: string): boolean {
+    const hadPlugin = this.installedPlugins.has(pluginId);
+    const removedMounts = this.disposeOwner(pluginId);
+    if (hadPlugin && removedMounts === 0) {
+      this.emitChange();
+    }
+    return hadPlugin || removedMounts > 0;
+  }
+
+  listPlugins(): Array<{ id: string; name?: string; version?: string; trust: TrustLevel }> {
+    return [...this.installedPlugins.values()].map(({ plugin, trust }) => ({
+      id: plugin.id,
+      name: plugin.name,
+      version: plugin.version,
+      trust,
+    }));
+  }
+
+  /** 返回当前引擎全量诊断快照（供 DevTools / Inspector 面板实时观测）。 */
+  inspect(): StarsEngineSnapshot {
+    return {
+      theme: this.getTheme(),
+      safeMode: this.safeMode,
+      protectedAnchors: [...this.protectedAnchors],
+      plugins: this.listPlugins(),
+      liveAnchors: this.listLiveAnchors(),
+      mounts: [...this.mounts.values()].map(({ mount }) => ({
+        id: mount.id,
+        ownerId: mount.ownerId,
+        anchor: mount.anchor,
+        op: mount.op,
+        trust: this.effectiveTrust(mount),
+        title: mount.title,
+        degraded: this.degradedMounts.has(mount.id),
+      })),
+      commands: this.commands.list(),
+      stateDomains: this.stateHub.listDomains().map((channel) => ({
+        channel,
+        subscribers: this.stateHub.activeSubscriberCount(channel),
+      })),
+      faults: this.listFaults(),
+    };
   }
 
   getMount(mountId: string): StarMount | undefined {
@@ -786,6 +954,9 @@ export class StarsEngine {
   }
 
   dispose(): void {
+    for (const pluginId of [...this.installedPlugins.keys()]) {
+      this.runPluginCleanups(pluginId);
+    }
     this.mounts.clear();
     this.degradedMounts.clear();
     this.faultCounts.clear();
@@ -800,6 +971,20 @@ export class StarsEngine {
   }
 
   // ── 内部辅助 ──
+
+  private runPluginCleanups(ownerId: string): void {
+    const entry = this.installedPlugins.get(ownerId);
+    if (!entry) return;
+    this.installedPlugins.delete(ownerId);
+    for (const cleanup of [...entry.cleanups].reverse()) {
+      try {
+        cleanup();
+      } catch (error) {
+        console.warn(`[stars:engine] 插件 ${ownerId} 清理回调异常:`, error);
+      }
+    }
+    entry.cleanups.length = 0;
+  }
 
   private handleUiPresent(ctx: BridgeCallContext, rawPayload: string): string {
     if (!this.popoverController) {
