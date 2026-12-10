@@ -42,6 +42,7 @@ export {
   getRegisteredStarsEngine,
 } from './element/star-anchor';
 export { createGuestBridge, type GuestBridge } from './guest/bridge';
+export * from './adapters';
 
 import type { StarsEngineOptions } from './types';
 import { createStarsEngine, type StarsEngine } from './core/engine';

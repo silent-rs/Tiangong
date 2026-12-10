@@ -8,7 +8,10 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./guest": "./src/guest/bridge.ts"
+    "./guest": "./src/guest/bridge.ts",
+    "./adapters": "./src/adapters/index.ts",
+    "./adapters/react": "./src/adapters/react.ts",
+    "./adapters/vue": "./src/adapters/vue.ts"
   },
   "scripts": {
     "dev": "node scripts/run-tool.mjs vite --port 15188",

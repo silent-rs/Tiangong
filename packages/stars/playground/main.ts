@@ -1,5 +1,5 @@
 import { bootstrapStars } from '@stars';
-import { createDocsLiveSandboxBundle, createDocsPlugin } from './plugins/docs-plugin';
+import { createDocsNestedBundles, createDocsPlugin } from './plugins/docs-plugin';
 import { createHomeLayoutPlugin } from './plugins/home/layout-plugin';
 import { createHomeNestedBundle } from './plugins/home/nested-plugins';
 import { createNavPlugin, type PlaygroundScenarioId, type PortalTab } from './plugins/nav-plugin';
@@ -9,15 +9,19 @@ import {
 } from './plugins/source-drawer-plugin';
 import { initPlayground } from './views/playground';
 
-// 通过 Vite `?raw` 直接读取各页面正在执行的真实源码
+// 通过 Vite `?raw` 直接读取各页面与框架适配器的真实源码
 import indexHtmlRaw from './index.html?raw';
 import mainTsRaw from './main.ts?raw';
 import homeLayoutRaw from './plugins/home/layout-plugin.ts?raw';
 import homeNestedRaw from './plugins/home/nested-plugins.ts?raw';
 import navPluginRaw from './plugins/nav-plugin.ts?raw';
 import docsPluginRaw from './plugins/docs-plugin.ts?raw';
+import docsPagesRaw from './plugins/docs/pages.ts?raw';
 import sourceDrawerRaw from './plugins/source-drawer-plugin.ts?raw';
 import playgroundTsRaw from './views/playground.ts?raw';
+import reactAdapterRaw from '../src/adapters/react.ts?raw';
+import vueAdapterRaw from '../src/adapters/vue.ts?raw';
+import universalAdapterRaw from '../src/adapters/universal.ts?raw';
 
 const viewHome = document.getElementById('view-home')!;
 const viewDocs = document.getElementById('view-docs')!;
@@ -163,7 +167,7 @@ portalEngine.commands.registerHost(
 // ── 4. 装配各页面自举插件，并按页签隔离源码面板上下文 ──
 
 const homeNested = createHomeNestedBundle(portalEngine);
-const docsSandbox = createDocsLiveSandboxBundle(portalEngine);
+const docsNested = createDocsNestedBundles(portalEngine);
 
 portalEngine.use(
   createNavPlugin({
@@ -176,7 +180,9 @@ for (const plugin of homeNested.plugins) {
   portalEngine.use(plugin);
 }
 portalEngine.use(createDocsPlugin());
-portalEngine.use(docsSandbox.plugin);
+for (const plugin of docsNested.plugins) {
+  portalEngine.use(plugin);
+}
 
 const PAGE_SOURCE_CONFIGS: Record<PortalTab, PageSourceConfig> = {
   home: {
@@ -217,18 +223,46 @@ const PAGE_SOURCE_CONFIGS: Record<PortalTab, PageSourceConfig> = {
     ],
   },
   docs: {
-    pageLabel: 'Docs 自举源码 · 文档页',
+    pageLabel: 'Docs 自举源码 · 独立分章',
     inspectEngine: portalEngine,
     inspectLabel: 'portal.inspect()',
     defaultTargetId: 'docs-plugin.ts',
-    editables: [docsSandbox.editable],
+    editables: docsNested.editables,
     files: [
       {
         id: 'docs-plugin.ts',
         label: 'docs-plugin.ts',
-        description: 'Docs 页面自举插件：声明章节目录、滚动命令与第 5 章子锚点',
+        description: 'Docs 多页自举插件：分组目录、独立分章切换、上下章翻页与 Hash 同步',
         lang: 'ts',
         code: docsPluginRaw,
+      },
+      {
+        id: 'docs/pages.ts',
+        label: 'pages.ts',
+        description: 'Docs 10 个独立章节页面定义（含 React / Vue / 通用框架插件开发指南）',
+        lang: 'ts',
+        code: docsPagesRaw,
+      },
+      {
+        id: 'adapters/react.ts',
+        label: 'adapters/react.ts',
+        description: '零依赖 React 插件适配器（createReactAdapter + createReactGuestHooks）',
+        lang: 'ts',
+        code: reactAdapterRaw,
+      },
+      {
+        id: 'adapters/vue.ts',
+        label: 'adapters/vue.ts',
+        description: '零依赖 Vue 3 插件适配器（createVueAdapter + createVueGuestComposables）',
+        lang: 'ts',
+        code: vueAdapterRaw,
+      },
+      {
+        id: 'adapters/universal.ts',
+        label: 'adapters/universal.ts',
+        description: '通用框架适配器工厂与单文件打包产物 iframe 组装器',
+        lang: 'ts',
+        code: universalAdapterRaw,
       },
       {
         id: 'nav-plugin.ts',
