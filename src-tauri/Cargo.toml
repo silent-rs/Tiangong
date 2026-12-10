@@ -71,9 +71,9 @@ tauri-plugin-updater = { workspace = true }
 # 应用内更新 GitHub 兜底源的 endpoint 解析（updater_fallback）
 url = { workspace = true }
 
-# 后台悬停监听（inactive_hover）：原生窗口/视图坐标转换
+# 后台悬停监听（inactive_hover）与独立窗口原生外观控制（plugin_popout）
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButton", "NSEvent", "NSView", "NSWindow"] }
 objc2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]

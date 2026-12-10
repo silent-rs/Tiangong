@@ -3,6 +3,7 @@ import { useStore } from '@/store/useStore';
 import {
   api,
   type AvailablePlugin,
+  type PluginPopoutDragTarget,
   type SandboxKind,
   type SessionStreamEvent,
   type TabKind,
@@ -135,6 +136,7 @@ export function MainApp() {
   }, []);
   const [messageInputHeight, setMessageInputHeight] = useState(0);
   const [showWorkspacePanel, setShowWorkspacePanel] = useState(false);
+  const [popoutDropTarget, setPopoutDropTarget] = useState<PluginPopoutDragTarget | null>(null);
   const [workspaceTabKind, setWorkspaceTabKind] = useState<TabKind>('browser');
   // 拓展区三态（设计文档 6.7.2）：面板展开时区分矩阵态（App 矩阵）与 App 态
   // （聚焦某类 App 实例）；关闭态由 showWorkspacePanel=false 表达。
@@ -282,6 +284,12 @@ export function MainApp() {
   const handleRequestAppMode = useCallback(() => {
     setWorkspaceMode('app');
   }, []);
+
+  /// 从独立窗口拖回标签到主窗：展开拓展区并切到 App 态聚焦收回的实例。
+  const handleFocusReturnedTab = useCallback(() => {
+    setWorkspaceMode('app');
+    ensureWorkspacePanelExpanded();
+  }, [ensureWorkspacePanelExpanded]);
 
   const handleWorkspaceActiveKindChange = useCallback((kind: TabKind | null) => {
     if (!kind) return;
@@ -637,6 +645,12 @@ export function MainApp() {
         });
       }));
       guard();
+      if (api.onPluginPopoutDragTarget) {
+        track(await api.onPluginPopoutDragTarget((target) => {
+          setPopoutDropTarget(target.active ? target : null);
+        }));
+      }
+      guard();
       track(await getCurrentWindow().onResized(async () => {
         if (programmaticResizeRef.current) return;
 
@@ -770,7 +784,14 @@ export function MainApp() {
     <SidebarProvider open={sidebarOpen} onOpenChange={handleSidebarChange}>
       {/* 工具接应的后台插件实例：隐藏挂载，仅保证插件工具有人执行 */}
       <BackgroundPluginHost instances={bgPluginInstances} />
-      <div className="flex flex-col h-screen w-full overflow-hidden">
+      <div className={`flex flex-col h-screen w-full overflow-hidden ${popoutDropTarget?.active ? 'ring-2 ring-inset ring-primary' : ''}`}>
+        {popoutDropTarget?.active && (
+          <div className="pointer-events-none fixed inset-x-0 top-2 z-[120] flex justify-center">
+            <span role="status" className="rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-md">
+              松手将{popoutDropTarget.title ? `「${popoutDropTarget.title}」` : '标签'}融合回主窗口
+            </span>
+          </div>
+        )}
         {remote && <RemoteStatusBanner />}
         <LazyStatusPanel
           // 高亮 = 拓展区面板展开中；绿点 = 会话存在已打开的 App 实例（在用标记）
@@ -860,6 +881,7 @@ export function MainApp() {
                     onClose={() => { void closeWorkspacePanel(); }}
                     onShowMatrix={handleShowMatrix}
                     onRequestAppMode={handleRequestAppMode}
+                    onFocusReturnedTab={handleFocusReturnedTab}
                     onTabKindsChanged={(_kinds, pluginApps) => {
                       setForegroundPluginApps(pluginApps);
                     }}

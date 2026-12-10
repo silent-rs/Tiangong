@@ -123,6 +123,35 @@ export interface PluginPopoutContext {
 export interface PluginPopoutReturned {
   label: string;
   instance_ids: string[];
+  focus?: boolean;
+}
+export interface PluginPopoutClosed {
+  label: string;
+  instance_ids: string[];
+}
+export interface PluginPopoutMoved {
+  instance_id: string;
+  from_label: string;
+  to_label: string;
+}
+export interface PluginPopoutDragTarget {
+  active: boolean;
+  mode: 'merge' | 'return' | null;
+  title: string | null;
+}
+export interface PluginPopoutDragHover {
+  kind: 'same' | 'popout' | 'main' | 'desktop';
+  target_label: string | null;
+  can_split: boolean;
+}
+export interface PluginPopoutDropOutcome {
+  action: 'none' | 'merged' | 'split' | 'returned' | 'moved_window';
+  target_label: string | null;
+}
+export interface PluginPopoutOpenOptions {
+  target?: string;
+  title?: string;
+  newWindow?: boolean;
 }
 
 export interface TabState {
@@ -1155,18 +1184,62 @@ export const api = {
   pluginInstancesDetach: (sessionId: string): Promise<void> =>
     invoke('plugin_instances_detach', { sessionId }),
 
-  pluginPopoutOpen: (key: PluginPopoutKey, workspace: string | null, target?: string): Promise<string> =>
-    invoke('plugin_popout_open', { key, workspace, target }),
+  pluginPopoutOpen: (
+    key: PluginPopoutKey,
+    workspace: string | null,
+    options?: PluginPopoutOpenOptions,
+  ): Promise<string> =>
+    invoke('plugin_popout_open', {
+      key,
+      workspace,
+      target: options?.target,
+      title: options?.title,
+      newWindow: options?.newWindow,
+    }),
+  pluginPopoutDropFromMain: (
+    key: PluginPopoutKey,
+    workspace: string | null,
+    title?: string,
+  ): Promise<string | null> =>
+    invoke('plugin_popout_drop_from_main', { key, workspace, title }),
   pluginPopoutContext: (): Promise<PluginPopoutContext> => invoke('plugin_popout_context'),
   pluginPopoutActivate: (instanceId: string): Promise<void> => invoke('plugin_popout_activate', { instanceId }),
+  pluginPopoutReorder: (instanceId: string, targetIndex: number): Promise<void> =>
+    invoke('plugin_popout_reorder', { instanceId, targetIndex }),
+  pluginPopoutDragHover: (
+    instanceId: string,
+    options?: { sessionId?: string; title?: string },
+  ): Promise<PluginPopoutDragHover> =>
+    invoke('plugin_popout_drag_hover', {
+      sessionId: options?.sessionId,
+      instanceId,
+      title: options?.title,
+    }),
+  pluginPopoutDragCancel: (): Promise<void> => invoke('plugin_popout_drag_cancel'),
+  pluginPopoutDropTab: (instanceId: string): Promise<PluginPopoutDropOutcome> =>
+    invoke('plugin_popout_drop_tab', { instanceId }),
   pluginPopoutWindowAction: (action: 'drag' | 'minimize' | 'toggle_maximize'): Promise<void> =>
     invoke('plugin_popout_window_action', { action }),
   pluginPopoutNewTab: (): Promise<void> => invoke('plugin_popout_new_tab'),
+  pluginPopoutClose: (label: string, instanceId?: string): Promise<void> =>
+    invoke('plugin_popout_close', { label, instanceId }),
   pluginPopoutReturn: (label: string, instanceId?: string): Promise<void> =>
     invoke('plugin_popout_return', { label, instanceId }),
+  pluginPopoutSyncWorkspace: (sessionId: string, workspace: string | null): Promise<void> =>
+    invoke('plugin_popout_sync_workspace', { sessionId, workspace }),
+  pluginPopoutSyncTheme: (theme: 'light' | 'dark' | 'system'): Promise<void> =>
+    invoke('plugin_popout_sync_theme', { theme }),
   onPluginPopoutChanged: (callback: () => void) => listen('plugin_popout_changed', callback),
   onPluginPopoutReturned: (callback: (event: PluginPopoutReturned) => void) =>
     listen<PluginPopoutReturned>('plugin_popout_returned', (event) => callback(event.payload)),
+  onPluginPopoutClosed: (callback: (event: PluginPopoutClosed) => void) =>
+    listen<PluginPopoutClosed>('plugin_popout_closed', (event) => callback(event.payload)),
+  onPluginPopoutMoved: (callback: (event: PluginPopoutMoved) => void) =>
+    listen<PluginPopoutMoved>('plugin_popout_moved', (event) => callback(event.payload)),
+  onPluginPopoutDragTarget: (callback: (event: PluginPopoutDragTarget) => void) =>
+    listen<PluginPopoutDragTarget>('plugin_popout_drag_target', (event) => callback(event.payload)),
+  onPluginPopoutTheme: (callback: (theme: 'light' | 'dark' | 'system') => void) =>
+    listen<'light' | 'dark' | 'system'>('plugin_popout_theme', (event) => callback(event.payload)),
   /// 读取 v2 manifest UI 贡献的入口 HTML。
   pluginOpenEntry: (pluginId: string, contributionId: string, instanceId?: string): Promise<string> =>
     invoke('plugin_open_entry', { pluginId, contributionId, instanceId }),

@@ -264,6 +264,7 @@ impl BrowserManager {
                 state.webviews.get(tab_id).cloned(),
             )
         };
+        crate::plugin_popout::update_tab_title(app, &session_id, tab_id, "页面加载异常");
 
         warn!(
             session_id = %session_id,
@@ -619,6 +620,9 @@ impl BrowserManager {
             "page_loaded",
             &serde_json::json!({ "tab_id": tab_id, "title": title, "url": final_url }),
         );
+        if !title.is_empty() {
+            crate::plugin_popout::update_tab_title(app, &session_id, tab_id, &title);
+        }
         let summary = crate::webview_host::types::clip_head_tail(
             &text,
             crate::webview_host::types::PAGE_PUSH_MAX_CHARS,

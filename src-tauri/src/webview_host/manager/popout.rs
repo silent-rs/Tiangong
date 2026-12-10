@@ -210,6 +210,25 @@ pub(crate) fn hide_popout_page(app: &AppHandle<Wry>, key: &PopoutKey, label: &st
     }
 }
 
+pub(crate) fn move_popout_page(
+    app: &AppHandle<Wry>,
+    key: &PopoutKey,
+    from_label: &str,
+    to_label: &str,
+) -> Result<(), String> {
+    let key = key.clone();
+    let from_label = from_label.to_owned();
+    let to_label = to_label.to_owned();
+    on_main(app, move |app| {
+        if let Some(page) = page_in_window(app, &key, &from_label) {
+            let target = app.get_window(&to_label).ok_or("目标插件窗口未找到")?;
+            page.hide().map_err(|e| e.to_string())?;
+            page.reparent(&target).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn return_popout_page(
     app: &AppHandle<Wry>,
     key: &PopoutKey,

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { api, type SandboxKind } from '../api/tauri';
+import { useResolvedTheme } from '../hooks/useTheme';
 import { PluginIframe } from './PluginIframe';
 import {
   hostContext,
@@ -107,10 +108,6 @@ export async function runPluginBeforeClose(instanceId: string): Promise<void> {
 
 interface ShadowRuntimeState {
   updateContext(context: PluginHostContext): void;
-}
-
-function currentRootTheme(): 'light' | 'dark' {
-  return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
 }
 
 /**
@@ -235,6 +232,7 @@ function ShadowContainer({
 }: Omit<PluginSandboxProps, 'sandbox'>) {
   const hostRef = useRef<HTMLDivElement>(null);
   const runtimeRef = useRef<ShadowRuntimeState | null>(null);
+  const resolvedTheme = useResolvedTheme();
 
   // 挂载/重建：解析 HTML → 取回外链资源 → 注入 shadow root → 按序执行脚本。
   useEffect(() => {
@@ -242,7 +240,7 @@ function ShadowContainer({
     if (!host) return;
     const shadow = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
     let currentContext = hostContext(
-      currentRootTheme(),
+      resolvedTheme,
       `shadow:${pluginId}:${contributionId}`,
       sessionId,
       workspace,
@@ -287,7 +285,8 @@ function ShadowContainer({
 
     const runtime: ShadowRuntimeState = {
       updateContext(context) {
-        const contextChanged = currentContext.session?.id !== context.session?.id
+        const contextChanged = currentContext.theme !== context.theme
+          || currentContext.session?.id !== context.session?.id
           || currentContext.session?.workspace !== context.session?.workspace
           || currentContext.app?.instance_id !== context.app?.instance_id
           || currentContext.app?.visible !== context.app?.visible
@@ -330,11 +329,11 @@ function ShadowContainer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pluginId, contributionId, html]);
 
-  // 会话切换时刷新运行时上下文；主题样式由 CSS 继承自动更新。
+  // 主题与会话切换时刷新运行时上下文；不重建插件页面。
   useEffect(() => {
     runtimeRef.current?.updateContext(
       hostContext(
-        currentRootTheme(),
+        resolvedTheme,
         `shadow:${pluginId}:${contributionId}`,
         sessionId,
         workspace,
@@ -344,7 +343,7 @@ function ShadowContainer({
         message,
       ),
     );
-  }, [contributionId, instanceId, message, pluginId, sessionId, visible, workspace]);
+  }, [contributionId, instanceId, message, pluginId, resolvedTheme, sessionId, visible, workspace]);
 
   return (
     <div

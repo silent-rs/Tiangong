@@ -271,6 +271,16 @@ pub fn instance_closed(
     crate::plugin_popout::return_matching(app, |key| {
         key.plugin_id == plugin_id && key.session_id == session_id && key.instance_id == instance_id
     });
+    release_instance_resources(app, plugin_id, session_id, instance_id)
+}
+
+/// 仅释放资源方持有的实例资源（不触发独立窗口收回，供独立窗口直接关闭实例时复用）。
+pub(crate) fn release_instance_resources(
+    app: &AppHandle<Wry>,
+    plugin_id: &str,
+    session_id: &str,
+    instance_id: &str,
+) -> anyhow::Result<()> {
     let Some(entry) = find_app(plugin_id) else {
         return Ok(());
     };

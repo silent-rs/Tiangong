@@ -156,6 +156,23 @@ impl BrowserManager {
                                         }
                                         let title = data["title"].as_str().unwrap_or("").to_string();
                                         let url = data["url"].as_str().unwrap_or("").to_string();
+                                        if !title.is_empty() {
+                                            if let Ok(mut s) = state.lock() {
+                                                if let Some(tab) = s
+                                                    .tabs
+                                                    .iter_mut()
+                                                    .find(|tab| tab.id == active_tab_id)
+                                                {
+                                                    tab.title = title.clone();
+                                                }
+                                            }
+                                            crate::plugin_popout::update_tab_title(
+                                                &app,
+                                                &session_id,
+                                                &active_tab_id,
+                                                &title,
+                                            );
+                                        }
                                         let text = crate::webview_host::types::clip_head_tail(
                                             data["text"].as_str().unwrap_or(""),
                                             crate::webview_host::types::PAGE_PUSH_MAX_CHARS,

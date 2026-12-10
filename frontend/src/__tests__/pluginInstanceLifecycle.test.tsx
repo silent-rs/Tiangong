@@ -2,28 +2,86 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppTabCommand } from '@/components/TabsContainer';
-import type { PluginPopoutKey, PluginPopoutReturned } from '@/api/tauri';
+import type {
+  PluginPopoutClosed,
+  PluginPopoutDragHover,
+  PluginPopoutKey,
+  PluginPopoutMoved,
+  PluginPopoutOpenOptions,
+  PluginPopoutReturned,
+} from '@/api/tauri';
 
-const mocks = vi.hoisted(() => ({
-  returned: new Set<(event: PluginPopoutReturned) => void>(),
-  api: {
-    pluginInstancesList: vi.fn(),
-    pluginInstancesReconcile: vi.fn(() => Promise.resolve(0)),
-    pluginInstancesDetach: vi.fn(() => Promise.resolve()),
-    pluginInstanceClosed: vi.fn(() => Promise.resolve()),
-    pluginInstanceReserve: vi.fn(() => Promise.resolve('01reserved0000000000000000')),
-    setWebviewMountedTabs: vi.fn(() => Promise.resolve()),
-    pluginPopoutOpen: vi.fn((key: PluginPopoutKey, _workspace: string | null, target?: string) => Promise.resolve(target ?? `pop-${key.instance_id}`)),
-    pluginPopoutReturn: vi.fn(async (_label: string, _instanceId?: string) => {}),
-    onPluginPopoutReturned: vi.fn(async (handler: (event: PluginPopoutReturned) => void) => {
-      mocks.returned.add(handler);
-      return () => { mocks.returned.delete(handler); };
-    }),
-    bridgeCall: vi.fn(() => Promise.resolve('{}')),
-    onBridgeEvent: vi.fn(() => Promise.resolve(() => {})),
-  },
-  beforeClose: vi.fn(() => Promise.resolve()),
-}));
+const mocks = vi.hoisted(() => {
+  let activePopouts = new Map<string, string>();
+  const returned = new Set<(event: PluginPopoutReturned) => void>();
+  const closed = new Set<(event: PluginPopoutClosed) => void>();
+  const moved = new Set<(event: PluginPopoutMoved) => void>();
+  return {
+    returned,
+    closed,
+    moved,
+    resetPopouts() {
+      activePopouts = new Map();
+    },
+    api: {
+      pluginInstancesList: vi.fn(),
+      pluginInstancesReconcile: vi.fn(() => Promise.resolve(0)),
+      pluginInstancesDetach: vi.fn(() => Promise.resolve()),
+      pluginInstanceClosed: vi.fn(() => Promise.resolve()),
+      pluginInstanceReserve: vi.fn(() => Promise.resolve('01reserved0000000000000000')),
+      setWebviewMountedTabs: vi.fn(() => Promise.resolve()),
+      pluginPopoutOpen: vi.fn((
+        key: PluginPopoutKey,
+        _workspace: string | null,
+        options?: PluginPopoutOpenOptions,
+      ) => {
+        const existing = activePopouts.get(key.instance_id);
+        if (existing) return Promise.resolve(existing);
+        const label = options?.target
+          ?? (!options?.newWindow ? [...activePopouts.values()].at(-1) : undefined)
+          ?? `pop-${key.instance_id}`;
+        activePopouts.set(key.instance_id, label);
+        return Promise.resolve(label);
+      }),
+      pluginPopoutDropFromMain: vi.fn((
+        key: PluginPopoutKey,
+        _workspace: string | null,
+        _title?: string,
+      ) => {
+        const label = `pop-split-${key.instance_id}`;
+        activePopouts.set(key.instance_id, label);
+        return Promise.resolve<string | null>(label);
+      }),
+      pluginPopoutDragHover: vi.fn(async (): Promise<PluginPopoutDragHover> => ({
+        kind: 'desktop',
+        target_label: null,
+        can_split: true,
+      })),
+      pluginPopoutDragCancel: vi.fn(async () => {}),
+      pluginPopoutSyncWorkspace: vi.fn(async () => {}),
+      pluginPopoutReturn: vi.fn(async (label: string, instanceId?: string) => {
+        for (const [id, win] of [...activePopouts.entries()]) {
+          if (win === label && (!instanceId || id === instanceId)) activePopouts.delete(id);
+        }
+      }),
+      onPluginPopoutReturned: vi.fn(async (handler: (event: PluginPopoutReturned) => void) => {
+        returned.add(handler);
+        return () => { returned.delete(handler); };
+      }),
+      onPluginPopoutClosed: vi.fn(async (handler: (event: PluginPopoutClosed) => void) => {
+        closed.add(handler);
+        return () => { closed.delete(handler); };
+      }),
+      onPluginPopoutMoved: vi.fn(async (handler: (event: PluginPopoutMoved) => void) => {
+        moved.add(handler);
+        return () => { moved.delete(handler); };
+      }),
+      bridgeCall: vi.fn(() => Promise.resolve('{}')),
+      onBridgeEvent: vi.fn(() => Promise.resolve(() => {})),
+    },
+    beforeClose: vi.fn(() => Promise.resolve()),
+  };
+});
 
 vi.mock('@/api/tauri', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/tauri')>();
@@ -46,6 +104,9 @@ if (!globalThis.CSS?.escape) {
   };
 }
 Element.prototype.scrollIntoView ??= () => {};
+if (typeof globalThis.PointerEvent === 'undefined') {
+  (globalThis as unknown as { PointerEvent: typeof MouseEvent }).PointerEvent = MouseEvent;
+}
 
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
@@ -54,7 +115,10 @@ async function flush() {
   for (let index = 0; index < 30; index += 1) await Promise.resolve();
 }
 
-async function render(appCommand: AppTabCommand | null = null) {
+async function render(
+  appCommand: AppTabCommand | null = null,
+  onFocusReturnedTab?: () => void,
+) {
   if (!container) {
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -68,6 +132,7 @@ async function render(appCommand: AppTabCommand | null = null) {
         openRequestVersion={0}
         onClose={() => {}}
         onShowMatrix={() => {}}
+        onFocusReturnedTab={onFocusReturnedTab}
         matrix={<div data-testid="app-matrix">启动台内容</div>}
         appCommand={appCommand}
       />,
@@ -81,6 +146,8 @@ afterEach(() => {
   container?.remove();
   container = null;
   root = null;
+  mocks.resetPopouts();
+  useStore.setState({ sessionCwd: '', workspaceDir: '' });
   vi.clearAllMocks();
 });
 
@@ -154,7 +221,7 @@ describe('插件实例生命周期（TabsContainer）', () => {
     await act(async () => pop.click());
     expect(mocks.api.pluginPopoutOpen).toHaveBeenCalledWith({
       plugin_id: 'terminal', contribution_id: 'terminal', session_id: `session-${sandbox}`, instance_id: 'tty-a',
-    }, useStore.getState().sessionCwd || useStore.getState().workspaceDir || null);
+    }, null, { title: '终端' });
     expect(container!.querySelector('[data-tab-id="tty-a"]')).toBeNull();
     expect(container!.querySelector('[data-content-id="tty-a"]')).toBeNull();
     expect(container!.querySelector('[data-testid="app-matrix"]')).toBeTruthy();
@@ -167,12 +234,13 @@ describe('插件实例生命周期（TabsContainer）', () => {
     expect(mocks.beforeClose).not.toHaveBeenCalled();
     expect(mocks.api.pluginInstanceClosed).not.toHaveBeenCalled();
   });
-  it('多个弹出窗口独立收回，原标签顺序不变', async () => {
+
+  it('已有独立窗口时再次弹出默认并入同一窗口，单收回不影响其余标签且原顺序不变', async () => {
     mocks.api.pluginInstancesList.mockResolvedValue([
       terminalEntry,
       { ...terminalEntry, instance_id: 'tty-b' },
     ]);
-    useStore.setState({ activeSessionId: 'session-pop-two' });
+    useStore.setState({ activeSessionId: 'session-pop-reuse' });
     await render();
     const tabIds = () => Array.from(container!.querySelectorAll<HTMLElement>('[data-tab-id]'))
       .map((tab) => tab.dataset.tabId);
@@ -184,13 +252,15 @@ describe('插件实例生命周期（TabsContainer）', () => {
     await act(async () => pop().click());
     expect(tabIds()).toEqual([]);
     expect(mocks.api.pluginPopoutOpen.mock.calls.map(([key]) => key.instance_id)).toEqual(['tty-a', 'tty-b']);
-    await act(async () => mocks.returned.forEach((notify) => notify({ label: 'pop-tty-b', instance_ids: ['tty-b'] })));
+    // 两个标签共享同一个独立窗口 pop-tty-a
+    await act(async () => mocks.returned.forEach((notify) => notify({ label: 'pop-tty-a', instance_ids: ['tty-b'] })));
     expect(tabIds()).toEqual(['tty-b']);
     await act(async () => mocks.returned.forEach((notify) => notify({ label: 'pop-tty-a', instance_ids: ['tty-a'] })));
     expect(tabIds()).toEqual(['tty-a', 'tty-b']);
     expect(mocks.api.pluginInstanceClosed).not.toHaveBeenCalled();
   });
-  it('将不同插件加入同一独立窗口，单收回不影响其余标签', async () => {
+
+  it('右键已有弹窗时直接并入原独立窗口，且跨窗拆分事件更新归属后再收回仍生效', async () => {
     mocks.api.pluginInstancesList.mockResolvedValue([
       terminalEntry,
       { ...terminalEntry, plugin_id: 'editor', contribution_id: 'file', title: '编辑器', instance_id: 'editor-a' },
@@ -202,19 +272,99 @@ describe('插件实例生命周期（TabsContainer）', () => {
     await act(async () => container!.querySelector<HTMLButtonElement>('[aria-label="弹出标签页"]')!.click());
     await act(async () => tab('editor-a')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
     const join = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-      .find((item) => item.textContent?.includes('加入独立窗口'))!;
+      .find((item) => item.textContent?.includes('弹出到已有独立窗口'))!;
     expect(join.textContent).toContain('终端');
     await act(async () => join.click());
-    expect(mocks.api.pluginPopoutOpen).toHaveBeenLastCalledWith(expect.objectContaining({
-      instance_id: 'editor-a', plugin_id: 'editor',
-    }), null, 'pop-tty-a');
+    expect(mocks.api.pluginPopoutOpen).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instance_id: 'editor-a', plugin_id: 'editor' }),
+      null,
+      { title: '编辑器' },
+    );
     expect(tab('editor-a')).toBeNull();
-    expect(tab('tty-a')).toBeNull();
-    await act(async () => mocks.returned.forEach((notify) => notify({ label: 'pop-tty-a', instance_ids: ['editor-a'] })));
+    // 模拟在独立窗中把 editor-a 拖动拆分到了新窗口 pop-split-editor
+    await act(async () => {
+      mocks.moved.forEach((notify) => notify({
+        instance_id: 'editor-a',
+        from_label: 'pop-tty-a',
+        to_label: 'pop-split-editor',
+      }));
+    });
+    const onFocusReturnedTab = vi.fn();
+    await render(null, onFocusReturnedTab);
+    await act(async () => {
+      mocks.returned.forEach((notify) => notify({
+        label: 'pop-split-editor',
+        instance_ids: ['editor-a'],
+        focus: true,
+      }));
+    });
     expect(tab('editor-a')).toBeTruthy();
     expect(tab('tty-a')).toBeNull();
+    expect(onFocusReturnedTab).toHaveBeenCalledOnce();
     expect(mocks.api.pluginInstanceClosed).not.toHaveBeenCalled();
   });
+
+  it('拖动主窗标签标题出标签栏后走宿主落点判定（拆分或合并）', async () => {
+    mocks.api.pluginInstancesList.mockResolvedValue([terminalEntry]);
+    useStore.setState({ activeSessionId: 'session-drag-main', sessionCwd: '/repo/demo' });
+    await render();
+    const tabButton = container!.querySelector<HTMLButtonElement>('[data-tab-id="tty-a"] button')!;
+    await act(async () => {
+      tabButton.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: 50, clientY: 12 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 50, clientY: 160 }));
+      await flush();
+    });
+    expect(mocks.api.pluginPopoutDragHover).toHaveBeenCalledWith('tty-a', {
+      sessionId: 'session-drag-main',
+      title: '终端',
+    });
+    await act(async () => {
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 50, clientY: 160 }));
+      await flush();
+    });
+    expect(mocks.api.pluginPopoutDropFromMain).toHaveBeenCalledWith(
+      expect.objectContaining({ instance_id: 'tty-a', session_id: 'session-drag-main' }),
+      '/repo/demo',
+      '终端',
+    );
+    expect(container!.querySelector('[data-tab-id="tty-a"]')).toBeNull();
+  });
+
+  it('关闭独立窗口或其标签时从主窗移除对应实例，不退回主窗标签栏', async () => {
+    mocks.api.pluginInstancesList.mockResolvedValue([
+      terminalEntry,
+      { ...terminalEntry, instance_id: 'tty-b' },
+    ]);
+    useStore.setState({ activeSessionId: 'session-pop-close' });
+    await render();
+    await act(async () => container!.querySelector<HTMLButtonElement>('[data-tab-id="tty-a"] button')!.click());
+    await act(async () => container!.querySelector<HTMLButtonElement>('[aria-label="弹出标签页"]')!.click());
+    expect(container!.querySelector('[data-tab-id="tty-a"]')).toBeNull();
+    expect(container!.querySelector('[data-tab-id="tty-b"]')).toBeTruthy();
+
+    await act(async () => {
+      mocks.closed.forEach((notify) => notify({ label: 'pop-tty-a', instance_ids: ['tty-a'] }));
+      await flush();
+    });
+    // 关闭独立窗口后，tty-a 不再回到主窗标签栏，仅保留未关闭的 tty-b
+    expect(container!.querySelector('[data-tab-id="tty-a"]')).toBeNull();
+    expect(container!.querySelector('[data-content-id="tty-a"]')).toBeNull();
+    expect(container!.querySelector('[data-tab-id="tty-b"]')).toBeTruthy();
+  });
+
+  it('会话工作区目录变化时实时同步给当前会话的独立窗口', async () => {
+    mocks.api.pluginInstancesList.mockResolvedValue([terminalEntry]);
+    useStore.setState({ activeSessionId: 'session-ws-sync', sessionCwd: '/repo/v1' });
+    await render();
+    await act(async () => container!.querySelector<HTMLButtonElement>('[aria-label="弹出标签页"]')!.click());
+    mocks.api.pluginPopoutSyncWorkspace.mockClear();
+    await act(async () => {
+      useStore.setState({ sessionCwd: '/repo/v2' });
+      await flush();
+    });
+    expect(mocks.api.pluginPopoutSyncWorkspace).toHaveBeenCalledWith('session-ws-sync', '/repo/v2');
+  });
+
   it('重新打开已弹出的 App 聚焦独立窗口，不在主窗重复显示', async () => {
     mocks.api.pluginInstancesList.mockResolvedValue([terminalEntry]);
     useStore.setState({ activeSessionId: 'session-pop-focus' });
@@ -229,6 +379,7 @@ describe('插件实例生命周期（TabsContainer）', () => {
     expect(mocks.api.pluginInstanceReserve).not.toHaveBeenCalled();
     expect(container!.querySelector('[data-tab-id="tty-a"]')).toBeNull();
   });
+
   it('弹出失败时保留原标签和内容', async () => {
     mocks.api.pluginInstancesList.mockResolvedValue([terminalEntry]);
     useStore.setState({ activeSessionId: 'session-pop-failed' });
@@ -239,6 +390,7 @@ describe('插件实例生命周期（TabsContainer）', () => {
     expect(container!.querySelector('[data-tab-id="tty-a"]')).toBeTruthy();
     expect(container!.querySelector('[data-content-id="tty-a"]:not([hidden])')).toBeTruthy();
   });
+
   it('独立窗口在打开回执前被关闭时，原标签仍可见', async () => {
     mocks.api.pluginInstancesList.mockResolvedValue([terminalEntry]);
     useStore.setState({ activeSessionId: 'session-pop-early-close' });
@@ -257,6 +409,7 @@ describe('插件实例生命周期（TabsContainer）', () => {
     expect(container!.querySelector('[data-content-id="tty-a"]:not([hidden])')).toBeTruthy();
     expect(mocks.api.pluginInstanceClosed).not.toHaveBeenCalled();
   });
+
   it('新建插件实例使用宿主预留的 scru128 编号', async () => {
     mocks.api.pluginInstancesList.mockResolvedValue([]);
     useStore.setState({ activeSessionId: 'session-e' });

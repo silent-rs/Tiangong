@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Globe, Grid3x3, Puzzle, X } from 'lucide-react';
 import { api } from '@/api/tauri';
-import type { PluginInstanceEntry, SandboxKind, TabKind, TabState } from '@/api/tauri';
+import type { PluginInstanceEntry, PluginPopoutOpenOptions, SandboxKind, TabKind, TabState } from '@/api/tauri';
+import { isDesktopHost } from '@/api/host';
 import { useStore } from '@/store/useStore';
 import { PluginAppTabContent } from './PluginAppTabContent';
 import { runPluginBeforeClose } from './PluginSandbox';
-import { TabPresentationButton, popoutKey, useTabPopouts } from './tabPresentation';
+import {
+  TabPresentationButton,
+  describeDragHint,
+  popoutKey,
+  useTabPopouts,
+  useTabTitleDrag,
+} from './tabPresentation';
 import { Button } from './ui/button';
 import {
   ContextMenu,
@@ -24,6 +31,8 @@ interface TabsContainerProps {
   onShowMatrix?: () => void;
   /** 矩阵态下点击顶部标签：请求切回 App 态显示该实例（矩阵不随 active 变化）。 */
   onRequestAppMode?: () => void;
+  /** 从独立窗口拖回标签到主窗时：请求展开工作区并切回 App 态显示收回的实例。 */
+  onFocusReturnedTab?: () => void;
   /** tab 集合（按类型）变化通知：宿主「已打开」绿点的即时数据源，
    *  覆盖新建、关闭和会话切换。 */
   onTabKindsChanged?: (kinds: TabKind[], pluginApps: string[]) => void;
@@ -158,6 +167,7 @@ export function TabsContainer({
   onClose,
   onShowMatrix,
   onRequestAppMode,
+  onFocusReturnedTab,
   onTabKindsChanged,
   appCommand,
   mode = 'app',
@@ -166,6 +176,8 @@ export function TabsContainer({
 }: TabsContainerProps) {
   const activeSessionId = useStore((state) => state.activeSessionId);
   const newConversationId = useStore((state) => state.newConversationId);
+  const sessionCwd = useStore((state) => state.sessionCwd);
+  const workspaceDir = useStore((state) => state.workspaceDir);
   /** 插件 tab 的刷新代次（右键「刷新」+1 强制重挂：重拉 entry 与资源，
    *  用于插件迭代重装后快速试用新版本）。 */
   const [reloadGenerations, setReloadGenerations] = useState<Record<string, number>>({});
@@ -183,10 +195,49 @@ export function TabsContainer({
   /** tab 栏横向滚动容器：滚轮转横向滚动 + 活跃 tab 自动滚入可视区。 */
   const tabsScrollRef = useRef<HTMLDivElement>(null);
   const terminalSessionId = activeSessionId || newConversationId || '';
+  const currentWorkspace = sessionCwd || workspaceDir || null;
 
+  const handleReturnedFocus = useCallback((instanceIds: string[]) => {
+    const first = instanceIds[0];
+    if (!first) return;
+    activeTabIdRef.current = first;
+    setActiveTabId(first);
+    if (onFocusReturnedTab) {
+      onFocusReturnedTab();
+    } else {
+      onRequestAppMode?.();
+    }
+  }, [onFocusReturnedTab, onRequestAppMode]);
 
+  const handlePopoutClosed = useCallback((instanceIds: string[]) => {
+    const closedSet = new Set(instanceIds);
+    const currentTabs = tabsRef.current;
+    const nextTabs = currentTabs.filter((tab) => !closedSet.has(tab.id));
+    if (nextTabs.length === currentTabs.length) return;
+    tabsRef.current = nextTabs;
+    setTabs(nextTabs);
+    if (closedSet.has(activeTabIdRef.current)) {
+      const nextActive = normalizeActiveTabId(nextTabs, '');
+      activeTabIdRef.current = nextActive;
+      setActiveTabId(nextActive);
+    }
+    if (nextTabs.length === 0) {
+      if (onShowMatrix) {
+        onShowMatrix();
+      } else {
+        onClose();
+      }
+    }
+  }, [onClose, onShowMatrix]);
 
-  const { windows: popouts, open: openPopout, returnTab: returnPopout, clear: clearPopouts, isPopped } = useTabPopouts(terminalSessionId);
+  const {
+    windows: popouts,
+    open: openPopout,
+    dropFromMain,
+    returnTab: returnPopout,
+    clear: clearPopouts,
+    isPopped,
+  } = useTabPopouts(terminalSessionId, handleReturnedFocus, handlePopoutClosed);
   // Detached instances remain registered for lifecycle operations but are not main-window tabs.
   const dockedTabs = useMemo(() => tabs.filter((tab) => !popouts[tab.id]), [tabs, popouts]);
   const activeTab = dockedTabs.find((tab) => tab.id === activeTabId) ?? dockedTabs[0] ?? null;
@@ -197,16 +248,26 @@ export function TabsContainer({
     const label = popouts[tab.id];
     if (label) popoutGroups.set(label, [...(popoutGroups.get(label) ?? []), tab.title]);
   }
+  const hasPopouts = popoutGroups.size > 0;
   const [popoutError, setPopoutError] = useState('');
   const activePresentationKey = popoutKey(activeTab, terminalSessionId);
-  const popTab = useCallback((key: NonNullable<ReturnType<typeof popoutKey>>, target?: string) => {
-    const { sessionCwd, workspaceDir } = useStore.getState();
-    return openPopout(key, sessionCwd || workspaceDir || null, target);
+
+  useEffect(() => {
+    if (!terminalSessionId || !hasPopouts || !isDesktopHost()) return;
+    void api.pluginPopoutSyncWorkspace?.(terminalSessionId, currentWorkspace)?.catch(console.error);
+  }, [currentWorkspace, hasPopouts, terminalSessionId]);
+
+  const popTab = useCallback((
+    key: NonNullable<ReturnType<typeof popoutKey>>,
+    options?: PluginPopoutOpenOptions,
+  ) => {
+    const { sessionCwd: cwd, workspaceDir: dir } = useStore.getState();
+    return openPopout(key, cwd || dir || null, options);
   }, [openPopout]);
   const focusTab = useCallback((tab: TabState) => {
     const key = popoutKey(tab, terminalSessionId);
     if (key && isPopped(tab.id)) {
-      void popTab(key).catch(console.error);
+      void popTab(key, { title: tab.title }).catch(console.error);
       return;
     }
     activeTabIdRef.current = tab.id;
@@ -216,9 +277,49 @@ export function TabsContainer({
     const key = popoutKey(tab, terminalSessionId);
     if (!key) return;
     setPopoutError('');
-    try { await popTab(key, target); }
+    try { await popTab(key, { target, title: tab.title }); }
     catch (cause) { setPopoutError(`加入独立窗口失败：${String(cause)}`); }
   }, [popTab, terminalSessionId]);
+
+  const reorderDockedTab = useCallback((instanceId: string, targetDockedIndex: number) => {
+    const current = tabsRef.current;
+    const dockedIds = current.filter((tab) => !isPopped(tab.id)).map((tab) => tab.id);
+    const fromDocked = dockedIds.indexOf(instanceId);
+    const toDocked = Math.max(0, Math.min(targetDockedIndex, dockedIds.length - 1));
+    if (fromDocked < 0 || fromDocked === toDocked) return;
+    const reorderedDockedIds = [...dockedIds];
+    const [movedId] = reorderedDockedIds.splice(fromDocked, 1);
+    reorderedDockedIds.splice(toDocked, 0, movedId);
+    const byId = new Map(current.map((tab) => [tab.id, tab]));
+    let cursor = 0;
+    const nextTabs = current.map((tab) => (
+      isPopped(tab.id) ? tab : byId.get(reorderedDockedIds[cursor++])!
+    ));
+    tabsRef.current = nextTabs;
+    setTabs(nextTabs);
+  }, [isPopped]);
+
+  const handleTabDropOutside = useCallback(async (instanceId: string) => {
+    const tab = tabsRef.current.find((item) => item.id === instanceId);
+    const key = popoutKey(tab ?? null, terminalSessionId);
+    if (!tab || !key) return;
+    setPopoutError('');
+    const { sessionCwd: cwd, workspaceDir: dir } = useStore.getState();
+    await dropFromMain(key, cwd || dir || null, tab.title);
+  }, [dropFromMain, terminalSessionId]);
+
+  const {
+    drag: tabDrag,
+    startDrag: startTabDrag,
+    shouldSuppressClick: shouldSuppressTabClick,
+  } = useTabTitleDrag({
+    tablistRef: tabsScrollRef,
+    sessionId: terminalSessionId,
+    onReorder: reorderDockedTab,
+    onDropOutside: handleTabDropOutside,
+    onError: (cause) => setPopoutError(`拖动标签失败：${String(cause)}`),
+  });
+  const tabDragHint = describeDragHint(tabDrag);
   const syncMountedBrowserTabs = useCallback((sessionId: string, tabIds: string[]) => {
     const sync = mountedTabsSyncRef.current
       .catch(() => {})
@@ -790,27 +891,36 @@ export function TabsContainer({
           ref={tabsScrollRef}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {dockedTabs.map((tab) => {
+          {dockedTabs.map((tab, index) => {
             const active = tab.id === activeTab?.id;
             const key = popoutKey(tab, terminalSessionId);
             const webviewPlugin = isWebviewPluginTab(tab);
             const Icon = webviewPlugin ? Globe : Puzzle;
+            const isDragging = tabDrag?.instanceId === tab.id;
+            const isReorderTarget = tabDrag && !tabDrag.outsideTabBar && tabDrag.reorderIndex === index;
+            const popoutEntries = Array.from(popoutGroups.entries());
             return (
               <ContextMenu key={tab.id}>
                 <ContextMenuTrigger asChild>
                   <div
                     data-tab-id={tab.id}
+                    data-drag-tab-id={tab.id}
                     className={`group flex h-7 min-w-28 max-w-44 shrink-0 cursor-default items-center gap-1.5 rounded px-2 text-xs transition-colors ${
                       active
                         ? 'bg-muted text-foreground'
                         : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'
-                    }`}
+                    } ${isDragging ? 'opacity-55' : ''} ${isReorderTarget ? 'ring-2 ring-primary/70' : ''}`}
                     title={tab.title}
                   >
                     <button
                       type="button"
-                      className="flex min-w-0 flex-1 items-center gap-1.5"
-                      onClick={() => handleSwitchTab(tab.id)}
+                      className="flex min-w-0 flex-1 cursor-grab items-center gap-1.5 active:cursor-grabbing"
+                      onPointerDown={(event) => {
+                        if (key) startTabDrag(event, tab.id, tab.title);
+                      }}
+                      onClick={() => {
+                        if (!shouldSuppressTabClick(tab.id)) handleSwitchTab(tab.id);
+                      }}
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />
                       <span className="min-w-0 flex-1 truncate text-left">{tab.title}</span>
@@ -833,12 +943,18 @@ export function TabsContainer({
                   {key && <>
                     <ContextMenuItem onSelect={() => {
                       setPopoutError('');
-                      void popTab(key).catch((cause) => setPopoutError(`弹出标签页失败：${String(cause)}`));
-                    }}>弹出到新窗口</ContextMenuItem>
-                    {Array.from(popoutGroups, ([label, titles], index) => (
+                      void popTab(key, { title: tab.title }).catch((cause) => setPopoutError(`弹出标签页失败：${String(cause)}`));
+                    }}>
+                      {popoutEntries.length === 0
+                        ? '弹出到独立窗口'
+                        : popoutEntries.length === 1
+                          ? `弹出到已有独立窗口：${popoutEntries[0][1].join('、')}`
+                          : '弹出到最近独立窗口'}
+                    </ContextMenuItem>
+                    {popoutEntries.length > 1 && popoutEntries.map(([label, titles], groupIndex) => (
                       <ContextMenuItem key={label} onSelect={() => void joinPopout(tab, label)}>
                         <span className="max-w-64 truncate" title={titles.join('、')}>
-                          加入独立窗口 {index + 1}：{titles.join('、')}
+                          加入独立窗口 {groupIndex + 1}：{titles.join('、')}
                         </span>
                       </ContextMenuItem>
                     ))}
@@ -924,11 +1040,19 @@ export function TabsContainer({
           })}
         </div>
 
-        <div className="flex shrink-0 items-center">
+        <div className="flex shrink-0 items-center gap-1">
+          {tabDragHint && (
+            <span role="status" className="shrink-0 rounded-md bg-accent px-2 py-0.5 text-xs text-accent-foreground">
+              {tabDragHint}
+            </span>
+          )}
           {activePresentationKey && panelMode === 'app' && isVisible && (
-            <TabPresentationButton key={`${terminalSessionId}:${activePresentationKey.instance_id}`}
+            <TabPresentationButton
+              key={`${terminalSessionId}:${activePresentationKey.instance_id}`}
               popped={false}
-              onToggle={() => popTab(activePresentationKey)} />
+              hasExistingPopout={hasPopouts}
+              onToggle={() => popTab(activePresentationKey, { title: activeTab?.title })}
+            />
           )}
           <Button
             size="sm"

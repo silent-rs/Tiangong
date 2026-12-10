@@ -3282,6 +3282,7 @@ pub async fn set_workspace_dir(
 /// 设置指定会话的工作目录
 #[tauri::command]
 pub async fn set_session_cwd(
+    app: AppHandle,
     session_id: String,
     cwd: String,
     state: State<'_, TiangongApp>,
@@ -3293,8 +3294,9 @@ pub async fn set_session_cwd(
     if !path.is_dir() {
         return Err(format!("路径不存在或不是目录：{cwd}"));
     }
-    crate::session_ops::update_session_cwd(&state.core_manager, &session_id, cwd)
+    crate::session_ops::update_session_cwd(&state.core_manager, &session_id, cwd.clone())
         .map_err(|error| error.to_string())?;
+    crate::plugin_popout::update_session_workspace(&app, &session_id, Some(cwd));
 
     // cwd 由 app-state 快照维护，下次 turn 从快照重载，无需投递到 worker。
 
