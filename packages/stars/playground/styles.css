@@ -105,17 +105,13 @@ body {
   user-select: none;
 }
 
-.brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 15px;
-  color: #fff;
-  background: linear-gradient(135deg, hsl(var(--brand)), hsl(var(--brand-2)));
-  box-shadow: 0 4px 12px hsl(var(--brand) / 0.32);
+.brand-logo {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.16));
 }
 
 .brand-title {

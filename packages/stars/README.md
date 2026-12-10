@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/stars-icon-128.png" alt="繁星 Stars 图标" width="96" height="96" />
+</p>
+
 # 繁星（Stars）
 
 零运行时依赖、框架无关的纯前端动态 UI 插件与 Generative A2UI 渲染引擎。
