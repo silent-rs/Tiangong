@@ -840,7 +840,7 @@ function computeMountSignature(
   const trust = mount.trust ?? 'sandboxed';
   const layerMeta = mount.op === 'layer' ? `${mount.layer}:${mount.pointerEvents ?? ''}` : '';
   if (mount.render.kind === 'iframe') {
-    return `iframe|${mount.id}|${slotKey}|${trust}|${layerMeta}|${mount.render.autoSize ?? 'none'}|${mount.render.csp ?? ''}|${mount.render.html}`;
+    return `iframe|${mount.id}|${slotKey}|${trust}|${layerMeta}|${mount.render.autoSize ?? 'none'}|${mount.render.csp ?? ''}|${mount.render.url ?? ''}|${mount.render.html ?? ''}`;
   }
   if (mount.render.kind === 'shadow') {
     return `shadow|${mount.id}|${slotKey}|${trust}|${layerMeta}|${mount.render.html}`;

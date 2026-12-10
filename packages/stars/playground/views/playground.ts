@@ -1,6 +1,8 @@
 import {
   bootstrapStars,
   defineStarPlugin,
+  loadRemotePlugin,
+  MemoryRemoteCache,
   type BridgeCallContext,
   type StarsEngine,
   type StarsRuntime,
@@ -209,6 +211,12 @@ export function initPlayground(
   const runtime = bootstrapStars({
     protectedAnchors: ['security.guard'],
     circuitBreakerThreshold: 2,
+    remoteIframePolicy: {
+      enabled: true,
+      allowSameOrigin: true,
+      allowLocalhost: true,
+      defaultRenderTimeoutMs: 6000,
+    },
     onInteraction(event) {
       const tag = event.source === 'fallback' ? '宿主原生兜底框' : 'LLM 动态咨询卡';
       if (event.status === 'responded') {
@@ -1184,6 +1192,64 @@ export function initPlayground(
   q('#btn-llm-consult-crash').addEventListener('click', triggerLlmConsultCrash);
   q('#btn-cross-plugin').addEventListener('click', () => setCrossPlugin(!toggleState.crossPlugin));
 
+  // ── 在线插件加载演练（方案 1：拉取+SRI+缓存+离线 srcDoc；方案 2：托管直连 iframe src）──
+
+  const remoteCache = new MemoryRemoteCache();
+  const remoteUrlInput = q<HTMLInputElement>('#remote-url-input');
+  const installedRemoteIds = new Set<string>();
+
+  async function loadPattern1FromUrl(url: string, requireIntegrity = true): Promise<void> {
+    log(`🌐 [方案 1] 正在拉取在线清单：${url}`);
+    try {
+      const loaded = await loadRemotePlugin(url, {
+        cache: remoteCache,
+        allowLocalhost: true,
+        allowSameOrigin: true,
+        requireIntegrity,
+      });
+      engine.use(loaded.plugin);
+      installedRemoteIds.add(loaded.manifest.id);
+      log(
+        `✅ [方案 1] 已安装在线插件「${loaded.manifest.name || loaded.manifest.id}@${loaded.manifest.version}」` +
+          `（${loaded.fromCache ? '命中本地缓存' : `${loaded.totalBytes} 字节 · SHA-256 校验通过`}，运行期锁死断网 CSP）`,
+      );
+    } catch (error) {
+      log(`🛡️ [在线加载拦截] ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async function loadPattern2HostedDemo(): Promise<void> {
+    const url = '/remote-plugins/hosted-app/star.json';
+    log(`🔗 [方案 2] 正在拉取托管插件清单：${url}`);
+    try {
+      const loaded = await loadRemotePlugin(url, {
+        allowLocalhost: true,
+        allowSameOrigin: true,
+      });
+      engine.use(loaded.plugin);
+      installedRemoteIds.add(loaded.manifest.id);
+      log(
+        `✅ [方案 2] 已挂载托管直连 iframe 插件「${loaded.manifest.name || loaded.manifest.id}」` +
+          `（等待远端页面主动完成 plugin_host_ready → MessagePort 握手）`,
+      );
+    } catch (error) {
+      log(`🛡️ [方案 2 拦截] ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  q('#btn-remote-p1').addEventListener('click', () => {
+    const url = remoteUrlInput.value.trim() || '/remote-plugins/pomodoro/star.json';
+    void loadPattern1FromUrl(url, true);
+  });
+
+  q('#btn-remote-tamper').addEventListener('click', () => {
+    void loadPattern1FromUrl('/remote-plugins/tampered/star.json', true);
+  });
+
+  q('#btn-remote-p2').addEventListener('click', () => {
+    void loadPattern2HostedDemo();
+  });
+
   q('#btn-fault-replace').addEventListener('click', () => {
     engine.mount({
       id: 'demo.broken.replace',
@@ -1245,6 +1311,11 @@ export function initPlayground(
     const n4 = engine.disposeOwner('macro');
     const n5 = engine.disposeOwner('llm-consult-session');
     const hadQuick = engine.unuse('quick-tpl') ? 1 : 0;
+    let remoteRemoved = 0;
+    for (const rid of [...installedRemoteIds]) {
+      if (engine.unuse(rid)) remoteRemoved += 1;
+    }
+    installedRemoteIds.clear();
     const btnMap: Record<keyof typeof toggleState, string> = {
       insertPopover: 'btn-insert-popover',
       definePlugin: 'btn-define-plugin',
@@ -1259,7 +1330,9 @@ export function initPlayground(
       toggleState[k] = false;
       setActive(btnMap[k], false);
     });
-    log(`🧹 Owner 原子回收完成：已清除 ${n1 + n2 + n3 + n4 + n5 + hadQuick} 条挂载/插件与全部关联样式/命令/浮层`);
+    log(
+      `🧹 Owner 原子回收完成：已清除 ${n1 + n2 + n3 + n4 + n5 + hadQuick + remoteRemoved} 条挂载/插件与全部关联样式/命令/浮层`,
+    );
   });
 
   // ── Generative A2UI 画布模板 ──
@@ -1423,6 +1496,9 @@ export function initPlayground(
         break;
       case 'cross-plugin':
         if (!toggleState.crossPlugin) setCrossPlugin(true);
+        break;
+      case 'remote-plugin':
+        void loadPattern1FromUrl('/remote-plugins/pomodoro/star.json', true);
         break;
       case 'a2ui-dashboard':
         a2uiCodeEl.value = A2UI_TEMPLATES.dashboard;

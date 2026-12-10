@@ -115,19 +115,40 @@ export type ElementRenderResult =
       cleanup?: () => void;
     };
 
+/** 方案 2（托管远端 `iframe src="https://..."`）宿主级放行策略（默认关闭，按需开启）。 */
+export interface RemoteIframePolicy {
+  /** 是否允许挂载直连 URL 的远端 iframe（默认 false）。 */
+  enabled: boolean;
+  /** 允许加载的远端 Origin 白名单（如 `['https://plugins.example.com']`）；传 `['*']` 表示放行任意 HTTPS Origin。 */
+  allowedOrigins?: readonly string[];
+  /** 是否允许 `http://localhost` / `http://127.0.0.1` 本地开发调试（默认 false）。 */
+  allowLocalhost?: boolean;
+  /** 是否允许同源相对路径（默认 false；即使允许也会强制剥离 `allow-same-origin` 防止接触宿主 DOM）。 */
+  allowSameOrigin?: boolean;
+  /** 方案 2 默认握手超时毫秒数（默认 8000ms）。 */
+  defaultRenderTimeoutMs?: number;
+}
+
 /** 三种可插拔渲染载体声明。 */
 export type StarRenderSpec =
   | {
       kind: 'iframe';
-      html: string;
+      /** 方案 1 / 默认：内联离线 HTML（`srcDoc` + 默认断网 CSP）；与 `url` 二选一。 */
+      html?: string;
+      /** 方案 2：直连远端托管页面 URL（`iframe src`；需宿主显式开启 `remoteIframePolicy`，`ephemeral` 绝对禁止）。 */
+      url?: string;
+      /** 方案 2 可选放行表单提交（默认 false）。 */
+      allowForms?: boolean;
+      /** 方案 2 可选放行弹窗（默认 false）。 */
+      allowPopups?: boolean;
       autoSize?: AutoSizeMode;
       minWidth?: number;
       minHeight?: number;
       maxWidth?: number;
       maxHeight?: number;
-      /** 首次渲染就绪超时毫秒数；超期自动触发回退（默认 ephemeral=4000ms，其余 0 表示不强超时）。 */
+      /** 首次渲染就绪超时毫秒数；超期自动触发回退（默认 ephemeral=4000ms，方案 2 url=8000ms，其余 0）。 */
       renderTimeoutMs?: number;
-      /** 覆盖默认断网 CSP（仅 trusted 允许放宽，sandboxed/ephemeral 始终叠加默认断网 CSP）。 */
+      /** 覆盖默认断网 CSP（仅 trusted + html 模式允许放宽，sandboxed/ephemeral 始终锁定默认断网 CSP）。 */
       csp?: string;
       /** 是否启用旧版裸 window.parent.postMessage 双轨兼容（默认 true；ephemeral 始终 false）。 */
       legacyCompat?: boolean;
@@ -465,6 +486,8 @@ export interface StarsEngineOptions {
   bridge?: BridgeAdapter;
   /** `ephemeral` 临时生成界面的硬白名单策略。 */
   ephemeralPolicy?: Partial<EphemeralPolicy>;
+  /** 方案 2 直连远端 `iframe src` 的宿主放行策略（默认关闭，仅放行显式白名单 Origin）。 */
+  remoteIframePolicy?: RemoteIframePolicy;
   /** 命令执行前的宿主授权钩子（如校验插件权限声明，拒绝则抛错）。 */
   authorizeCommand?: (ctx: BridgeCallContext, command: CommandDescriptor) => Promise<void> | void;
   /** LLM 咨询界面或兜底答复框提交/取消后的回调。 */

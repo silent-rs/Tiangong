@@ -12,6 +12,7 @@ import type {
   LiveAnchorHandle,
   PopoverMount,
   PresentPopoverRequest,
+  RemoteIframePolicy,
   ReplaceMount,
   ResolvedAnchorPlan,
   RuntimeBridgeClient,
@@ -94,6 +95,7 @@ export class StarsEngine {
   private readonly protectedAnchors: Set<string>;
   private readonly circuitBreakerThreshold: number;
   private readonly ephemeralPolicy: EphemeralPolicy;
+  private readonly remoteIframePolicy: RemoteIframePolicy;
   private readonly bridgeAdapter?: BridgeAdapter;
   private readonly authorizeCommandFn?: (
     ctx: BridgeCallContext,
@@ -135,6 +137,13 @@ export class StarsEngine {
         options.ephemeralPolicy?.allowedSubscribeChannels ?? DEFAULT_EPHEMERAL_POLICY.allowedSubscribeChannels,
       defaultRenderTimeoutMs:
         options.ephemeralPolicy?.defaultRenderTimeoutMs ?? DEFAULT_EPHEMERAL_POLICY.defaultRenderTimeoutMs,
+    };
+    this.remoteIframePolicy = {
+      enabled: options.remoteIframePolicy?.enabled ?? false,
+      allowedOrigins: options.remoteIframePolicy?.allowedOrigins ?? [],
+      allowLocalhost: options.remoteIframePolicy?.allowLocalhost ?? false,
+      allowSameOrigin: options.remoteIframePolicy?.allowSameOrigin ?? false,
+      defaultRenderTimeoutMs: options.remoteIframePolicy?.defaultRenderTimeoutMs ?? 8000,
     };
     this.bridgeAdapter = options.bridge;
     this.authorizeCommandFn = options.authorizeCommand;
@@ -187,6 +196,60 @@ export class StarsEngine {
 
   getEphemeralRenderTimeoutMs(): number {
     return this.ephemeralPolicy.defaultRenderTimeoutMs ?? 4000;
+  }
+
+  getRemoteIframeTimeoutMs(): number {
+    return this.remoteIframePolicy.defaultRenderTimeoutMs ?? 8000;
+  }
+
+  /**
+   * 校验方案 2（托管远端 `iframe src`）的 URL 合法性与宿主 Origin 白名单，返回归一化后的绝对 URL 与 Origin。
+   */
+  resolveAllowedRemoteUrl(rawUrl: string): { href: string; origin: string; isSameOrigin: boolean } {
+    if (!this.remoteIframePolicy.enabled) {
+      throw new Error('宿主未开启 remoteIframePolicy，禁止挂载直连远端 URL 的 iframe 插件');
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+      throw new Error('远端 iframe URL 不能为空');
+    }
+    const baseHref =
+      typeof window !== 'undefined' && window.location?.href && window.location.origin !== 'null'
+        ? window.location.href
+        : 'https://stars.local/';
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed, baseHref);
+    } catch {
+      throw new Error(`远端 iframe URL 格式不合法: "${trimmed}"`);
+    }
+
+    const hostOrigin =
+      typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : '';
+    const isSameOrigin = Boolean(hostOrigin) && parsed.origin === hostOrigin;
+
+    const isLocalhost =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]');
+    const allowHttp =
+      parsed.protocol === 'http:' &&
+      ((isLocalhost && this.remoteIframePolicy.allowLocalhost) ||
+        (isSameOrigin && this.remoteIframePolicy.allowSameOrigin));
+    if (parsed.protocol !== 'https:' && !allowHttp) {
+      throw new Error(`远端 iframe 仅允许 HTTPS 协议（当前为 "${parsed.protocol}"）`);
+    }
+
+    if (isSameOrigin) {
+      if (!this.remoteIframePolicy.allowSameOrigin && !this.isOriginAllowed(parsed.origin)) {
+        throw new Error(`远端 iframe 同源地址 "${parsed.origin}" 未在放行策略中启用`);
+      }
+    } else if (!this.isOriginAllowed(parsed.origin)) {
+      throw new Error(`远端 iframe 来源 "${parsed.origin}" 不在宿主 allowedOrigins 白名单内`);
+    }
+
+    return { href: parsed.href, origin: parsed.origin, isSameOrigin };
   }
 
   getFaultFallbackRenderer(): FaultFallbackRenderer | undefined {
@@ -1015,12 +1078,41 @@ export class StarsEngine {
 
   private validateTrustForMount(spec: StarMount, trust: TrustLevel): void {
     if (spec.op === 'style') return;
-    const renderKind = spec.render.kind;
-    if (trust !== 'trusted' && (renderKind === 'shadow' || renderKind === 'element')) {
-      const reason = `信任级别 "${trust}" 禁止使用 "${renderKind}" 载体，必须使用强隔离 "iframe"`;
+    const render = spec.render;
+    if (trust !== 'trusted' && (render.kind === 'shadow' || render.kind === 'element')) {
+      const reason = `信任级别 "${trust}" 禁止使用 "${render.kind}" 载体，必须使用强隔离 "iframe"`;
       this.recordRejectFault(spec, 'trust-violation', reason);
       throw new Error(reason);
     }
+    if (render.kind === 'iframe') {
+      const hasHtml = typeof render.html === 'string';
+      const hasUrl = typeof render.url === 'string' && render.url.trim().length > 0;
+      if (!hasHtml && !hasUrl) {
+        const reason = `iframe 挂载项 "${spec.id}" 必须提供 html 或 url 之一`;
+        this.recordRejectFault(spec, 'mount-error', reason);
+        throw new Error(reason);
+      }
+      if (hasUrl) {
+        if (trust === 'ephemeral') {
+          const reason = '安全拦截：ephemeral 临时界面绝对禁止使用直连远端 url 模式';
+          this.recordRejectFault(spec, 'trust-violation', reason);
+          throw new Error(reason);
+        }
+        try {
+          this.resolveAllowedRemoteUrl(render.url!);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          this.recordRejectFault(spec, 'trust-violation', reason);
+          throw new Error(reason);
+        }
+      }
+    }
+  }
+
+  private isOriginAllowed(origin: string): boolean {
+    const allowed = this.remoteIframePolicy.allowedOrigins ?? [];
+    if (allowed.includes('*')) return true;
+    return allowed.includes(origin);
   }
 
   private isEphemeralMethodAllowed(method: string): boolean {

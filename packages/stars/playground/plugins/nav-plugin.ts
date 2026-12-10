@@ -9,6 +9,7 @@ export type PlaygroundScenarioId =
   | 'llm-consult'
   | 'llm-consult-crash'
   | 'cross-plugin'
+  | 'remote-plugin'
   | 'a2ui-dashboard';
 
 export interface NavPluginOptions {

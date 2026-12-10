@@ -11,7 +11,8 @@
     "./guest": "./src/guest/bridge.ts",
     "./adapters": "./src/adapters/index.ts",
     "./adapters/react": "./src/adapters/react.ts",
-    "./adapters/vue": "./src/adapters/vue.ts"
+    "./adapters/vue": "./src/adapters/vue.ts",
+    "./remote": "./src/remote/index.ts"
   },
   "scripts": {
     "dev": "node scripts/run-tool.mjs vite --port 15188",

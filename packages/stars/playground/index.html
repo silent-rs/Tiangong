@@ -116,7 +116,23 @@
                 </div>
 
                 <div>
-                  <p class="section-title">3. 容错回退与安全边界验证</p>
+                  <p class="section-title">3. 在线插件加载（方案 1 + 方案 2）</p>
+                  <div class="control-grid">
+                    <input
+                      type="text"
+                      id="remote-url-input"
+                      class="docs-search"
+                      value="/remote-plugins/pomodoro/star.json"
+                      placeholder="输入在线 star.json 清单 URL…"
+                    />
+                    <button id="btn-remote-p1" class="btn">🌐 方案 1：拉取 + SHA-256 校验 + 离线沙箱</button>
+                    <button id="btn-remote-tamper" class="btn danger">🛡️ 方案 1：哈希篡改拦截测试（SRI）</button>
+                    <button id="btn-remote-p2" class="btn">🔗 方案 2：直连托管页面（iframe src）</button>
+                  </div>
+                </div>
+
+                <div>
+                  <p class="section-title">4. 容错回退与安全边界验证</p>
                   <div class="control-grid">
                     <button id="btn-fault-replace" class="btn danger">注入会崩溃的 replace（秒级回退）</button>
                     <button id="btn-protected-test" class="btn danger">尝试挂载受保护安全区（应拦截）</button>
@@ -131,7 +147,7 @@
                 </div>
 
                 <div>
-                  <p class="section-title">4. 诊断日志 / Engine Inspector</p>
+                  <p class="section-title">5. 诊断日志 / Engine Inspector</p>
                   <div class="diag-tabs">
                     <button type="button" id="diag-tab-log" class="diag-tab" data-active="true">实时日志</button>
                     <button type="button" id="diag-tab-inspector" class="diag-tab" data-active="false">引擎检视器</button>

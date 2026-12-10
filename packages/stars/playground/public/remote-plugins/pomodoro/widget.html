@@ -1,0 +1,24 @@
+<style>
+  button {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 26px; padding: 0 10px; border-radius: 999px;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    background: rgba(239, 68, 68, 0.12);
+    color: hsl(var(--host-foreground, 222 47% 11%));
+    font: 600 11.5px/1 system-ui, sans-serif; cursor: pointer; white-space: nowrap;
+  }
+</style>
+<button id="btn">🍅 番茄钟 25:00 ▾</button>
+<script>
+  const btn = document.getElementById('btn');
+  window.stars.on('pomodoro-remote.tick', (raw) => {
+    try {
+      const d = JSON.parse(raw);
+      btn.textContent = (d.running ? '🔥 ' : '🍅 ') + d.display + ' ▾';
+      window.stars.reportSize();
+    } catch (_) {}
+  });
+  btn.onclick = () => {
+    window.stars.present({ view: 'pomodoro.popover', placement: 'bottom-end' });
+  };
+</script>

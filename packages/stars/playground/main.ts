@@ -22,6 +22,7 @@ import playgroundTsRaw from './views/playground.ts?raw';
 import reactAdapterRaw from '../src/adapters/react.ts?raw';
 import vueAdapterRaw from '../src/adapters/vue.ts?raw';
 import universalAdapterRaw from '../src/adapters/universal.ts?raw';
+import remoteLoaderRaw from '../src/remote/loader.ts?raw';
 
 const viewHome = document.getElementById('view-home')!;
 const viewDocs = document.getElementById('view-docs')!;
@@ -263,6 +264,13 @@ const PAGE_SOURCE_CONFIGS: Record<PortalTab, PageSourceConfig> = {
         description: '通用框架适配器工厂与单文件打包产物 iframe 组装器',
         lang: 'ts',
         code: universalAdapterRaw,
+      },
+      {
+        id: 'remote/loader.ts',
+        label: 'remote/loader.ts',
+        description: '在线插件加载器（方案 1 拉取+SHA-256 SRI+缓存 / 方案 2 托管 URL 校验）',
+        lang: 'ts',
+        code: remoteLoaderRaw,
       },
       {
         id: 'nav-plugin.ts',

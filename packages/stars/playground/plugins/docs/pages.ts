@@ -568,4 +568,73 @@ engine.disposeOwner('demo-plugin');`,
       )}
     `,
   },
+  {
+    id: 'remote-plugins',
+    group: '协作、A2UI 与安全容错',
+    num: '11',
+    title: '加载在线插件（方案 1 + 方案 2）',
+    summary: '安全支持两种在线分发模式：离线 srcDoc 拉取校验缓存（主力推荐）与显式放行的托管 iframe src 直连。',
+    keywords: 'remote online plugin star.json sri sha256 cache iframe src url 在线插件 远程',
+    action: { label: '▶ 在 Playground 演练在线加载', kind: 'scenario', target: 'remote-plugin' },
+    renderBody: () => `
+      <div class="doc-callout">
+        繁星刻意<strong>排除了主线程 <code>import(url)</code></strong>（风险过高），只提供两条安全边界清晰的在线加载路径：
+        <strong>方案 1（推荐）</strong>先拉取校验缓存再离线 <code>srcDoc</code> 运行；<strong>方案 2</strong>按宿主白名单显式放行托管 <code>iframe src</code> 握手通信。
+      </div>
+
+      <h3>方案 1（主力推荐）：远程 star.json → SHA-256 校验 → 缓存 → 离线断网运行</h3>
+      <p>
+        联网仅发生在安装/拉取阶段；所有 HTML / 框架打包 JS+CSS / 局部样式均在拉取后校验 <code>sha256-...</code> 完整性并锁定为
+        <code>trust: 'sandboxed'</code>，运行期依然锁死断网 CSP（<code>connect-src 'none'</code>）。
+      </p>
+      ${codeBlock(
+        '使用 loadRemotePlugin 加载在线清单（stars-ui/remote）',
+        `import { loadRemotePlugin, LocalStorageRemoteCache } from 'stars-ui/remote';
+
+const loaded = await loadRemotePlugin('https://cdn.example.com/pomodoro/star.json', {
+  allowedOrigins: ['https://cdn.example.com'],
+  requireIntegrity: true,                   // 强制每个资源带 sha256-... SRI 校验防篡改
+  cache: new LocalStorageRemoteCache(),     // 命中缓存支持离线秒开
+  // fetcher: rustProxyFetcher,             // 桌面端可注入 Rust/Tauri 代理彻底绕过 CORS
+  onBeforeInstall: async (manifest) => {
+    return window.confirm(\`确认安装在线插件「\${manifest.name}@\${manifest.version}」？\`);
+  },
+});
+
+engine.use(loaded.plugin);`,
+        'ts',
+      )}
+
+      <h3>方案 2（按需补充）：直连托管站点（iframe src + 严格 Origin 握手）</h3>
+      <p>
+        面向必须持续联网的在线 SaaS / 云端面板，宿主必须在 <code>bootstrapStars</code> 中显式开启 <code>remoteIframePolicy</code>
+        并配置 <code>allowedOrigins</code>；<code>ephemeral</code>（LLM A2UI）绝对禁止使用该模式。
+        跨域时宿主严格核验 <code>ev.origin === expectedOrigin</code> 后才下发私有 <code>MessagePort</code>；同源时强制剥离 <code>allow-same-origin</code> 防止穿透宿主 DOM。
+      </p>
+      ${codeBlock(
+        '宿主显式开启方案 2 白名单并挂载托管站点',
+        `const { engine } = bootstrapStars({
+  remoteIframePolicy: {
+    enabled: true,
+    allowedOrigins: ['https://board.example.com'],
+    defaultRenderTimeoutMs: 8000, // 远端超时未完成 plugin_host_ready 握手自动回退
+  },
+});
+
+engine.mount({
+  id: 'saas.whiteboard',
+  ownerId: 'saas-board',
+  anchor: 'workbench.dock.right',
+  op: 'replace',
+  trust: 'sandboxed',
+  render: {
+    kind: 'iframe',
+    url: 'https://board.example.com/embed',
+    autoSize: 'none',
+  },
+});`,
+        'ts',
+      )}
+    `,
+  },
 ];

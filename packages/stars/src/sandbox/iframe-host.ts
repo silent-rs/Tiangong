@@ -65,11 +65,30 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
   } = options;
 
   const autoSize: AutoSizeMode = spec.autoSize ?? 'none';
+  const isRemoteUrlMode = typeof spec.url === 'string' && spec.url.trim().length > 0 && typeof spec.html !== 'string';
   const legacyCompat = trust === 'ephemeral' ? false : (spec.legacyCompat ?? true);
-  // 仅 trusted 允许自定义 CSP；sandboxed / ephemeral 强制锁定默认断网 CSP
+  // 仅 trusted + html 允许自定义 CSP；sandboxed / ephemeral 强制锁定默认断网 CSP
   const effectiveCsp = trust === 'trusted' && spec.csp ? spec.csp : DEFAULT_STRICT_CSP;
   const renderTimeoutMs =
-    spec.renderTimeoutMs ?? (trust === 'ephemeral' ? engine.getEphemeralRenderTimeoutMs() : 0);
+    spec.renderTimeoutMs ??
+    (trust === 'ephemeral'
+      ? engine.getEphemeralRenderTimeoutMs()
+      : isRemoteUrlMode
+        ? engine.getRemoteIframeTimeoutMs()
+        : 0);
+
+  let resolvedRemote: { href: string; origin: string; isSameOrigin: boolean } | null = null;
+  if (isRemoteUrlMode) {
+    try {
+      if (trust === 'ephemeral') {
+        throw new Error('安全拦截：ephemeral 临时界面绝对禁止使用直连远端 url 模式');
+      }
+      resolvedRemote = engine.resolveAllowedRemoteUrl(spec.url!);
+    } catch (error) {
+      onFault('trust-violation', error instanceof Error ? error.message : String(error));
+      return { updateContext() {}, setVisible() {}, dispose() {} };
+    }
+  }
 
   const channel = randomChannelId();
   let currentContext = options.initialContext;
@@ -107,8 +126,22 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
 
   const iframe = document.createElement('iframe');
   iframe.title = options.title ? `star-view:${options.title}` : `star-view:${mountId}`;
-  iframe.setAttribute('sandbox', 'allow-scripts');
+  // 方案 2 远端跨域站点：授予 allow-scripts allow-same-origin 以保留远端自身 Origin 供严格 ev.origin 校验；
+  // 若远端与宿主同源，严禁授予 allow-same-origin（否则会穿透到 window.parent.document）！
+  const sandboxTokens = ['allow-scripts'];
+  if (resolvedRemote) {
+    if (!resolvedRemote.isSameOrigin) {
+      sandboxTokens.push('allow-same-origin');
+    }
+    if (spec.allowForms) sandboxTokens.push('allow-forms');
+    if (spec.allowPopups) sandboxTokens.push('allow-popups');
+    iframe.setAttribute('referrerpolicy', 'no-referrer');
+  }
+  iframe.setAttribute('sandbox', sandboxTokens.join(' '));
   iframe.setAttribute('data-star-iframe', mountId);
+  if (resolvedRemote) {
+    iframe.setAttribute('data-star-remote-origin', resolvedRemote.origin);
+  }
   iframe.style.border = '0';
   iframe.style.background = 'transparent';
   iframe.style.display = 'block';
@@ -164,6 +197,9 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     }
   };
 
+  const remoteTargetOrigin =
+    resolvedRemote && !resolvedRemote.isSameOrigin ? resolvedRemote.origin : '*';
+
   const reply = (payload: Record<string, unknown>, viaPort: boolean) => {
     if (disposed) return;
     if (viaPort && hostPort) {
@@ -175,7 +211,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
       return;
     }
     try {
-      iframe.contentWindow?.postMessage(payload, '*');
+      iframe.contentWindow?.postMessage(payload, remoteTargetOrigin);
     } catch {
       // ignore detached iframe
     }
@@ -223,6 +259,10 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     const type = msg.type;
 
     if (type === 'plugin_host_ready') {
+      if (isRemoteUrlMode) {
+        readyReceived = true;
+        clearRenderTimeout();
+      }
       pushHostContext();
       return;
     }
@@ -371,9 +411,17 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     if (disposed) return;
     const win = iframe.contentWindow;
     if (!win || ev.source !== win) return;
+    // 方案 2 跨域远端 iframe 必须严格核验 ev.origin 与白名单预期 Origin 一致，防重定向劫持
+    if (resolvedRemote && !resolvedRemote.isSameOrigin && ev.origin !== resolvedRemote.origin) {
+      return;
+    }
     if (!legacyCompat) {
       // 非兼容模式仅放行握手重发请求，其余全部走私有 MessagePort
       if (ev.data && typeof ev.data === 'object' && (ev.data as { type?: unknown }).type === 'plugin_host_ready') {
+        if (isRemoteUrlMode) {
+          readyReceived = true;
+          clearRenderTimeout();
+        }
         pushHostContext();
       }
       return;
@@ -390,11 +438,11 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     if (messageChannel && !portTransferred) {
       portTransferred = true;
       try {
-        win.postMessage(contextMsg, '*', [messageChannel.port2]);
+        win.postMessage(contextMsg, remoteTargetOrigin, [messageChannel.port2]);
       } catch {
         // jsdom 或极少数环境可能不支持 transfer port2；退化为直接 postMessage
         portTransferred = false;
-        win.postMessage(contextMsg, '*');
+        win.postMessage(contextMsg, remoteTargetOrigin);
       }
       return;
     }
@@ -407,7 +455,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     }
     if (legacyCompat) {
       try {
-        win.postMessage(contextMsg, '*');
+        win.postMessage(contextMsg, remoteTargetOrigin);
       } catch {
         // ignore
       }
@@ -418,13 +466,17 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     pushHostContext();
   });
 
-  iframe.srcdoc = buildSandboxedSrcDoc({
-    html: spec.html,
-    csp: effectiveCsp,
-    autoSize,
-    allowEmpty: spec.allowEmpty,
-    exposePort: trust !== 'ephemeral',
-  });
+  if (resolvedRemote) {
+    iframe.src = resolvedRemote.href;
+  } else {
+    iframe.srcdoc = buildSandboxedSrcDoc({
+      html: spec.html ?? '',
+      csp: effectiveCsp,
+      autoSize,
+      allowEmpty: spec.allowEmpty,
+      exposePort: trust !== 'ephemeral',
+    });
+  }
 
   container.appendChild(iframe);
 

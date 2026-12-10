@@ -119,6 +119,22 @@ class MessagePortOrPostMessageBridge implements StarsGuestApi {
 
   private updateHostContext(ctx: StarsHostContextMessage): void {
     this.hostCtx = ctx;
+    if (typeof document !== 'undefined') {
+      const root = document.documentElement;
+      if (ctx.theme === 'dark' || ctx.theme === 'light') {
+        root.style.colorScheme = ctx.theme;
+        root.setAttribute('data-theme', ctx.theme);
+        root.classList.toggle('dark', ctx.theme === 'dark');
+      }
+      if (ctx.tokens && typeof ctx.tokens === 'object') {
+        for (const [k, v] of Object.entries(ctx.tokens)) {
+          if (typeof v === 'string' && v) root.style.setProperty(`--host-${k}`, v);
+        }
+      }
+      if (ctx.fontFamily) {
+        root.style.setProperty('--host-font-family', ctx.fontFamily);
+      }
+    }
     for (const cb of this.ctxListeners) {
       try {
         cb(ctx);
@@ -136,6 +152,16 @@ class MessagePortOrPostMessageBridge implements StarsGuestApi {
     });
     port.start();
     this.flushReadyWaiters();
+    this.post({ type: 'star_probe_ready', empty: false });
+    this.reportSize();
+    if (typeof ResizeObserver === 'function' && typeof document !== 'undefined' && document.body) {
+      try {
+        const ro = new ResizeObserver(() => this.reportSize());
+        ro.observe(document.body);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private flushReadyWaiters(): void {

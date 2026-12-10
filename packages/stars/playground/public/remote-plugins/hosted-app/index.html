@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      color: hsl(var(--host-foreground, 222 47% 11%));
+      font-size: 12.5px;
+    }
+    .card {
+      border: 1px solid rgba(14, 165, 233, 0.45);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: hsl(var(--host-card, 0 0% 100%));
+    }
+    .head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; margin-bottom: 6px; font-weight: 700;
+    }
+    .badge {
+      font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+      background: rgba(14, 165, 233, 0.14); color: #0284c7; border: 1px solid rgba(14, 165, 233, 0.35);
+    }
+    p { margin: 0 0 10px; font-size: 12px; opacity: 0.82; line-height: 1.55; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      padding: 5px 10px; border-radius: 7px; cursor: pointer; font-size: 11.5px; font-weight: 500;
+      border: 1px solid rgba(14, 165, 233, 0.45); background: rgba(14, 165, 233, 0.12); color: inherit;
+    }
+    button:hover { background: rgba(14, 165, 233, 0.22); }
+    .status { margin-top: 8px; font-size: 11px; opacity: 0.72; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <span>🔗 方案 2：直连托管远端页面（iframe src 模式）</span>
+      <span class="badge" id="handshake-badge">握手中…</span>
+    </div>
+    <p>
+      本卡片并非离线 <code>srcDoc</code>，而是通过 <code>&lt;iframe src="/remote-plugins/hosted-app/index.html"&gt;</code>
+      直接加载的独立托管页，主动完成 <code>plugin_host_ready → MessagePort</code> 握手并实时同步宿主主题。
+    </p>
+    <div class="row">
+      <button id="btn-theme">🌓 经 CommandBus 切换宿主主题</button>
+      <button id="btn-draft">✍️ 向输入框写入在线摘要</button>
+      <button id="btn-close">关闭卡片</button>
+    </div>
+    <div class="status" id="status">等待宿主下发私有 MessagePort…</div>
+  </div>
+  <script>
+    // 方案 2 托管站点不依赖 srcDoc 探针，通过标准 Stars 握手协议主动接入私有 MessagePort
+    let port = null;
+    let channel = null;
+    let callId = 0;
+    const pending = Object.create(null);
+
+    function applyCtx(ctx) {
+      const root = document.documentElement;
+      if (ctx.theme === 'dark' || ctx.theme === 'light') {
+        root.style.colorScheme = ctx.theme;
+        root.setAttribute('data-theme', ctx.theme);
+      }
+      if (ctx.tokens) {
+        Object.keys(ctx.tokens).forEach((k) => {
+          root.style.setProperty('--host-' + k, ctx.tokens[k]);
+        });
+      }
+      document.getElementById('status').textContent =
+        '✅ 私有 MessagePort 已建立 · 当前主题=' + (ctx.theme || 'light') + ' · 锚点=' + (ctx.anchor || '');
+    }
+
+    function reportHeight() {
+      if (!port) return;
+      const h = Math.ceil(document.body.scrollHeight || 130);
+      port.postMessage({ type: 'star_resize', width: document.body.scrollWidth, height: h });
+    }
+
+    function callHost(method, payload) {
+      return new Promise((resolve, reject) => {
+        const id = 'hosted-' + (++callId);
+        pending[id] = { resolve, reject };
+        port.postMessage({
+          type: 'plugin_call',
+          channel,
+          id,
+          method,
+          payload: JSON.stringify(payload || {}),
+        });
+      });
+    }
+
+    window.addEventListener('message', (ev) => {
+      const data = ev.data;
+      if (!data || data.type !== 'tiangong_host_context') return;
+      channel = data.channel || channel;
+      if (ev.ports && ev.ports[0] && !port) {
+        port = ev.ports[0];
+        port.onmessage = (pe) => {
+          const d = pe.data;
+          if (!d) return;
+          if (d.type === 'tiangong_host_context') { applyCtx(d); return; }
+          if (d.id && pending[d.id]) {
+            const w = pending[d.id];
+            delete pending[d.id];
+            if (d.error) w.reject(new Error(d.error));
+            else w.resolve(d.result);
+          }
+        };
+        port.start();
+        document.getElementById('handshake-badge').textContent = 'MessagePort 已连接';
+        reportHeight();
+        if (typeof ResizeObserver === 'function') {
+          new ResizeObserver(reportHeight).observe(document.body);
+        }
+      }
+      applyCtx(data);
+    });
+
+    window.parent.postMessage({ type: 'plugin_host_ready' }, '*');
+
+    document.getElementById('btn-theme').onclick = () =>
+      callHost('commands.execute', { command: 'workbench.toggleTheme' });
+    document.getElementById('btn-draft').onclick = () =>
+      callHost('commands.execute', {
+        command: 'composer.insertText',
+        args: { text: '来自方案 2 托管直连页（iframe src）的实时回写内容！' },
+      });
+    document.getElementById('btn-close').onclick = () => callHost('ui.dismiss', {});
+  </script>
+</body>
+</html>
