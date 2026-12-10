@@ -363,7 +363,7 @@ impl BrowserManager {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
             // 隐藏旧活跃 WebView
             if let Some(old_id) = &state.active_tab_id {
-                if let Some(old_wv) = state.webviews.get(old_id) {
+                if let Some(old_wv) = state.webviews.get(old_id).filter(docked) {
                     let _ = old_wv.set_position(LogicalPosition::new(-10000, -10000));
                 }
             }
@@ -453,7 +453,7 @@ impl BrowserManager {
             state.browser_rect = rect;
             let is_active = state.active_tab_id.as_deref() == Some(tab_id);
             if is_active {
-                if let Some(wv) = state.webviews.get(tab_id) {
+                if let Some(wv) = state.webviews.get(tab_id).filter(docked) {
                     let _ = wv.set_size(LogicalSize::new(rect.2, rect.3));
                     let _ = wv.set_position(LogicalPosition::new(rect.0, rect.1));
                 }
@@ -503,14 +503,14 @@ impl BrowserManager {
 
         // 隐藏旧活跃 WebView
         if let Some(old_id) = &state.active_tab_id {
-            if let Some(old_wv) = state.webviews.get(old_id) {
+            if let Some(old_wv) = state.webviews.get(old_id).filter(docked) {
                 let _ = old_wv.set_position(LogicalPosition::new(-10000, -10000));
             }
         }
 
         // 显示目标 WebView（about:blank 标签可能没有 WebView，属于正常情况）。
         // browser_rect 无效（尚无前端展示，全是无头标签）时保持屏幕外。
-        if let Some(new_wv) = state.webviews.get(tab_id) {
+        if let Some(new_wv) = state.webviews.get(tab_id).filter(docked) {
             if rect_is_displayable(state.browser_rect) {
                 let rect = state.browser_rect;
                 let _ = new_wv.set_position(LogicalPosition::new(rect.0, rect.1));
@@ -558,7 +558,7 @@ impl BrowserManager {
                     .event_poll_stop
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 // 隐藏残留 webview（理论上 tabs 空时 webviews 也空，兜底）
-                for wv in state.webviews.values() {
+                for wv in state.webviews.values().filter(docked) {
                     let _ = wv.set_size(LogicalSize::new(0.0, 0.0));
                     let _ = wv.set_position(LogicalPosition::new(-10000, -10000));
                 }
@@ -579,7 +579,7 @@ impl BrowserManager {
                 let new_id = state.tabs[new_pos].id.clone();
 
                 // 显示新活跃标签的 WebView（browser_rect 无效时保持屏幕外）
-                if let Some(new_wv) = state.webviews.get(&new_id) {
+                if let Some(new_wv) = state.webviews.get(&new_id).filter(docked) {
                     if rect_is_displayable(state.browser_rect) {
                         let rect = state.browser_rect;
                         let _ = new_wv.set_position(LogicalPosition::new(rect.0, rect.1));

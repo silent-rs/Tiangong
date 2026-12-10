@@ -27,8 +27,36 @@ pub fn handle_webview_primitive(
         .map(|session| format!("{plugin_id}:{session}"))
         .unwrap_or_else(|| plugin_id.to_string());
     let scope = format!("webview:{session_scope}");
+    let session_id = request
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let instance = crate::plugin_popout::bridge_instance(app, plugin_id, session_id);
+    if crate::plugin_popout::is_popout_caller() && instance.is_none() {
+        anyhow::bail!("插件独立窗口已收回或请求不属于当前实例");
+    }
     let manager =
-        crate::webview_host::BrowserManager::from_state(state.registry.session_state(&scope));
+        crate::webview_host::BrowserManager::from_state(state.registry.session_state(&scope))
+            .for_tab(instance.clone());
+    let active_tab = || {
+        instance
+            .clone()
+            .or_else(|| manager.snapshot_tabs().active_tab_id)
+    };
+    let place = |tab_id: &str, rect| -> anyhow::Result<bool> {
+        let Some((label, key)) =
+            crate::plugin_popout::page_destination(app, plugin_id, session_id, tab_id)
+        else {
+            return Ok(false);
+        };
+        // Ignore stale layout/cleanup from the old shell; only the owning window can lay out a popped page.
+        if crate::plugin_popout::is_layout_caller(&label) {
+            manager
+                .layout_popout_page(app, key, label, rect)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(true)
+    };
     let result = match method {
         // 创建 webview 实例：真实创建（open 无头创建，展示由前端
         // instanceShow 下发）→ { view_id, tabs, active_tab_id }
@@ -74,9 +102,11 @@ pub fn handle_webview_primitive(
             serde_json::json!({ "view_id": scope, "result": result })
         }
         "webview.hide" => {
-            manager
-                .hide()
-                .map_err(|error| anyhow::anyhow!("隐藏失败：{error}"))?;
+            if let Some(tab_id) = instance.as_deref() {
+                place(tab_id, None)?;
+            } else {
+                manager.hide().map_err(anyhow::Error::msg)?;
+            }
             serde_json::json!({ "view_id": scope })
         }
         // 管理界面位置同步：把 webview 对齐到插件 UI 内容区（窗口逻辑坐标，
@@ -92,12 +122,15 @@ pub fn handle_webview_primitive(
                 .get("height")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(720.0);
-            manager
-                .set_position(x, y)
-                .map_err(|error| anyhow::anyhow!("设置位置失败：{error}"))?;
-            manager
-                .set_size(width, height)
-                .map_err(|error| anyhow::anyhow!("设置尺寸失败：{error}"))?;
+            if !place(
+                active_tab().as_deref().unwrap_or_default(),
+                Some((x, y, width, height)),
+            )? {
+                manager.set_position(x, y).map_err(anyhow::Error::msg)?;
+                manager
+                    .set_size(width, height)
+                    .map_err(anyhow::Error::msg)?;
+            }
             serde_json::json!({ "view_id": scope })
         }
         // 恢复显示（hide 后）：按插件 UI 给定的矩形重新对齐
@@ -112,9 +145,14 @@ pub fn handle_webview_primitive(
                 .get("height")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(720.0);
-            manager
-                .show_active_webview(app, &(x, y, width, height))
-                .map_err(|error| anyhow::anyhow!("显示失败：{error}"))?;
+            if !place(
+                active_tab().as_deref().unwrap_or_default(),
+                Some((x, y, width, height)),
+            )? {
+                manager
+                    .show_active_webview(app, &(x, y, width, height))
+                    .map_err(anyhow::Error::msg)?;
+            }
             serde_json::json!({ "view_id": scope })
         }
         // 标签快照：插件管理界面渲染 tab 条
@@ -267,6 +305,13 @@ pub fn handle_webview_primitive(
             serde_json::to_value(result)?
         }
         // ── 实例直达原语（阶段 2）：插件按标签编号编排显示与求值 ──
+        "webview.instanceShow" | "webview.instanceHide" | "webview.instanceEval"
+            if instance
+                .as_deref()
+                .is_some_and(|id| request.get("tab_id").and_then(|v| v.as_str()) != Some(id)) =>
+        {
+            anyhow::bail!("独立窗口只能操作自己的页面实例");
+        }
         "webview.instanceShow" => {
             let tab_id = request
                 .get("tab_id")
@@ -284,9 +329,11 @@ pub fn handle_webview_primitive(
                     .and_then(|v| v.as_f64())
                     .unwrap_or(720.0),
             );
-            manager
-                .show_tab_at(app, tab_id, rect)
-                .map_err(|error| anyhow::anyhow!("显示实例失败：{error}"))?;
+            if !place(tab_id, Some(rect))? {
+                manager
+                    .show_tab_at(app, tab_id, rect)
+                    .map_err(anyhow::Error::msg)?;
+            }
             serde_json::json!({ "view_id": scope, "tab_id": tab_id })
         }
         "webview.instanceHide" => {
@@ -294,9 +341,9 @@ pub fn handle_webview_primitive(
                 .get("tab_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("webview.instanceHide 缺少 tab_id 参数"))?;
-            manager
-                .hide_tab(tab_id)
-                .map_err(|error| anyhow::anyhow!("隐藏实例失败：{error}"))?;
+            if !place(tab_id, None)? {
+                manager.hide_tab(tab_id).map_err(anyhow::Error::msg)?;
+            }
             serde_json::json!({ "view_id": scope, "tab_id": tab_id })
         }
         "webview.instanceEval" => {

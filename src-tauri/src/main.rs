@@ -248,6 +248,14 @@ fn run_gui() {
                 let state_handle = app.handle().clone();
                 tiangong_plugin_runtime::set_plugins_changed_listener(Some(Arc::new(
                     move |event: &tiangong_plugin_runtime::PluginChangeEvent| {
+                        use tiangong_plugin_runtime::PluginChangeKind::{Disabled, Uninstalled, Upgraded};
+                        if matches!(event.kind, Disabled | Uninstalled | Upgraded) {
+                            let app = state_handle.clone();
+                            let plugin_id = event.plugin_id.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                tiangong_app::plugin_popout::return_matching(&app, |key| key.plugin_id == plugin_id);
+                            });
+                        }
                         let _ = emitter_handle.emit("plugins_changed", &());
                         let app_state = state_handle.state::<tiangong_app::TiangongApp>();
                         app_state.mark_all_sessions_for_plugin_change(&event.fingerprint);
@@ -267,6 +275,7 @@ fn run_gui() {
             // 初始化 webview 引擎宿主（共享状态 + 协作命令通道），供 webview.*
             // 桥接原语驱动；须在任何原语接线之前完成。
             tiangong_app::webview_host::init(app.handle());
+            app.manage(tiangong_app::plugin_popout::PluginPopouts::default());
 
             // 媒体生成/转换能力（generate_image / generate_video / text_to_speech /
             // speech_to_text 等）由已安装插件提供，在 app.rs 的 create_core_if_absent
@@ -876,6 +885,9 @@ fn run_gui() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if tiangong_app::plugin_popout::handle_window_event(window, event) || window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 // 隐藏窗口时把可见的 webview 作用域标记为不可见（页面事件
@@ -888,7 +900,7 @@ fn run_gui() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(tiangong_app::plugin_popout::guard_commands(tauri::generate_handler![
             tiangong_app::commands::central_activation_greeting,
             tiangong_app::central_host::authorization::central_approve_workspace,
             tiangong_app::central_host::authorization::central_resolve_decision,
@@ -954,6 +966,20 @@ fn run_gui() {
             tiangong_app::commands::plugin_open_entry,
             tiangong_app::commands::list_slot_contributions,
             tiangong_app::commands::set_webview_mounted_tabs,
+            tiangong_app::plugin_popout::plugin_popout_open,
+            tiangong_app::plugin_popout::plugin_popout_drop_from_main,
+            tiangong_app::plugin_popout::plugin_popout_context,
+            tiangong_app::plugin_popout::plugin_popout_activate,
+            tiangong_app::plugin_popout::plugin_popout_reorder,
+            tiangong_app::plugin_popout::plugin_popout_drag_hover,
+            tiangong_app::plugin_popout::plugin_popout_drag_cancel,
+            tiangong_app::plugin_popout::plugin_popout_drop_tab,
+            tiangong_app::plugin_popout::plugin_popout_window_action,
+            tiangong_app::plugin_popout::plugin_popout_new_tab,
+            tiangong_app::plugin_popout::plugin_popout_close,
+            tiangong_app::plugin_popout::plugin_popout_return,
+            tiangong_app::plugin_popout::plugin_popout_sync_workspace,
+            tiangong_app::plugin_popout::plugin_popout_sync_theme,
             tiangong_app::commands::plugin_instance_reserve,
             tiangong_app::commands::plugin_instance_closed,
             tiangong_app::commands::plugin_instances_list,
@@ -1020,7 +1046,7 @@ fn run_gui() {
             tiangong_app::remote::remote_create_pairing,
             tiangong_app::remote::remote_unbind_device,
             tiangong_app::remote::remote_reset_channel,
-        ])
+        ]))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())

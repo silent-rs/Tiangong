@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/capabilities.json",
+  "identifier": "plugin-popout",
+  "description": "Allow only event subscriptions in the host's plugin-window webview, not in native page children",
+  "webviews": ["plugin-popout-*"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

@@ -634,3 +634,30 @@ fn completion_requires_current_readable_document() {
         &complete,
     ));
 }
+
+#[test]
+fn popout_history_targets_its_own_tab_without_switching_the_main_tab() {
+    let main = BrowserManager::new();
+    {
+        let mut state = main.state.lock().unwrap();
+        state.active_tab_id = Some("main-tab".into());
+        for id in ["main-tab", "pop-tab"] {
+            state.tabs.push(tab(id, "https://example.org/current", ""));
+            append_tab_navigation(&mut state, id, &format!("https://example.org/{id}"), None);
+            append_tab_navigation(&mut state, id, "https://example.org/current", None);
+        }
+    }
+    let popout = main.clone().for_tab(Some("pop-tab".into()));
+    assert_eq!(
+        popout.history_target(-1),
+        Some((0, "https://example.org/pop-tab".into()))
+    );
+    assert_eq!(
+        main.snapshot_tabs().active_tab_id.as_deref(),
+        Some("main-tab")
+    );
+    assert_eq!(
+        main.history_target(-1),
+        Some((0, "https://example.org/main-tab".into()))
+    );
+}

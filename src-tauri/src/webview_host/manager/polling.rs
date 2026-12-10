@@ -118,9 +118,7 @@ impl BrowserManager {
 
                     // 每 URL_POLL_CONTENT_TICKS 个 tick 检测页面内容变化
                     if tick.is_multiple_of(URL_POLL_CONTENT_TICKS) {
-                        let mgr = BrowserManager {
-                            state: state.clone(),
-                        };
+                        let mgr = BrowserManager::from_state(state.clone());
                         if let Some(sig) = mgr.eval_tab_with_result_timeout(
                             &active_tab_id,
                             "(function(){try{var t=document.body.innerText||'';var b=window.__tiangong_bridge;var s=b&&b._safeSlice?b._safeSlice(t,0,500):t.substring(0,500);return(s.toWellFormed?s.toWellFormed():s).trim()}catch(e){return''}})()",
@@ -140,9 +138,7 @@ impl BrowserManager {
                             };
                             if content_changed {
                                 debug!("browser url_poll detected content change");
-                                let mgr2 = BrowserManager {
-                                    state: state.clone(),
-                                };
+                                let mgr2 = BrowserManager::from_state(state.clone());
                                 if let Some(raw) = mgr2.eval_full_text_cached(&active_tab_id, 12000) {
                                     if let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) {
                                         let still_loaded = {
@@ -160,6 +156,23 @@ impl BrowserManager {
                                         }
                                         let title = data["title"].as_str().unwrap_or("").to_string();
                                         let url = data["url"].as_str().unwrap_or("").to_string();
+                                        if !title.is_empty() {
+                                            if let Ok(mut s) = state.lock() {
+                                                if let Some(tab) = s
+                                                    .tabs
+                                                    .iter_mut()
+                                                    .find(|tab| tab.id == active_tab_id)
+                                                {
+                                                    tab.title = title.clone();
+                                                }
+                                            }
+                                            crate::plugin_popout::update_tab_title(
+                                                &app,
+                                                &session_id,
+                                                &active_tab_id,
+                                                &title,
+                                            );
+                                        }
                                         let text = crate::webview_host::types::clip_head_tail(
                                             data["text"].as_str().unwrap_or(""),
                                             crate::webview_host::types::PAGE_PUSH_MAX_CHARS,
@@ -226,9 +239,7 @@ impl BrowserManager {
                         continue;
                     }
 
-                    let mgr = BrowserManager {
-                        state: state.clone(),
-                    };
+                    let mgr = BrowserManager::from_state(state.clone());
                     let active_tab_id_for_events = {
                         let state = match state.lock() {
                             Ok(state) => state,

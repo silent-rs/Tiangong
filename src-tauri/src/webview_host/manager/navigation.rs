@@ -264,6 +264,7 @@ impl BrowserManager {
                 state.webviews.get(tab_id).cloned(),
             )
         };
+        crate::plugin_popout::update_tab_title(app, &session_id, tab_id, "页面加载异常");
 
         warn!(
             session_id = %session_id,
@@ -415,9 +416,7 @@ impl BrowserManager {
         let result = std::thread::Builder::new()
             .name("browser-load-probe".to_string())
             .spawn(move || {
-                let manager = BrowserManager {
-                    state: state_for_thread.clone(),
-                };
+                let manager = BrowserManager::from_state(state_for_thread.clone());
                 let mut interactive_ready_polls = 0_u8;
                 loop {
                     std::thread::sleep(NAVIGATION_COMPLETION_PROBE_INTERVAL);
@@ -621,6 +620,9 @@ impl BrowserManager {
             "page_loaded",
             &serde_json::json!({ "tab_id": tab_id, "title": title, "url": final_url }),
         );
+        if !title.is_empty() {
+            crate::plugin_popout::update_tab_title(app, &session_id, tab_id, &title);
+        }
         let summary = crate::webview_host::types::clip_head_tail(
             &text,
             crate::webview_host::types::PAGE_PUSH_MAX_CHARS,
@@ -703,10 +705,7 @@ impl BrowserManager {
     pub fn reload(&self, app: &AppHandle<Wry>) -> Result<(), String> {
         let (url, intent) = {
             let state = self.state.lock().map_err(|e| e.to_string())?;
-            let tab_id = state
-                .active_tab_id
-                .as_ref()
-                .ok_or_else(|| "当前没有可用标签".to_string())?;
+            let tab_id = self.target_tab(&state).ok_or("当前没有可用标签")?;
             let url = state
                 .tab_history_indices
                 .get(tab_id)
@@ -721,7 +720,7 @@ impl BrowserManager {
                     state
                         .tabs
                         .iter()
-                        .find(|tab| &tab.id == tab_id)
+                        .find(|tab| tab.id == tab_id)
                         .map(|tab| tab.url.clone())
                 })
                 .ok_or_else(|| "当前标签没有可重新加载的地址".to_string())?;
@@ -737,7 +736,7 @@ impl BrowserManager {
 
     pub(super) fn history_target(&self, offset: isize) -> Option<(usize, String)> {
         let state = self.state.lock().ok()?;
-        let tab_id = state.active_tab_id.as_ref()?;
+        let tab_id = self.target_tab(&state)?;
         let entries = state.tab_histories.get(tab_id)?;
         let current_index = *state.tab_history_indices.get(tab_id)? as isize;
         let target_index = current_index.checked_add(offset)?;
@@ -766,10 +765,10 @@ impl BrowserManager {
         let url = normalize_navigation_url(url);
         let (tab_id, webview) = {
             let state = self.state.lock().map_err(|e| e.to_string())?;
-            let tab_id = state
-                .active_tab_id
-                .clone()
-                .ok_or_else(|| "当前没有可用标签".to_string())?;
+            let tab_id = self
+                .target_tab(&state)
+                .ok_or("当前没有可用标签")?
+                .to_owned();
             let webview = state
                 .webviews
                 .get(&tab_id)
@@ -824,10 +823,10 @@ impl BrowserManager {
         // 窗口（他人先建好 webview 时此处会重复创建顶掉旧实例）。
         let (tab_id, needs_create) = {
             let state = self.state.lock().map_err(|e| e.to_string())?;
-            let tab_id = state
-                .active_tab_id
-                .clone()
-                .ok_or_else(|| "当前没有可用标签".to_string())?;
+            let tab_id = self
+                .target_tab(&state)
+                .ok_or("当前没有可用标签")?
+                .to_owned();
             let needs_create = !state.webviews.contains_key(&tab_id);
             (tab_id, needs_create)
         };

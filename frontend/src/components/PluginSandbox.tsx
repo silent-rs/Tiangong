@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { api, type SandboxKind } from '../api/tauri';
+import { useResolvedTheme } from '../hooks/useTheme';
 import { PluginIframe } from './PluginIframe';
 import {
   hostContext,
@@ -109,10 +110,6 @@ interface ShadowRuntimeState {
   updateContext(context: PluginHostContext): void;
 }
 
-function currentRootTheme(): 'light' | 'dark' {
-  return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
-}
-
 /**
  * 创建绑定单个插件贡献的桥接：call 走 T003 白名单通道；
  * on 经 bridge_subscribe 订阅 + 全局 bridge_event 分发，dispose 时全部退订。
@@ -147,6 +144,10 @@ function createHostBridge(
     return eventListeningTask;
   };
 
+  const instanceArgs = (): [string?] => {
+    const id = getContext().app?.instance_id;
+    return id ? [id] : [];
+  };
   return {
     async call(method, payload) {
       if (disposed) throw new Error('bridge 已随容器卸载');
@@ -155,6 +156,8 @@ function createHostBridge(
       await Promise.all([...pendingSubscriptions]);
       if (disposed) throw new Error('bridge 已随容器卸载');
       const sessionId = getContext().session?.id;
+      const instanceId = getContext().app?.instance_id;
+      if (instanceId) return api.bridgeCall(pluginId, method, payload, sessionId, instanceId);
       return sessionId
         ? api.bridgeCall(pluginId, method, payload, sessionId)
         : api.bridgeCall(pluginId, method, payload);
@@ -173,11 +176,11 @@ function createHostBridge(
         const subscription = ensureEventListening()
           .then(async () => {
             if (disposed || !requestedChannels.has(channel)) return;
-            await api.bridgeSubscribe(pluginId, channel);
+            await api.bridgeSubscribe(pluginId, channel, ...instanceArgs());
             // 容器可能在异步订阅期间卸载。只有仍存活的请求才登记；否则
             // 立即成对退订，避免宿主留下没有前端处理器的虚假订阅者。
             if (disposed || !requestedChannels.has(channel)) {
-              await api.bridgeUnsubscribe(pluginId, channel).catch(() => {});
+              await api.bridgeUnsubscribe(pluginId, channel, ...instanceArgs()).catch(() => {});
               return;
             }
             registeredChannels.add(channel);
@@ -195,7 +198,7 @@ function createHostBridge(
           channelHandlers.delete(channel);
           requestedChannels.delete(channel);
           if (registeredChannels.delete(channel)) {
-            api.bridgeUnsubscribe(pluginId, channel).catch(() => {});
+            api.bridgeUnsubscribe(pluginId, channel, ...instanceArgs()).catch(() => {});
           }
         }
       };
@@ -206,7 +209,7 @@ function createHostBridge(
       requestedChannels.clear();
       pendingSubscriptions.clear();
       for (const channel of registeredChannels) {
-        api.bridgeUnsubscribe(pluginId, channel).catch(() => {});
+        api.bridgeUnsubscribe(pluginId, channel, ...instanceArgs()).catch(() => {});
       }
       registeredChannels.clear();
       unlistenEvent?.();
@@ -229,6 +232,7 @@ function ShadowContainer({
 }: Omit<PluginSandboxProps, 'sandbox'>) {
   const hostRef = useRef<HTMLDivElement>(null);
   const runtimeRef = useRef<ShadowRuntimeState | null>(null);
+  const resolvedTheme = useResolvedTheme();
 
   // 挂载/重建：解析 HTML → 取回外链资源 → 注入 shadow root → 按序执行脚本。
   useEffect(() => {
@@ -236,7 +240,7 @@ function ShadowContainer({
     if (!host) return;
     const shadow = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
     let currentContext = hostContext(
-      currentRootTheme(),
+      resolvedTheme,
       `shadow:${pluginId}:${contributionId}`,
       sessionId,
       workspace,
@@ -281,7 +285,8 @@ function ShadowContainer({
 
     const runtime: ShadowRuntimeState = {
       updateContext(context) {
-        const contextChanged = currentContext.session?.id !== context.session?.id
+        const contextChanged = currentContext.theme !== context.theme
+          || currentContext.session?.id !== context.session?.id
           || currentContext.session?.workspace !== context.session?.workspace
           || currentContext.app?.instance_id !== context.app?.instance_id
           || currentContext.app?.visible !== context.app?.visible
@@ -324,11 +329,11 @@ function ShadowContainer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pluginId, contributionId, html]);
 
-  // 会话切换时刷新运行时上下文；主题样式由 CSS 继承自动更新。
+  // 主题与会话切换时刷新运行时上下文；不重建插件页面。
   useEffect(() => {
     runtimeRef.current?.updateContext(
       hostContext(
-        currentRootTheme(),
+        resolvedTheme,
         `shadow:${pluginId}:${contributionId}`,
         sessionId,
         workspace,
@@ -338,7 +343,7 @@ function ShadowContainer({
         message,
       ),
     );
-  }, [contributionId, instanceId, message, pluginId, sessionId, visible, workspace]);
+  }, [contributionId, instanceId, message, pluginId, resolvedTheme, sessionId, visible, workspace]);
 
   return (
     <div
@@ -376,7 +381,10 @@ async function mountShadowContent(
   const scripts: string[] = [];
 
   const fetchText = async (path: string): Promise<string> => {
-    const resource = await api.pluginReadEntryResource(pluginId, contributionId, path);
+    const id = getHostContext().app?.instance_id;
+    const resource = id
+      ? await api.pluginReadEntryResource(pluginId, contributionId, path, id)
+      : await api.pluginReadEntryResource(pluginId, contributionId, path);
     // 字节数组 → 文本（脚本/样式按 UTF-8 解码）
     return new TextDecoder().decode(new Uint8Array(resource.data));
   };
