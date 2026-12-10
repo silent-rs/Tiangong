@@ -173,6 +173,8 @@ export interface StarMountBase {
   ownerId: string;
   /** 目标锚点名（点分层级，如 `app.root`、`composer.box`、`workbench.dock.right`）。 */
   anchor: string;
+  /** 可选无埋点 DOM 目标选择器：存在时由根部 `DomTargetManager` 直接非破坏挂载，无需宿主埋 `<star-anchor>`。 */
+  selector?: string;
   /** 可选实例作用域匹配（如某条消息 ID 或某会话 ID）。 */
   scopeId?: string;
   /** 信任级别，缺省 `sandboxed`；LLM 直出动态 UI 应固定为 `ephemeral`。 */
@@ -261,6 +263,8 @@ export interface BridgeCallContext {
   scopeId?: string;
   trust: TrustLevel;
   anchorElement?: HTMLElement;
+  /** 动态读取当前挂载实例最新上下文（会话/实例切换时不重建容器也能拿到最新上下文）。 */
+  getContext?: () => AnchorContext;
 }
 
 /** 宿主注入的桥接适配器（引擎本身不含任何 Tauri/HTTP 依赖）。 */
@@ -474,6 +478,12 @@ export interface StarsEngineOptions {
   allowedThemeTokens?: readonly string[];
   /** 受保护的锚点名（禁止插件/动态表面向其挂载任何算子）。 */
   protectedAnchors?: readonly string[];
+  /** 根部集中维护的「语义锚点名 → CSS 选择器」映射表，实现零业务组件埋点的动态挂载。 */
+  targetAliases?: Record<string, string>;
+  /** 受保护的 DOM 选择器黑名单（禁止无埋点动态目标附着其自身、内部节点或包裹其的祖先 replace）。 */
+  protectedSelectors?: readonly string[];
+  /** 可选无埋点 DOM 观察根节点（默认 `document.body`）。 */
+  targetRoot?: () => ParentNode | null;
   /** 连续故障熔断阈值（默认 3；`ephemeral` 首次故障即降级）。 */
   circuitBreakerThreshold?: number;
   /** 宿主主题读取函数。 */

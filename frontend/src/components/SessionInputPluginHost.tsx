@@ -38,7 +38,11 @@ export function SessionInputPluginHost({ slot }: SessionInputPluginHostProps) {
       });
     };
     const reloadPlugin = (event: Event) => {
-      const { pluginId } = (event as CustomEvent<{ pluginId: string }>).detail;
+      const pluginId = (event as CustomEvent<{ pluginId?: string } | undefined>).detail?.pluginId;
+      if (!pluginId) {
+        reloadAll();
+        return;
+      }
       void api.listSlotContributions(slot).then(async (contributions) => {
         if (disposed) return;
         const target = contributions.filter((item) => item.plugin_id === pluginId);

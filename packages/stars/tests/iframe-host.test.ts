@@ -197,4 +197,44 @@ describe('CSP 注入与加固 IframeHost', () => {
       vi.stubGlobal('MessageChannel', OrigMessageChannel);
     }
   });
+
+  it('在 iframe load / plugin_host_ready 就绪前调用 updateContext 不会提前耗尽 port2', () => {
+    const engine = createStarsEngine();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const posted: Array<{ msg: unknown; ports?: readonly unknown[] }> = [];
+
+    const handle = mountIframeHost({
+      engine,
+      container,
+      mountId: 'ephemeral.race',
+      ownerId: 'llm',
+      anchor: 'workbench.main',
+      trust: 'ephemeral',
+      spec: { kind: 'iframe', html: '<p>ok</p>', renderTimeoutMs: 0 },
+      initialContext: { anchor: 'workbench.main', theme: 'light', tokens: {} },
+      onFault: () => {},
+    });
+
+    const iframe = container.querySelector('iframe')!;
+    const targetWin = iframe.contentWindow!;
+    targetWin.postMessage = ((msg: unknown, _origin?: unknown, transfer?: unknown[]) => {
+      posted.push({ msg, ports: transfer });
+    }) as typeof targetWin.postMessage;
+
+    // 1. 挂载当帧立即 updateContext（模拟 DomTargetManager / 主题同步竞态）：绝不能在未就绪前转移 port2
+    handle.updateContext({ anchor: 'workbench.main', theme: 'dark', tokens: {} });
+    expect(posted).toHaveLength(0);
+
+    // 2. 文档解析完成发 plugin_host_ready（或触发 load）后才携带 port2 一次性下发
+    window.dispatchEvent(
+      new MessageEvent('message', { source: targetWin, data: { type: 'plugin_host_ready' } }),
+    );
+    expect(posted).toHaveLength(1);
+    expect(posted[0].ports).toHaveLength(1);
+    expect((posted[0].msg as { theme?: string }).theme).toBe('dark');
+
+    handle.dispose();
+    engine.dispose();
+  });
 });

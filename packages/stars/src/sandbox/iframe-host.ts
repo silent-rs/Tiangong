@@ -96,6 +96,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
   let disposed = false;
   let faulted = false;
   let readyReceived = false;
+  let iframeDocumentReady = false;
   let portTransferred = false;
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
@@ -106,6 +107,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     scopeId,
     trust,
     anchorElement,
+    getContext: () => currentContext,
   };
   const bridge: ManagedRuntimeBridgeClient = engine.createRuntimeBridge(callCtx, visible);
   const subscriptions = new Map<string, () => void>();
@@ -158,7 +160,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
   }
 
   const buildHostContextMessage = (ctx: AnchorContext) => ({
-    type: 'tiangong_host_context',
+    type: 'stars_host_context',
     channel,
     theme: ctx.theme,
     tokens: ctx.tokens,
@@ -418,6 +420,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     if (!legacyCompat) {
       // 非兼容模式仅放行握手重发请求，其余全部走私有 MessagePort
       if (ev.data && typeof ev.data === 'object' && (ev.data as { type?: unknown }).type === 'plugin_host_ready') {
+        iframeDocumentReady = true;
         if (isRemoteUrlMode) {
           readyReceived = true;
           clearRenderTimeout();
@@ -426,12 +429,15 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
       }
       return;
     }
+    if (ev.data && typeof ev.data === 'object' && (ev.data as { type?: unknown }).type === 'plugin_host_ready') {
+      iframeDocumentReady = true;
+    }
     handleMessage(ev.data, false);
   };
   window.addEventListener('message', windowMessageHandler);
 
   const pushHostContext = () => {
-    if (disposed) return;
+    if (disposed || !iframeDocumentReady) return;
     const win = iframe.contentWindow;
     if (!win) return;
     const contextMsg = buildHostContextMessage(currentContext);
@@ -463,6 +469,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
   };
 
   iframe.addEventListener('load', () => {
+    iframeDocumentReady = true;
     pushHostContext();
   });
 

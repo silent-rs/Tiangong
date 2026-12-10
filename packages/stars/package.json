@@ -15,7 +15,7 @@
     "./remote": "./src/remote/index.ts"
   },
   "scripts": {
-    "dev": "node scripts/run-tool.mjs vite --port 15188",
+    "dev": "node scripts/run-tool.mjs vite --port 15188 --host",
     "build": "node scripts/run-tool.mjs tsc --noEmit && node scripts/run-tool.mjs vite build",
     "typecheck": "node scripts/run-tool.mjs tsc --noEmit",
     "test": "node scripts/run-tool.mjs vitest run",

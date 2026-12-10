@@ -93,6 +93,9 @@ export class StarsEngine {
   readonly styleManager: StyleManager;
 
   private readonly protectedAnchors: Set<string>;
+  private readonly targetAliases = new Map<string, string>();
+  private readonly protectedSelectors = new Set<string>();
+  private readonly targetRootFn?: () => ParentNode | null;
   private readonly circuitBreakerThreshold: number;
   private readonly ephemeralPolicy: EphemeralPolicy;
   private readonly remoteIframePolicy: RemoteIframePolicy;
@@ -130,6 +133,17 @@ export class StarsEngine {
     this.anchorAttribute = options.anchorAttribute ?? 'data-star-anchor';
     this.rootAnchor = options.rootAnchor ?? 'app.root';
     this.protectedAnchors = new Set(options.protectedAnchors ?? []);
+    if (options.targetAliases) {
+      for (const [alias, selector] of Object.entries(options.targetAliases)) {
+        if (alias.trim() && selector.trim()) {
+          this.targetAliases.set(alias.trim(), selector.trim());
+        }
+      }
+    }
+    for (const sel of options.protectedSelectors ?? []) {
+      if (sel.trim()) this.protectedSelectors.add(sel.trim());
+    }
+    this.targetRootFn = options.targetRoot;
     this.circuitBreakerThreshold = Math.max(1, options.circuitBreakerThreshold ?? 3);
     this.ephemeralPolicy = {
       allowedMethods: options.ephemeralPolicy?.allowedMethods ?? DEFAULT_EPHEMERAL_POLICY.allowedMethods,
@@ -258,6 +272,36 @@ export class StarsEngine {
 
   setPopoverController(controller: PopoverController | null): void {
     this.popoverController = controller;
+  }
+
+  // ── 无埋点动态目标别名与受保护区配置 ──
+
+  setTargetAlias(anchor: string, selector: string): void {
+    if (!anchor.trim() || !selector.trim()) return;
+    this.targetAliases.set(anchor.trim(), selector.trim());
+    this.emitChange();
+  }
+
+  removeTargetAlias(anchor: string): void {
+    if (this.targetAliases.delete(anchor.trim())) {
+      this.emitChange();
+    }
+  }
+
+  getTargetAlias(anchor: string): string | undefined {
+    return this.targetAliases.get(anchor);
+  }
+
+  listTargetAliases(): Record<string, string> {
+    return Object.fromEntries(this.targetAliases.entries());
+  }
+
+  getProtectedSelectors(): string[] {
+    return [...this.protectedSelectors];
+  }
+
+  getTargetRoot(): ParentNode | null {
+    return this.targetRootFn ? this.targetRootFn() : null;
   }
 
   // ── 锚点注册 ──
@@ -753,9 +797,14 @@ export class StarsEngine {
     const unsubs = new Set<() => void>();
     const commandUnsubs = new Set<() => void>();
     const stateHandles = new Set<StateSubscriptionHandle>();
+    const pendingSubscriptions = new Set<Promise<void>>();
 
     return {
       call: async (method: string, payload?: unknown) => {
+        if (disposed) throw new Error('桥接已随挂载容器销毁');
+        if (pendingSubscriptions.size > 0) {
+          await Promise.all([...pendingSubscriptions]);
+        }
         if (disposed) throw new Error('桥接已随挂载容器销毁');
         const rawPayload = typeof payload === 'string' ? payload : JSON.stringify(payload ?? {});
         return this.callBridge(ctx, method, rawPayload);
@@ -780,7 +829,7 @@ export class StarsEngine {
         };
         unsubs.add(stop);
 
-        void this.subscribeBridge(
+        const task = this.subscribeBridge(
           ctx,
           channel,
           (data) => {
@@ -802,7 +851,11 @@ export class StarsEngine {
           })
           .catch((error) => {
             console.warn(`[stars:bridge] 订阅 ${channel} 被拒绝:`, error);
+          })
+          .finally(() => {
+            pendingSubscriptions.delete(task);
           });
+        pendingSubscriptions.add(task);
 
         return stop;
       },

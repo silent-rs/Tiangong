@@ -95,14 +95,14 @@
 
     window.addEventListener('message', (ev) => {
       const data = ev.data;
-      if (!data || data.type !== 'tiangong_host_context') return;
+      if (!data || data.type !== 'stars_host_context') return;
       channel = data.channel || channel;
       if (ev.ports && ev.ports[0] && !port) {
         port = ev.ports[0];
         port.onmessage = (pe) => {
           const d = pe.data;
           if (!d) return;
-          if (d.type === 'tiangong_host_context') { applyCtx(d); return; }
+          if (d.type === 'stars_host_context') { applyCtx(d); return; }
           if (d.id && pending[d.id]) {
             const w = pending[d.id];
             delete pending[d.id];

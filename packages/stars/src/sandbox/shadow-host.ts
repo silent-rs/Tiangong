@@ -27,7 +27,7 @@ export interface ShadowHostOptions {
 
 /**
  * 受信任插件的 Shadow DOM 容器（仅 `trust: 'trusted'` 放行）：
- * - 兼容天工既有 Shadow 脚本参数约定 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose)`；
+ * - 向受控脚本注入 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose)`；
  * - Shadow 内可以直接写 `<star-anchor name="...">` 递归声明子锚点，由浏览器原生 CustomElement 接入同一引擎。
  */
 export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandle {
@@ -65,6 +65,7 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
     scopeId,
     trust,
     anchorElement,
+    getContext: () => currentContext,
   };
   const bridge: ManagedRuntimeBridgeClient = engine.createRuntimeBridge(
     callCtx,

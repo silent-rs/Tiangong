@@ -78,10 +78,13 @@ frontend/src/plugin-host/        # 天工薄适配层（接入阶段创建）
 
 ### 3.1 「繁星（Stars）」纯前端引擎核心
 
-#### 为什么用原生 Web Component `<star-anchor>` 而不是依托纯 React？
+#### 为什么用原生 Web Component `<star-anchor>` + 根部无埋点 `DomTargetManager` 双轨模式？
 1. **框架无关与可孵化**：基于浏览器原生 Custom Elements v1 + Shadow `<slot>`，零 React 依赖，可无缝放入 React、Vue、Svelte、纯 HTML，甚至在插件视图内部递归声明子 `<star-anchor>`。
-2. **与宿主框架物理隔离**：原生 `<star-anchor>` 把宿主原有子树保留在 Light DOM `<slot>` 中；插件的 `insert` / `replace` / `layer` 渲染在 `<star-anchor>` 的独立渲染槽内。触发 `replace` 时仅隐藏默认 `<slot>` 而不破坏宿主框架的 Fiber/VDOM 链表，绝不触发 `Failed to execute 'removeChild'` 白屏异常，回退时宿主原状态瞬时恢复。
-3. **布局透明**：默认通过 `display: contents` 让常规子项与 `prepend`/`append` 直接参与宿主 Flex/Grid 流；有 `backdrop`/`overlay` 时按 `isolation: isolate` 建立堆叠上下文（`backdrop` 走 `z-index: -1` 位于宿主背景之上、正文之下，`overlay` 走正 `z-index` 位于顶层）。
+2. **根部单一接入，业务组件零侵入**：在存量大型 React 宿主（如天工）中，无需在十几个业务组件里手写静态 `<star-anchor>` 埋点；仅需在应用根部初始化一次繁星，`DomTargetManager` 即可通过根部集中映射表（`targetAliases`）或 `selector` 非破坏式挂载五算子：
+   - 绝不移动、包裹或删除任何 React 原有 DOM 节点；`replace` 通过 `data-star-replaced` 隐藏原节点并紧邻插入 `<star-mount-proxy>`，故障或安全模式秒级无损恢复原 React 状态；
+   - `layer` / `popover` 渲染在 `#root` 之外的独立 Portal 层；`MutationObserver` 仅在存在活跃动态选择器挂载时启用且只监听 `childList`（忽略 AI 流式文本 `characterData`），空闲零开销；
+   - 受保护安全区选择器黑名单（`protectedSelectors`）拦截受保护区自身、内部节点及包裹受保护区的祖先 `replace`。
+3. **显式 `<star-anchor>` 保留给根挂载与递归自举**：显式 `<star-anchor>` 仍用于根锚点 `app.root`、纯繁星自举页面以及插件内部递归声明的子锚点，两轨无缝互补。
 
 #### 五种界面算子与优先级回退栈
 
@@ -138,7 +141,7 @@ frontend/src/plugin-host/        # 天工薄适配层（接入阶段创建）
 
 | 阶段 | 目标与交付物 | 验证方式 |
 | :--- | :--- | :--- |
-| **阶段 0：繁星（Stars）最小 MVP 独立验证（当前）** | 在 `packages/stars/` 脱离天工落地完整纯前端引擎 MVP：`StarsEngine`、`<star-anchor>` 原生 Web Component（含咨询态原生兜底卡片）、`IframeHost`（`MessagePort` + 双向命令 RPC + 断网 CSP + `userActivation` 防伪造探针 + 错误/白屏探针 + `ResizeObserver` + `ephemeral` 策略 + 旧 `postMessage` 兼容）、`ShadowHost`、规则级 `StyleManager`（含兄弟组合器与 `@keyframes` 命名空间隔离）、`StarsCommandBus`、`StarsEventBus`、`PopoverHost`、`StateHub`、`GuestBridge`、完整单测与独立交互 Playground | `vitest run` 全绿 + 浏览器实测独立 Playground（验证五算子、递归嵌套子锚点、LLM 直出 A2UI 与咨询回流/防自提交/崩溃兜底、跨插件 CommandBus+EventBus 协作、错误/白屏自动回退、熔断器、安全模式、主题换肤、状态节流） |
-| **阶段 1：天工 Rust 底座加固与容器切换** | `bridge-storage` 并发锁 + 原子写；死分支与 `host_policy` 清理；天工 `PluginIframe` / `PluginSandbox` / `@tiangong/plugin-sdk` 切换至 `packages/stars` 容器层；统一接入 `plugins_changed` | Rust 完整检查链 + 前端单测 + 存量 22 插件回归 |
+| **阶段 0：繁星（Stars）最小 MVP 独立验证（已完成）** | 在 `packages/stars/` 脱离天工落地完整纯前端引擎 MVP：`StarsEngine`、`<star-anchor>` 原生 Web Component（含咨询态原生兜底卡片）、`DomTargetManager`（根部无埋点动态目标引擎）、`IframeHost`（`MessagePort` + 双向命令 RPC + 断网 CSP + `userActivation` 防伪造探针 + 错误/白屏探针 + `ResizeObserver` + `ephemeral` 策略 + 旧 `postMessage` 兼容）、`ShadowHost`、规则级 `StyleManager`（含兄弟组合器与 `@keyframes` 命名空间隔离）、`StarsCommandBus`、`StarsEventBus`、`PopoverHost`、`StateHub`、`GuestBridge`、React/Vue 零依赖适配器、在线插件方案 1+2、三层自举门户与完整单测 | `packages/stars` 11 个测试文件 / 45 用例全绿 + 浏览器实测独立门户与 Playground |
+| **阶段 1：天工根部无埋点接入与绞杀者兜底（当前已完成）** | 天工现有 React 壳与存量 22 个插件、`PluginIframe`/`PluginSandbox`/`@tiangong/plugin-sdk` 保持原样作为繁星 `app.root` 兜底层（100% 零回归）；天工仅在 [App.tsx](file:///Users/hubertshelley/Documents/silent/tiangong/frontend/src/App.tsx) 根部单一接入 `TiangongStarsRoot`（`DomTargetManager` 根部无埋点映射 + Tauri `BridgeAdapter` + 安全模式 + 统一桥接 `plugins_changed`）；繁星保持纯粹 `stars_host_context` 协议与零宿主依赖。（Rust `bridge-storage` 并发锁与死分支清理已拆分至独立分支 `chore/plugin-runtime-hardening`。） | `packages/stars` 11 测试文件 / 46 用例全绿 + `frontend` 72 测试文件 / 636 用例全绿 + Vite 生产构建通过 + 桌面端实测无埋点热插拔、A2UI 咨询与安全模式 |
 | **阶段 2：天工 `<star-anchor>` 接入与数据/输入联动** | Rust 放开通用锚点校验与旧 Slot 映射、`state.*` 鉴权、`ToolDecl.visibility` 全路径过滤、`session.input.attachContext/detachContext`；前端铺开三层 `<star-anchor>` 锚点树并接入 `StateHub`、主题 `css_tokens` 与输入框胶囊 | 全链路单测 + 真实插件桌面端验收 |
 | **阶段 3：Generative A2UI 闭环与工作台驱动桥** | 打通 LLM 运行时直出 `<star-anchor>` 动态前端组件（消息内持久化回看 + 右侧 `workbench.dock.right` 画布 + 同 `surface_id` 热更新 + 失败秒级回退 + 交互回流输入框），并按权限分级补齐工作台驱动桥 | 端到端对话生成交互式组件与故障回退实测 |

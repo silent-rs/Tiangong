@@ -11,6 +11,7 @@ export { evaluateWhen } from './core/condition';
 export { defineStarPlugin, normalizePluginNamespace } from './core/plugin';
 export { StarsCommandBus, HOST_COMMAND_OWNER } from './core/command-bus';
 export { StarsEventBus } from './core/event-bus';
+export { DomTargetManager } from './core/dom-targets';
 export {
   validateScopedCss,
   validateCssTokenValue,
@@ -47,29 +48,34 @@ export * from './remote';
 
 import type { StarsEngineOptions } from './types';
 import { createStarsEngine, type StarsEngine } from './core/engine';
+import { DomTargetManager } from './core/dom-targets';
 import { PopoverHost } from './popover/popover-host';
 import { defineStarAnchor } from './element/star-anchor';
 
 export interface StarsRuntime {
   engine: StarsEngine;
   popovers: PopoverHost;
+  domTargets: DomTargetManager;
   dispose(): void;
 }
 
 /**
  * 一站式启动繁星（Stars）纯前端运行时：
- * 创建 `StarsEngine` + 挂载顶层 `PopoverHost` + 注册 `<star-anchor>`（支持 `engineId` 多引擎并存）。
+ * 创建 `StarsEngine` + 挂载顶层 `PopoverHost` + 启动根部无埋点 `DomTargetManager` + 注册 `<star-anchor>`。
  */
 export function bootstrapStars(
   options?: StarsEngineOptions & { tagName?: string; engineId?: string },
 ): StarsRuntime {
   const engine = createStarsEngine(options);
   const popovers = new PopoverHost(engine);
+  const domTargets = new DomTargetManager(engine);
   const unregisterEngine = defineStarAnchor(engine, options?.tagName ?? 'star-anchor', options?.engineId);
   return {
     engine,
     popovers,
+    domTargets,
     dispose() {
+      domTargets.dispose();
       popovers.dispose();
       engine.dispose();
       unregisterEngine();

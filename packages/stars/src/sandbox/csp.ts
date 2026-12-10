@@ -106,7 +106,7 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
 
   function handleIncoming(data) {
     if (!data || typeof data !== 'object') return;
-    if (data.type === 'tiangong_host_context') {
+    if (data.type === 'stars_host_context') {
       if (typeof data.channel === 'string') channel = data.channel;
       applyThemeContext(data);
       return;
@@ -173,7 +173,7 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
   window.addEventListener('message', function(ev) {
     var data = ev.data;
     if (!data || typeof data !== 'object') return;
-    if (data.type === 'tiangong_host_context') {
+    if (data.type === 'stars_host_context') {
       if (typeof data.channel === 'string') channel = data.channel;
       if (ev.ports && ev.ports[0]) {
         attachPort(ev.ports[0]);
@@ -190,6 +190,13 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
       }
     }
   });
+
+  // 监听器就绪后立即通知宿主（避免宿主在 about:blank 预加载期过早转移 port2 或丢包）
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: 'plugin_host_ready' }, '*');
+    }
+  } catch (_) {}
 
   function reportError(message, stack) {
     sendPort({

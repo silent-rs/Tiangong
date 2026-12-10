@@ -95,7 +95,7 @@ class MessagePortOrPostMessageBridge implements StarsGuestApi {
     window.addEventListener('message', (event) => {
       const data = event.data as Record<string, unknown> | null;
       if (!data) return;
-      if (data.type === 'tiangong_host_context') {
+      if (data.type === 'stars_host_context') {
         if (typeof data.channel === 'string') this.channel = data.channel;
         if (event.ports?.[0]) this.attachPort(event.ports[0]);
         this.updateHostContext(data as unknown as StarsHostContextMessage);
@@ -188,7 +188,7 @@ class MessagePortOrPostMessageBridge implements StarsGuestApi {
 
   private handleIncoming(data: Record<string, unknown> | null): void {
     if (!data) return;
-    if (data.type === 'tiangong_host_context') {
+    if (data.type === 'stars_host_context') {
       if (typeof data.channel === 'string') this.channel = data.channel;
       this.updateHostContext(data as unknown as StarsHostContextMessage);
       return;

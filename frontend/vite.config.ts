@@ -9,6 +9,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(import.meta.dirname, './src'),
+      'stars-ui': path.resolve(import.meta.dirname, '../packages/stars/src'),
     },
   },
   test: {
