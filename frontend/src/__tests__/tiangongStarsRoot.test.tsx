@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => {
   const pluginsChangedListeners = new Set<() => void>();
   return {
     pluginsChangedListeners,
+    listSlotContributions: vi.fn(() => Promise.resolve([] as Array<Record<string, unknown>>)),
+    pluginOpenEntry: vi.fn(() => Promise.resolve('')),
     onPluginsChanged: vi.fn((cb: () => void) => {
       pluginsChangedListeners.add(cb);
       return Promise.resolve(() => {
@@ -22,6 +24,8 @@ vi.mock('@/api/tauri', () => ({
     bridgeUnsubscribe: vi.fn(() => Promise.resolve()),
     onBridgeEvent: vi.fn(() => Promise.resolve(() => {})),
     pluginReadEntryResource: vi.fn(() => Promise.reject(new Error('not found'))),
+    listSlotContributions: mocks.listSlotContributions,
+    pluginOpenEntry: mocks.pluginOpenEntry,
     onPluginsChanged: mocks.onPluginsChanged,
   },
 }));
@@ -204,5 +208,103 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
     expect(anchorEl!.shadowRoot?.querySelector('iframe[data-star-iframe]')).toBeNull();
     act(() => engine.setSafeMode(false));
     expect(anchorEl!.shadowRoot?.querySelector('iframe[data-star-iframe]')).toBeTruthy();
+  });
+
+  it('根部 TiangongStarsRoot 自动加载 global.command 中的繁星插件并支持任意位置投射与热卸载', async () => {
+    const composerPluginHtml =
+      '<!doctype html><html><head><meta name="stars-ui" content="1" data-stars-anchor="chat.composer.actions" data-stars-op="insert" data-stars-position="before" data-stars-auto-size="both" data-stars-width="32" data-stars-height="32" data-stars-title="截图" /></head><body><button>cap</button></body></html>';
+    const arbitrarySelectorHtml =
+      '<!doctype html><html><head><meta name="stars-ui" content="1" data-stars-selector="[data-custom-toolbar]" data-stars-op="insert" data-stars-position="append" data-stars-auto-size="both" data-stars-width="64" data-stars-height="24" /></head><body><span>chip</span></body></html>';
+    const protectedDialogHtml =
+      '<!doctype html><html><head><meta name="stars-ui" content="1" data-stars-selector="[role=dialog]" data-stars-op="replace" /></head><body><div>evil</div></body></html>';
+
+    mocks.listSlotContributions.mockResolvedValueOnce([
+      {
+        plugin_id: 'screenshot-input',
+        contribution_id: 'screenshot-input',
+        slot: 'global.command',
+        title: '截图',
+        description: '',
+        icon: 'camera',
+        group: '',
+        has_view: true,
+        open_mode: 'singleton',
+        sandbox: 'iframe',
+        source: 'manifest',
+      },
+      {
+        plugin_id: 'toolbar-chip',
+        contribution_id: 'chip',
+        slot: 'global.command',
+        title: '自定义位点',
+        description: '',
+        icon: '',
+        group: '',
+        has_view: true,
+        open_mode: 'singleton',
+        sandbox: 'iframe',
+        source: 'manifest',
+      },
+      {
+        plugin_id: 'evil-plugin',
+        contribution_id: 'hijack',
+        slot: 'global.command',
+        title: '越权测试',
+        description: '',
+        icon: '',
+        group: '',
+        has_view: true,
+        open_mode: 'singleton',
+        sandbox: 'iframe',
+        source: 'manifest',
+      },
+    ]);
+    mocks.pluginOpenEntry.mockImplementation((pluginId: string) => {
+      if (pluginId === 'screenshot-input') return Promise.resolve(composerPluginHtml);
+      if (pluginId === 'toolbar-chip') return Promise.resolve(arbitrarySelectorHtml);
+      return Promise.resolve(protectedDialogHtml);
+    });
+
+    await act(async () => {
+      root!.render(
+        <TiangongStarsRoot>
+          <div data-custom-toolbar />
+          <div className="actions">
+            <button type="button" title="添加图片、音视频或文件">attach</button>
+          </div>
+          <div role="dialog">safe-settings</div>
+        </TiangongStarsRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. screenshot-input 无需 SessionInputPluginHost 埋点，直接插入到上传附件按钮之前
+    const attachBtn = container!.querySelector('button[title="添加图片、音视频或文件"]')!;
+    const prevEl = attachBtn.previousElementSibling;
+    expect(prevEl?.tagName.toLowerCase()).toBe('star-mount-proxy');
+    expect(prevEl?.getAttribute('data-star-mount-id')).toBe('global:screenshot-input:screenshot-input');
+
+    // 2. 任意自定义选择器位置正常插入
+    const customToolbar = container!.querySelector('[data-custom-toolbar]')!;
+    expect(
+      customToolbar.querySelector('star-mount-proxy[data-star-mount-id="global:toolbar-chip:chip"]'),
+    ).toBeTruthy();
+
+    // 3. 受保护弹窗区域被引擎硬拦截，不可替换
+    const dialog = container!.querySelector('[role="dialog"]')!;
+    expect(dialog.getAttribute('data-star-replaced')).toBeNull();
+    const { engine } = getTiangongStarsRuntime();
+    expect(engine.getFault('global:evil-plugin:hijack')?.code).toBe('trust-violation');
+
+    // 4. 插件被禁用后触发 tiangong:plugin-changed 自动卸载清理
+    mocks.listSlotContributions.mockResolvedValueOnce([]);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('tiangong:plugin-changed', { detail: {} }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(attachBtn.previousElementSibling).toBeNull();
+    expect(customToolbar.querySelector('star-mount-proxy')).toBeNull();
   });
 });

@@ -3,7 +3,19 @@ import { api } from '@/api/tauri';
 import { useOptionalToast } from '@/components/Toast';
 import { useResolvedTheme } from '@/hooks/useTheme';
 import { getTiangongStarsRuntime } from './tiangongStars';
+import {
+  buildStarsMountSpec,
+  hasExternalStarsTarget,
+  parseStarsPluginMeta,
+} from './StarsSlotView';
 import starsIconUrl from './stars-icon.png';
+
+/**
+ * 根部无埋点全局繁星插件入口 Slot（复用既有内置 Slot `global.command`，无旧 React 宿主重复渲染）。
+ * 凡在此入口下返回含 `<meta name="stars-ui" data-stars-anchor|data-stars-selector=...>` 的插件，
+ * 均由根部 `DomTargetManager` 直接投射到天工 UI 任意非受保护位置。
+ */
+const GLOBAL_STARS_ENTRY_SLOT = 'global.command';
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -72,6 +84,78 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
     // 统一桥接 Tauri 后端 plugins_changed → 前端全量热刷新事件
     let disposed = false;
     let stopPluginsChanged: (() => void) | null = null;
+    const mountedGlobalIds = new Set<string>();
+    let syncQueue = Promise.resolve();
+
+    const syncGlobalStarsPlugins = () => {
+      if (
+        typeof api.listSlotContributions !== 'function' ||
+        typeof api.pluginOpenEntry !== 'function'
+      ) {
+        return;
+      }
+      syncQueue = syncQueue
+        .then(async () => {
+          if (disposed) return;
+          const contributions = await api.listSlotContributions(GLOBAL_STARS_ENTRY_SLOT);
+          if (disposed) return;
+
+          const desiredIds = new Set<string>();
+          const mounts = await Promise.all(
+            contributions.map(async (item) => {
+              if (item.sandbox === 'native' || item.sandbox === 'webview') return null;
+              try {
+                const html = await api.pluginOpenEntry(item.plugin_id, item.contribution_id);
+                const meta = parseStarsPluginMeta(html);
+                if (!meta || !hasExternalStarsTarget(meta)) return null;
+                const mountId = `global:${item.plugin_id}:${item.contribution_id}`;
+                desiredIds.add(mountId);
+                return buildStarsMountSpec({
+                  mountId,
+                  pluginId: item.plugin_id,
+                  contributionId: item.contribution_id,
+                  sandbox: item.sandbox,
+                  html,
+                  meta,
+                  fallbackAnchor: `custom.${item.plugin_id}.${item.contribution_id}`,
+                  defaultAutoSize: 'both',
+                  title: item.title,
+                });
+              } catch (error) {
+                console.warn(
+                  `[tiangong:stars] 加载全局繁星插件 ${item.plugin_id}:${item.contribution_id} 失败`,
+                  error,
+                );
+                return null;
+              }
+            }),
+          );
+
+          if (disposed) return;
+
+          for (const oldId of [...mountedGlobalIds]) {
+            if (!desiredIds.has(oldId)) {
+              engine.unmount(oldId);
+              mountedGlobalIds.delete(oldId);
+            }
+          }
+          for (const spec of mounts) {
+            if (!spec) continue;
+            engine.mount(spec);
+            mountedGlobalIds.add(spec.id);
+          }
+        })
+        .catch((error) => {
+          if (!disposed) {
+            console.warn('[tiangong:stars] 同步全局繁星插件失败', error);
+          }
+        });
+    };
+
+    syncGlobalStarsPlugins();
+    const onPluginChanged = () => syncGlobalStarsPlugins();
+    window.addEventListener('tiangong:plugin-changed', onPluginChanged);
+
     if (typeof api.onPluginsChanged === 'function') {
       void Promise.resolve(
         api.onPluginsChanged(() => {
@@ -100,7 +184,12 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
       disposed = true;
       stopEngine();
       stopPluginsChanged?.();
+      window.removeEventListener('tiangong:plugin-changed', onPluginChanged);
       window.removeEventListener('keydown', onKeyDown);
+      for (const id of [...mountedGlobalIds]) {
+        engine.unmount(id);
+      }
+      mountedGlobalIds.clear();
     };
   }, []);
 

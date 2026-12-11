@@ -19,6 +19,8 @@ export const TIANGONG_TARGET_ALIASES: Record<string, string> = {
   'workbench.main': '[data-central-body] > main',
   'workbench.sidebar': '[data-sidebar="sidebar"]',
   'chat.composer': 'main textarea',
+  'chat.composer.actions': 'button[title="添加图片、音视频或文件"]',
+  'session.input-action': 'button[title="添加图片、音视频或文件"]',
 };
 
 /** 受保护安全区选择器黑名单：插件/A2UI 绝不可篡改设置页、插件管理弹窗或权限确认框。 */
