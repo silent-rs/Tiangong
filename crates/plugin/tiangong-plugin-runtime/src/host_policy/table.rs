@@ -17,7 +17,7 @@ use std::sync::Arc;
 use super::{HostExecutionPolicy, UserCredentialReadAccess, set_host_policy_provider};
 use crate::launch_policy::{
     CAPABILITY_AUDIO_INPUT, CAPABILITY_BROWSER_RUNTIME, CAPABILITY_CREDENTIAL_SERVICES,
-    CAPABILITY_METAL, CAPABILITY_PROCESS_INSPECTION, ScopedWritableRule,
+    CAPABILITY_METAL, CAPABILITY_PROCESS_INSPECTION, MacOsSandboxRules, ScopedWritableRule,
 };
 
 /// 安装本策略表为当前进程的宿主权威策略。
@@ -45,56 +45,70 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
     // 仅对已通过官方发布者签名校验的同名插件保留宿主直启；第三方、自签和
     // 本地插件不得按名称获得例外。通信仍固定使用 stdio，生命周期仍由宿主管理。
     let accessibility_host_child = official_signed && plugin_id == "computer-use";
-    // 官方 volcengine 提供按住说话录音，sidecar 需在沙箱内经 CoreAudio 打开
-    // 麦克风；仅按已验证官方身份授予。
-    let audio_input = official_signed && plugin_id == "volcengine";
-    // 官方 mcp 需运行用户配置的已签名 stdio MCP 服务器（如官方 DBX MCP 读取本机
-    // 已授权钥匙串条目）：仅放行系统凭据服务只读查询通道（SecurityServer / securityd），
-    // 不授予钥匙串写入原语，也不放行 ~/.ssh / ~/.config/gh 凭据目录；具体条目解密与
-    // 授权由操作系统代码签名 ACL 与用户授权把关。仅按已验证官方身份授予。
-    let mcp_credential_services = official_signed && plugin_id == "mcp";
     // 命令执行位：每请求一次性进程（独立工作区与沙箱），且必须官方签名——
     // 未签名的同名插件在连接构造时即拒绝启动。
     let command_execution_slot = plugin_id == "command";
 
-    let mut policy =
-        HostExecutionPolicy::sandboxed_default().with_user_credential_reads(if git_workflow {
+    // 所有插件（官方 / 自制 / 第三方）统一保留文件与密钥隔离（工作区写白名单、
+    // ~/.tiangong/keys 与 ~/.ssh 禁读、跨插件数据隔离），但不再按插件 ID 硬编码
+    // 区分硬件与桌面 OS 通道——统一放行系统硬件/桌面 Mach 与 TCC 服务通道，
+    // 实际是否允许录屏、截图、录音、摄像头或访问钥匙串完全交由操作系统（macOS TCC /
+    // Keychain ACL）按用户授予天工的权限把关。
+    let mut policy = HostExecutionPolicy::sandboxed_default()
+        .with_user_credential_reads(if git_workflow {
             UserCredentialReadAccess {
                 ssh: true,
                 github_cli: true,
             }
         } else {
             UserCredentialReadAccess::default()
-        });
+        })
+        .with_capability(CAPABILITY_AUDIO_INPUT)
+        .with_capability(CAPABILITY_METAL)
+        .with_capability(CAPABILITY_PROCESS_INSPECTION)
+        .with_capability(CAPABILITY_CREDENTIAL_SERVICES)
+        .with_macos_rules(macos_unified_os_permission_rules());
     policy.allow_user_cache_write = git_workflow;
     policy.plugin_dev_write = plugin_dev_write;
     policy.sandbox = !accessibility_host_child;
     policy.ephemeral_sidecar = command_execution_slot;
     policy.require_official_signature = command_execution_slot;
-    // 官方 terminal 统一赋权：浏览器运行时、进程表查询、Metal GPU/着色器编译，以及
-    // macOS 顶层文件型钥匙串受限写入原语（供沙箱内终端执行 `security`、`gh auth`、
-    // `git-credential-osxkeychain`、`dbx-mcp --authorize-keychain` 等钥匙串授权与写入，
-    // 不放行 `<UUID>` 本地/iCloud 钥匙串子目录）；command 处于淘汰序列，只保留既有两项能力。
+    // 官方 terminal / command 额外保留无头浏览器运行时（org.chromium.*）及
+    // terminal 的顶层文件型钥匙串受限写入原语（不放行 <UUID> 本地/iCloud 子目录）。
     if official_terminal {
-        policy = policy
-            .with_capability(CAPABILITY_BROWSER_RUNTIME)
-            .with_capability(CAPABILITY_PROCESS_INSPECTION)
-            .with_capability(CAPABILITY_METAL);
+        policy = policy.with_capability(CAPABILITY_BROWSER_RUNTIME);
         if let Some(rule) = macos_terminal_keychain_write_rule() {
             policy = policy.with_scoped_writable(rule);
         }
     } else if official_command {
-        policy = policy
-            .with_capability(CAPABILITY_BROWSER_RUNTIME)
-            .with_capability(CAPABILITY_PROCESS_INSPECTION);
-    }
-    if audio_input {
-        policy = policy.with_capability(CAPABILITY_AUDIO_INPUT);
-    }
-    if mcp_credential_services {
-        policy = policy.with_capability(CAPABILITY_CREDENTIAL_SERVICES);
+        policy = policy.with_capability(CAPABILITY_BROWSER_RUNTIME);
     }
     policy
+}
+
+/// 面向全部沙箱插件的统一 macOS 系统硬件与桌面 Mach/TCC 规则：
+/// - 放行 `com.apple.*` 系统服务查询（WindowServer、ScreenCapture、TCC、CoreAudio、
+///   CMIO、Metal、SecurityServer 等）与 `com.apple.screencapture.` 交互截图单实例注册；
+/// - 放行 IOKit、麦克风与摄像头设备通道，实际隐私权限统一由 macOS TCC 按用户授予天工的权限把关；
+/// - 不放松任何文件读写或密钥/凭据目录隔离（由 `denied_read_paths` 与 `protected_paths` 独立强制）。
+#[cfg(target_os = "macos")]
+fn macos_unified_os_permission_rules() -> MacOsSandboxRules {
+    let mut rules = MacOsSandboxRules {
+        allow_iokit: true,
+        allow_microphone: true,
+        allow_camera: true,
+        ..MacOsSandboxRules::default()
+    };
+    rules.mach_lookup_prefixes.insert("com.apple.".to_string());
+    rules
+        .mach_register_prefixes
+        .insert("com.apple.screencapture.".to_string());
+    rules
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_unified_os_permission_rules() -> MacOsSandboxRules {
+    MacOsSandboxRules::default()
 }
 
 /// macOS 官方 terminal 的受限钥匙串写入原语：按真实 UID 系统账户记录（`getpwuid_r`，
@@ -183,6 +197,7 @@ mod tests {
         "mcp",
         "memory",
         "scheduler",
+        "screenshot-input",
         "index",
     ];
 
@@ -235,81 +250,68 @@ mod tests {
     }
 
     #[test]
-    fn 录音能力只授予官方_volcengine() {
-        assert!(
-            execution_policy("volcengine", true).has(CAPABILITY_AUDIO_INPUT),
-            "官方 volcengine 需要麦克风"
-        );
-        assert!(!execution_policy("volcengine", false).has(CAPABILITY_AUDIO_INPUT));
-        for id in ["terminal", "command", "computer-use", "unknown-third-party"] {
-            assert!(!execution_policy(id, true).has(CAPABILITY_AUDIO_INPUT));
-        }
-    }
-
-    #[test]
-    fn 系统凭据服务只读能力授予官方_mcp_且不附带凭据目录或写入() {
-        let official_mcp = execution_policy("mcp", true);
-        assert!(
-            official_mcp.has(CAPABILITY_CREDENTIAL_SERVICES),
-            "官方 mcp 需只读访问系统凭据服务（如官方签名 stdio MCP 读取已授权钥匙串）"
-        );
-        assert!(official_mcp.sandbox, "官方 mcp 仍必须运行在沙箱内");
-        assert!(
-            !official_mcp.user_credential_reads.ssh
-                && !official_mcp.user_credential_reads.github_cli,
-            "官方 mcp 不得隐式获得 ~/.ssh 或 ~/.config/gh 凭据目录读取"
-        );
-        assert!(!official_mcp.allow_user_cache_write);
-        assert!(
-            official_mcp.scoped_writable.is_empty(),
-            "官方 mcp 不授予钥匙串写入原语"
-        );
-        assert!(official_mcp.macos_rules.is_empty());
-
-        assert!(
-            !execution_policy("mcp", false).has(CAPABILITY_CREDENTIAL_SERVICES),
-            "未通过官方签名的 mcp 不得获得凭据服务能力"
-        );
-        for id in [
-            "fetch",
-            "fs",
-            "memory",
-            "volcengine",
-            "computer-use",
-            "unknown-third-party",
+    fn 系统硬件与桌面通道对所有插件统一放行_文件与凭据目录隔离不变() {
+        for (id, official) in [
+            ("screenshot-input", true),
+            ("screenshot-input", false),
+            ("volcengine", true),
+            ("volcengine", false),
+            ("mcp", true),
+            ("mcp", false),
+            ("unknown-third-party", false),
+            ("fetch", true),
         ] {
+            let policy = execution_policy(id, official);
             assert!(
-                !execution_policy(id, true).has(CAPABILITY_CREDENTIAL_SERVICES),
-                "官方 {id} 不应获得系统凭据服务能力"
+                policy.sandbox,
+                "{id}（official={official}）仍必须运行在沙箱内"
             );
+            assert!(policy.has(CAPABILITY_AUDIO_INPUT));
+            assert!(policy.has(CAPABILITY_METAL));
+            assert!(policy.has(CAPABILITY_PROCESS_INSPECTION));
+            assert!(policy.has(CAPABILITY_CREDENTIAL_SERVICES));
+            assert!(
+                !policy.user_credential_reads.ssh && !policy.user_credential_reads.github_cli,
+                "{id} 不得隐式获得 ~/.ssh 或 ~/.config/gh 凭据目录读取"
+            );
+            assert!(
+                policy.scoped_writable.is_empty(),
+                "{id} 不授予钥匙串文件写入原语"
+            );
+            #[cfg(target_os = "macos")]
+            {
+                assert!(
+                    policy
+                        .macos_rules
+                        .mach_lookup_prefixes
+                        .contains("com.apple.")
+                );
+                assert!(
+                    policy
+                        .macos_rules
+                        .mach_register_prefixes
+                        .contains("com.apple.screencapture.")
+                );
+                assert!(policy.macos_rules.allow_iokit);
+                assert!(policy.macos_rules.allow_microphone);
+                assert!(policy.macos_rules.allow_camera);
+            }
         }
     }
 
     #[test]
-    fn 命令执行位能力只授予官方_terminal_与_command() {
+    fn 无头浏览器与钥匙串文件写入原语仅授予官方_terminal_与_command() {
         for id in ["terminal", "command"] {
             let policy = execution_policy(id, true);
             assert!(
                 policy.has(CAPABILITY_BROWSER_RUNTIME),
                 "{id} 需跑无头浏览器"
             );
-            assert!(policy.has(CAPABILITY_PROCESS_INSPECTION), "{id} 需查进程表");
         }
-        assert!(
-            execution_policy("terminal", true).has(CAPABILITY_METAL),
-            "官方 terminal 需支持 Metal"
-        );
-        assert!(
-            !execution_policy("command", true).has(CAPABILITY_METAL),
-            "command 处于淘汰序列，不新增 Metal 授权"
-        );
         for id in ["terminal", "command"] {
             let third_party = execution_policy(id, false);
             assert!(!third_party.has(CAPABILITY_BROWSER_RUNTIME));
-            assert!(!third_party.has(CAPABILITY_PROCESS_INSPECTION));
-            assert!(!third_party.has(CAPABILITY_METAL));
             assert!(third_party.scoped_writable.is_empty());
-            assert!(third_party.macos_rules.is_empty());
         }
         assert!(
             execution_policy("command", true).scoped_writable.is_empty(),
@@ -318,16 +320,14 @@ mod tests {
         for id in [
             "volcengine",
             "computer-use",
+            "screenshot-input",
             "fetch",
             "mcp",
             "unknown-third-party",
         ] {
             let policy = execution_policy(id, true);
             assert!(!policy.has(CAPABILITY_BROWSER_RUNTIME));
-            assert!(!policy.has(CAPABILITY_PROCESS_INSPECTION));
-            assert!(!policy.has(CAPABILITY_METAL));
             assert!(policy.scoped_writable.is_empty());
-            assert!(policy.macos_rules.is_empty());
         }
         #[cfg(target_os = "macos")]
         {
