@@ -30,6 +30,7 @@ vi.mock('@/hooks/useTheme', () => ({
   useResolvedTheme: () => 'dark',
 }));
 
+import { PluginSandbox } from '@/components/PluginSandbox';
 import { TiangongStarsRoot } from '@/plugin-host/TiangongStarsRoot';
 import {
   getTiangongStarsRuntime,
@@ -167,5 +168,41 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
       (el) => !el.closest('[data-stars-internal], star-mount-proxy'),
     )!;
     expect(textarea.value).toContain('先发预发环境');
+  });
+
+  it('PluginSandbox 识别含 <meta name="stars-ui"> 的插件 HTML 并自动切入 StarsEngine', async () => {
+    const starsHtml =
+      '<!doctype html><html><head><meta name="stars-ui" content="1" data-stars-auto-size="both" data-stars-width="32" data-stars-height="32" data-stars-inline="true" /></head><body><button>cap</button></body></html>';
+
+    await act(async () => {
+      root!.render(
+        <TiangongStarsRoot>
+          <PluginSandbox
+            pluginId="screenshot-input"
+            contributionId="screenshot-input"
+            sandbox="iframe"
+            html={starsHtml}
+            className="h-8 w-8 shrink-0 overflow-hidden"
+            sessionId="sess-1"
+          />
+        </TiangongStarsRoot>,
+      );
+    });
+
+    const host = container!.querySelector('[data-stars-slot-host="screenshot-input"]');
+    expect(host).toBeTruthy();
+    const anchorEl = host!.querySelector('star-anchor');
+    expect(anchorEl).toBeTruthy();
+    expect(anchorEl!.getAttribute('inline')).not.toBeNull();
+    expect(anchorEl!.shadowRoot?.querySelector('iframe[data-star-iframe]')).toBeTruthy();
+
+    const { engine } = getTiangongStarsRuntime();
+    expect(engine.inspect().mounts.some((m) => m.ownerId === 'screenshot-input')).toBe(true);
+
+    // 安全模式下自动退避隐藏繁星插件视图，退出后恢复
+    act(() => engine.setSafeMode(true));
+    expect(anchorEl!.shadowRoot?.querySelector('iframe[data-star-iframe]')).toBeNull();
+    act(() => engine.setSafeMode(false));
+    expect(anchorEl!.shadowRoot?.querySelector('iframe[data-star-iframe]')).toBeTruthy();
   });
 });

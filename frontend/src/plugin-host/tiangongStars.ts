@@ -173,6 +173,35 @@ export function getTiangongStarsRuntime(): StarsRuntime {
     },
     { title: '写入聊天草稿', description: '向当前会话输入框追加文本内容' },
   );
+  runtime.engine.commands.registerHost(
+    'host.notify',
+    (args) => {
+      const payload =
+        args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+      const type =
+        payload.type === 'success' ||
+        payload.type === 'error' ||
+        payload.type === 'warning' ||
+        payload.type === 'info'
+          ? payload.type
+          : 'info';
+      const title =
+        typeof payload.title === 'string' && payload.title.trim()
+          ? payload.title.trim()
+          : '插件通知';
+      const message =
+        typeof payload.message === 'string' && payload.message.trim()
+          ? payload.message.trim()
+          : undefined;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('tiangong:stars-notify', { detail: { type, title, message } }),
+        );
+      }
+      return { shown: true };
+    },
+    { title: '显示宿主通知', description: '以天工原生 Toast 提示成功、警告或错误信息' },
+  );
 
   singletonRuntime = runtime;
 

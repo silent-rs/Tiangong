@@ -18,7 +18,7 @@
     "sidecar.invoke"
   ],
   "ui": {
-    "sandbox": "shadow",
+    "sandbox": "iframe",
     "contributions": [
       {
         "slot": "session.input-action",

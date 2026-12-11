@@ -30,6 +30,10 @@ export function useToast() {
   return context;
 }
 
+export function useOptionalToast() {
+  return useContext(ToastContext);
+}
+
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 

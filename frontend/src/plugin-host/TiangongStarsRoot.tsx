@@ -1,5 +1,6 @@
 import { useEffect, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from 'react';
 import { api } from '@/api/tauri';
+import { useOptionalToast } from '@/components/Toast';
 import { useResolvedTheme } from '@/hooks/useTheme';
 import { getTiangongStarsRuntime } from './tiangongStars';
 import starsIconUrl from './stars-icon.png';
@@ -11,6 +12,7 @@ declare global {
       'star-anchor': DetailedHTMLProps<HTMLAttributes<HTMLElement>, HTMLElement> & {
         name?: string;
         engine?: string;
+        scope?: string;
         'scope-id'?: string;
         inline?: boolean;
       };
@@ -40,6 +42,27 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
 
   const runtime = getTiangongStarsRuntime();
   const [safeMode, setSafeMode] = useState(() => runtime.engine.isSafeMode());
+  const toast = useOptionalToast();
+
+  useEffect(() => {
+    if (!toast) return;
+    const onNotify = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          type?: 'success' | 'error' | 'warning' | 'info';
+          title?: string;
+          message?: string;
+        }>
+      ).detail;
+      if (!detail?.title) return;
+      if (detail.type === 'success') toast.showSuccess(detail.title, detail.message);
+      else if (detail.type === 'error') toast.showError(detail.title, detail.message);
+      else if (detail.type === 'warning') toast.showWarning(detail.title, detail.message);
+      else toast.showInfo(detail.title, detail.message);
+    };
+    window.addEventListener('tiangong:stars-notify', onNotify);
+    return () => window.removeEventListener('tiangong:stars-notify', onNotify);
+  }, [toast]);
 
   useEffect(() => {
     const { engine } = getTiangongStarsRuntime();
