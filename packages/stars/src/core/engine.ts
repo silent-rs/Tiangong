@@ -1010,7 +1010,9 @@ export class StarsEngine {
       if (this.bridgeAdapter?.authorizeSubscribe) {
         await this.bridgeAdapter.authorizeSubscribe(ctx, channel);
       }
-      const handle = this.stateHub.subscribe(channel, handler, visible);
+      const handle = this.bridgeAdapter?.subscribeState
+        ? await this.bridgeAdapter.subscribeState(ctx, channel, handler, visible, this.stateHub)
+        : this.stateHub.subscribe(channel, handler, visible);
       return {
         stop: () => handle.unsubscribe(),
         stateHandle: handle,

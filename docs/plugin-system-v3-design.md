@@ -125,8 +125,9 @@ frontend/src/plugin-host/        # 天工薄适配层（接入阶段创建）
    - 前端铺开宏 / 中 / 微三层语义锚点树（`app.root`、`app.shell`、`workbench.banner`、`workbench.dock.left|right|bottom`、`app.titlebar.left|center|right`、`sidebar.header|nav|session-item|footer`、`chat.viewport|empty`、`message.card|actions|thought|code-block`、`composer.box|toolbar|actions|footer`、`extension.panel|tabbar`），同步更新 `remote/policy.rs` 对话侧策略。
    - 国际化 `i18n_messages` 因现网前端尚无 `t()` 体系，本次不在核心主线强推全站文案抽离，留作后续独立扩展。
 2. **宿主只读状态按需转发（`state.*`）**：
-   - Rust 仅在 `bridge/mod.rs` 将 `"state."` 加入 `EVENT_NAMESPACE_PREFIXES` 并在 `bridge_subscribe` 校验域白名单与权限（`state.workbench` 免额外权限、`state.session.meta` 查 `session.meta`、`state.session.metrics` 查 `metrics.read`，同步校验 `capabilities.events`）；
-   - 前端通过「繁星」`StateHub` 在 `bridgeSubscribe` 成功后挂接 `useStore` + `liveTpsTracker`（补只读 `runPhase` 字段），无订阅零开销，流式高频指标 250ms～500ms 节流，`visible === false` 自动暂停、恢复时补发快照；Sidecar `stdio` 侧不推流。
+   - 桌面主窗口由 Host 筛选并发布公共字段：普通繁星插件直接订阅 `state.workbench`、`state.session.runtime`、`state.session.metrics`、`state.workspace.status`，无需 `permissions`、`capabilities.events` 或 Rust IPC，不包含会话 ID 和工作区路径。临时界面仍仅允许 `state.workbench`。
+   - 真实 ID 和完整路径分开授权：`state.session.meta` 需 `session.meta`，`state.workspace` 需 `workspace.read`。Rust `bridge_subscribe` 校验插件、`capabilities.events`、受控域白名单与对应权限，不登记后端推流。其他能力调用权限不变。
+   - 前端 `StateHub` 按需挂接 `useStore` 与 `liveTpsTracker`；绑定会话的视图不接收其他会话的快照。指标按 400ms 采样，隐藏时暂停推送，恢复时补发变更。字段与使用示例见[插件开发文档](./plugin-development.md)。
 3. **私有 UI 工具隔离与输入框上下文胶囊**：
    - `ToolDecl.visibility`（可选 `["model" | "app"]`，缺省两者皆可）：在 `PluginAdapter::tool_specs()`、`PluginAdapter::handle()`、`registry::local_plugin_inventory()`、动态 `parse_tool_specs_response()`、`enabled_plugin_fingerprint()` 五处一致过滤，仅 `"app"` 的工具绝不暴露给 LLM、不占 Context Token、不扰动 KV Cache；
    - `session.input.attachContext` 与配对 `session.input.detachContext`（需 `session.write` 权限）：按 `(plugin_id, id)` 幂等更新输入框上方可移除胶囊（支持可选 `session_id` 与复用现有附件安全校验），随下一条用户消息或输入队列一并提交。

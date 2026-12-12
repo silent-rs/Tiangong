@@ -7,6 +7,9 @@ import {
 } from 'stars-ui';
 import { collectHostTokens } from '@/components/pluginHostContext';
 import { createTiangongBridgeAdapter } from './tiangongBridgeAdapter';
+import { createTiangongHostState } from './tiangongHostState';
+
+type TiangongRuntime = StarsRuntime & { hostState: ReturnType<typeof createTiangongHostState> };
 
 /**
  * 根部集中维护的语义目标映射表（无需在 MainApp / StatusPanel / MessageInput 中埋 `<star-anchor>`）。
@@ -44,7 +47,7 @@ declare global {
   }
 }
 
-let singletonRuntime: StarsRuntime | null = null;
+let singletonRuntime: TiangongRuntime | null = null;
 const interactionLog: InteractionResponseEvent[] = [];
 const interactionListeners = new Set<() => void>();
 
@@ -96,10 +99,11 @@ export function toggleTiangongTheme(): 'light' | 'dark' {
 /**
  * 获取天工全局唯一繁星运行时（懒初始化，零业务组件侵入）。
  */
-export function getTiangongStarsRuntime(): StarsRuntime {
+export function getTiangongStarsRuntime(): TiangongRuntime {
   if (singletonRuntime) return singletonRuntime;
 
-  const runtime = bootstrapStars({
+  const hostState = createTiangongHostState();
+  const stars = bootstrapStars({
     rootAnchor: 'app.root',
     targetAliases: TIANGONG_TARGET_ALIASES,
     protectedSelectors: TIANGONG_PROTECTED_SELECTORS,
@@ -108,7 +112,7 @@ export function getTiangongStarsRuntime(): StarsRuntime {
         ? 'dark'
         : 'light',
     collectTokens: () => (typeof document !== 'undefined' ? collectHostTokens() : {}),
-    bridge: createTiangongBridgeAdapter(),
+    bridge: { ...createTiangongBridgeAdapter(), subscribeState: hostState.subscribeState },
     onInteraction: (event: InteractionResponseEvent) => {
       interactionLog.unshift(event);
       if (interactionLog.length > 30) interactionLog.pop();
@@ -138,6 +142,16 @@ export function getTiangongStarsRuntime(): StarsRuntime {
       console.warn(`[tiangong:stars] 模块故障回退 ${fault.mountId} (${fault.code}): ${fault.message}`);
     },
   });
+
+  hostState.attach(stars.engine);
+  const runtime: TiangongRuntime = {
+    ...stars,
+    hostState,
+    dispose() {
+      hostState.dispose();
+      stars.dispose();
+    },
+  };
 
   // 注册首批宿主工作台命令（供繁星插件经 CommandBus 1 对 1 安全调用）
   runtime.engine.commands.registerHost(
