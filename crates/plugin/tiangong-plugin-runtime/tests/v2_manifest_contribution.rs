@@ -225,3 +225,35 @@ fn 拓展区目录完全由插件贡献驱动() {
         "插件贡献应携带标题"
     );
 }
+
+#[test]
+fn state_subscriptions_authorize_loaded_manifest_without_backend_push() {
+    use tiangong_plugin_runtime::bridge::{bridge_subscribe, plugin_has_subscriber};
+
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = tempfile::TempDir::new().unwrap();
+    let dir = stage_probe(
+        root.path(),
+        r#"{
+            "id":"runtime-probe", "version":"1.0.0",
+            "permissions":["session.meta"],
+            "capabilities":{"events":["state.session.*"]},
+            "ui":{"sandbox":"iframe","contributions":[
+                {"slot":"global.command","id":"status","entry":"view.html"}
+            ]}
+        }"#,
+    );
+    std::fs::write(dir.join("view.html"), r#"<meta name="stars-ui">"#).unwrap();
+    assert_eq!(preload_installed_plugins(root.path()), 1);
+    bridge_subscribe(PLUGIN_ID, "state.session.meta").unwrap();
+    assert!(!plugin_has_subscriber(PLUGIN_ID, "state.session.meta"));
+    // 公共投影仅在前端分发，不开放同名后端事件。
+    for channel in [
+        "state.session.metrics",
+        "state.session.messages",
+        "state.workspace",
+    ] {
+        assert!(bridge_subscribe(PLUGIN_ID, channel).is_err());
+        assert!(!plugin_has_subscriber(PLUGIN_ID, channel));
+    }
+}

@@ -277,6 +277,14 @@ export interface BridgeAdapter {
   ): Promise<() => void> | (() => void);
   /** 订阅 `state.*` 前的权限核验钩子（如交由后端校验权限，拒绝则抛错）。 */
   authorizeSubscribe?(ctx: BridgeCallContext, channel: string): Promise<void> | void;
+  /** 可选：宿主按挂载身份过滤状态、跟踪授权变化；未实现时沿用默认 StateHub。 */
+  subscribeState?(
+    ctx: BridgeCallContext,
+    channel: string,
+    handler: (payload: string) => void,
+    visible: boolean,
+    hub: import('./state/state-hub').StarsStateHub,
+  ): Promise<import('./state/state-hub').StateSubscriptionHandle>;
   resolveResource?(ownerId: string, mountId: string, path: string): Promise<string>;
 }
 

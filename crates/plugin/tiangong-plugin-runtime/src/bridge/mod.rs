@@ -80,6 +80,7 @@ pub const BRIDGE_NAMESPACES: &[BridgeNamespace] = &[
 
 /// 事件订阅的合法命名空间前缀（设计文档 7.7）。
 pub const EVENT_NAMESPACE_PREFIXES: &[&str] = &[
+    "state.",
     "session.",
     "tool.",
     "lifecycle.",
@@ -663,6 +664,34 @@ pub fn emit_plugins_changed() {
     }
 }
 
+fn authorize_subscription(manifest: &PluginManifest, channel: &str) -> Result<()> {
+    let plugin_id = manifest.id.as_str();
+    let declared = manifest
+        .capabilities
+        .as_ref()
+        .map(|capabilities| capabilities.events.as_slice())
+        .unwrap_or_default();
+    if !event_declaration_allows(declared, channel) {
+        tracing::warn!(
+            plugin_id,
+            channel,
+            "bridge.on 超出 capabilities.events 授权"
+        );
+        bail!("bridge.on 插件 {plugin_id} 未在 capabilities.events 声明覆盖 {channel} 的命名空间");
+    }
+    // 公共投影由前端直接分发；这里只允许受控状态域，通配声明不代替读取权限。
+    let permission = match channel {
+        "state.session.meta" => "session.meta",
+        "state.workspace" => "workspace.read",
+        other if other.starts_with("state.") => bail!("未知只读状态域 {channel}"),
+        _ => return Ok(()),
+    };
+    if !manifest.has_permission(permission) {
+        bail!("bridge.on 插件 {plugin_id} 未声明权限 {permission}，无法订阅 {channel}");
+    }
+    Ok(())
+}
+
 /// 订阅宿主事件通道。
 ///
 /// channel 必须属于 [`EVENT_NAMESPACE_PREFIXES`] 登记的命名空间，且插件在
@@ -680,18 +709,10 @@ pub fn bridge_subscribe(plugin_id: &str, channel: &str) -> Result<()> {
     }
     let manifest = crate::registry::plugin_manifest(plugin_id)
         .ok_or_else(|| anyhow::anyhow!("bridge.on 插件 {plugin_id} 未加载"))?;
-    let declared = manifest
-        .capabilities
-        .as_ref()
-        .map(|capabilities| capabilities.events.as_slice())
-        .unwrap_or_default();
-    if !event_declaration_allows(declared, channel) {
-        tracing::warn!(
-            plugin_id,
-            channel,
-            "bridge.on 超出 capabilities.events 授权"
-        );
-        bail!("bridge.on 插件 {plugin_id} 未在 capabilities.events 声明覆盖 {channel} 的命名空间");
+    authorize_subscription(&manifest, channel)?;
+    // state.* 仅由窗口内 StateHub 推送，不登记后端订阅或重放工具调用。
+    if channel.starts_with("state.") {
+        return Ok(());
     }
 
     let mut subscriptions = event_subscriptions()
@@ -868,6 +889,31 @@ mod tests {
         assert!(!event_declaration_allows(&declared, "tool.started"));
 
         assert!(!event_declaration_allows(&[], "session.updated"));
+    }
+
+    #[test]
+    fn state_domains_require_both_declaration_and_exact_permission() {
+        let mut manifest: PluginManifest = serde_json::from_str(
+            r#"{"schema_version":2,"id":"demo","version":"1.0.0","permissions":[],
+                "capabilities":{"events":["state.*"]},
+                "ui":{"contributions":[{"slot":"global.command","id":"view","entry":"index.html"}]}}"#,
+        )
+        .unwrap();
+        manifest.validate().unwrap();
+        for (channel, permission) in [
+            ("state.session.meta", "session.meta"),
+            ("state.workspace", "workspace.read"),
+        ] {
+            assert!(authorize_subscription(&manifest, channel).is_err());
+            manifest.permissions.push(permission.into());
+            assert!(authorize_subscription(&manifest, channel).is_ok());
+        }
+        assert!(authorize_subscription(&manifest, "state.session.messages").is_err());
+        assert!(authorize_subscription(&manifest, "state.*").is_err());
+        manifest.capabilities = None;
+        assert!(authorize_subscription(&manifest, "state.session.meta").is_err());
+        assert!(authorize_subscription(&manifest, "state.workspace").is_err());
+        assert!(bridge_subscribe("missing", "state.session.meta").is_err());
     }
 
     #[test]

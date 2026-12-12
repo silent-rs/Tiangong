@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { api, type SandboxKind } from '../api/tauri';
 import { useResolvedTheme } from '../hooks/useTheme';
 import { PluginIframe } from './PluginIframe';
@@ -48,7 +48,7 @@ export function PluginSandbox({
   visible,
   message,
 }: PluginSandboxProps) {
-  const starsMeta = parseStarsPluginMeta(html);
+  const starsMeta = useMemo(() => parseStarsPluginMeta(html), [html]);
   if (starsMeta !== null && sandbox !== 'native' && sandbox !== 'webview') {
     return (
       <StarsSlotView
@@ -59,6 +59,7 @@ export function PluginSandbox({
         meta={starsMeta}
         className={className}
         sessionId={sessionId}
+        visible={visible}
       />
     );
   }

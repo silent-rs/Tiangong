@@ -207,6 +207,7 @@ export interface StarsSlotViewProps {
   meta: StarsPluginMeta;
   className?: string;
   sessionId?: string | null;
+  visible?: boolean;
 }
 
 /**
@@ -222,6 +223,7 @@ export function StarsSlotView({
   meta,
   className,
   sessionId,
+  visible = true,
 }: StarsSlotViewProps) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, '') || 'inst';
   const external = hasExternalStarsTarget(meta);
@@ -246,9 +248,14 @@ export function StarsSlotView({
   );
 
   useEffect(() => {
-    const { engine } = getTiangongStarsRuntime();
+    getTiangongStarsRuntime().hostState.setSlot(mountSpec.id, sessionId, visible);
+  }, [mountSpec, sessionId, visible]);
+
+  useEffect(() => {
+    const { engine, hostState } = getTiangongStarsRuntime();
     engine.mount(mountSpec);
     return () => {
+      hostState.removeSlot(mountSpec.id);
       engine.unmount(mountSpec.id);
     };
   }, [mountSpec]);

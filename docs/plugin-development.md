@@ -560,6 +560,43 @@ runtime?.registerCleanup(() => app.unmount());
 `registerCleanup` 不可省略。插件更新、禁用、卸载或 Slot 销毁时，宿主会调用登记的
 清理函数；事件订阅和定时器也应在 Vue 卸载阶段一并释放。
 
+### 繁星视图读取宿主状态（桌面主窗口）
+
+入口 HTML 含 `<meta name="stars-ui" content="1">` 的繁星视图，可以用 `on` 订阅只读 JSON 快照。普通插件可直接订阅公共频道，不用声明 `capabilities.events` 或额外权限，不发起 Rust IPC。只有受控频道需要在清单中同时声明频道和读取权限。
+
+| 频道 | 额外权限 | 首包与更新字段 |
+| --- | --- | --- |
+| `state.workbench` | 无 | `centralMode`、`theme`（`light` / `dark`） |
+| `state.session.runtime` | 无 | `isNewConversation`、`runPhase`、`isGenerating`（非空闲） |
+| `state.session.metrics` | 无 | `runPhase`、`active`、`tps`、`elapsedMs`；按 400ms 采样，空闲时分别为 `idle`、`false`、`0`、`null` |
+| `state.workspace.status` | 无 | `hasWorkspace`，不含路径、目录名或标识 |
+| `state.session.meta` | `session.meta` | `sessionId`（含新对话预留 ID，未就绪时为 `null`）、`isNewConversation`、`runPhase` |
+| `state.workspace` | `workspace.read` | `path`（会话目录，回退到工作区目录，缺失时为 `null`） |
+
+`runPhase` 为 `idle` / `executing` / `streaming`，根据宿主运行状态和流式消息标记派生。指标沿用宿主 `liveTpsTracker` 的采样口径，不等同于计费统计。工作区路径不会随会话元信息发送；正文、草稿、工具参数不在这些状态域内。
+
+例：仅显示运行阶段时，直接订阅 `state.session.runtime`，不需要改清单。若还要读取真实会话 ID，另在 `plugin.json` 合入以下受控频道配置（不要覆盖其他贡献或权限）：
+
+```json
+{
+  "permissions": ["session.meta"],
+  "capabilities": { "events": ["state.session.meta"] }
+}
+```
+
+```js
+// Shadow 入口；iframe 内使用 window.stars.on，在组件卸载时调用返回的 stop。
+const stop = bridge.on('state.session.runtime', raw => {
+  const { runPhase } = JSON.parse(raw);
+  pluginRoot.querySelector('[data-phase]').textContent = runPhase;
+});
+registerCleanup(stop);
+```
+
+- 全局视图跟随当前会话；绑定会话的 Slot（含投射到外部 DOM 的视图）仅在该会话活跃时接收其状态。工作台不受会话限制。隐藏期间停发，恢复时仅补发尚未收到的最新值。
+- 公共频道直接从本窗口 `StateHub` 读取。受控频道经 Rust `bridge_subscribe` 鉴权，插件集变更时暂停并复核，拒绝后停止。`state.*` 不登记后端推流，不通过 Sidecar 轮询。临时 A2UI 仍只开放 `state.workbench`。主动调用宿主能力的权限不变。
+- 此接口不向旧容器推流，不提供跨窗口同步、后台会话查询或共享写入。
+
 ### 实例资源与生命周期（`instance_resources`）
 
 App 实例若持有页面之外的后端资源（PTY、子进程、远程会话、webview 页面等），在
