@@ -1,15 +1,28 @@
 import {
-  bootstrapStars,
+  Stars,
+  type StarsHost,
+  type StarMount,
   type InteractionResponseEvent,
   type StarFault,
   type StarsEngine,
-  type StarsRuntime,
 } from 'stars-ui';
+import { createContext } from 'react';
+import { createStarsContributions } from './starsContributions';
 import { collectHostTokens } from '@/components/pluginHostContext';
 import { createTiangongBridgeAdapter } from './tiangongBridgeAdapter';
 import { createTiangongHostState } from './tiangongHostState';
 
-type TiangongRuntime = StarsRuntime & { hostState: ReturnType<typeof createTiangongHostState> };
+export type StarsWindow = 'main' | 'config' | 'popout';
+export interface TiangongRuntime {
+  host: StarsHost;
+  engine: StarsEngine;
+  hostState: ReturnType<typeof createTiangongHostState>;
+  mount(spec: StarMount, localAnchor?: HTMLElement): () => void;
+  dispose(): void;
+}
+
+// undefined 表示 Host 尚在启动；null 表示没有 Host，使用旧容器。
+export const StarsRuntimeContext = createContext<TiangongRuntime | null | undefined>(null);
 
 /**
  * 根部集中维护的语义目标映射表（无需在 MainApp / StatusPanel / MessageInput 中埋 `<star-anchor>`）。
@@ -34,9 +47,9 @@ export const TIANGONG_PROTECTED_SELECTORS = [
 ] as const;
 
 export interface TiangongStarsDebugHandle {
-  runtime: StarsRuntime;
+  runtime: TiangongRuntime;
   engine: StarsEngine;
-  inspect: () => ReturnType<StarsEngine['inspect']>;
+  inspect: () => ReturnType<StarsHost['inspect']>;
   setSafeMode: (enabled: boolean) => void;
   listInteractions: () => InteractionResponseEvent[];
 }
@@ -47,7 +60,6 @@ declare global {
   }
 }
 
-let singletonRuntime: TiangongRuntime | null = null;
 const interactionLog: InteractionResponseEvent[] = [];
 const interactionListeners = new Set<() => void>();
 
@@ -61,9 +73,9 @@ export function subscribeInteractionLog(listener: () => void): () => void {
 }
 
 /** 温和向当前可见的聊天输入框插入文本（排除繁星内部兜底输入框，兼容 React 受控 textarea）。 */
-export function insertTextIntoComposer(text: string): boolean {
+export function insertTextIntoComposer(text: string, root: ParentNode = document): boolean {
   if (typeof document === 'undefined' || !text) return false;
-  const textarea = [...document.querySelectorAll<HTMLTextAreaElement>('main textarea')].find(
+  const textarea = [...root.querySelectorAll<HTMLTextAreaElement>('main textarea')].find(
     (el) => !el.closest('[data-stars-internal], star-mount-proxy'),
   );
   if (!textarea) return false;
@@ -96,23 +108,32 @@ export function toggleTiangongTheme(): 'light' | 'dark' {
   return next;
 }
 
-/**
- * 获取天工全局唯一繁星运行时（懒初始化，零业务组件侵入）。
- */
-export function getTiangongStarsRuntime(): TiangongRuntime {
-  if (singletonRuntime) return singletonRuntime;
-
-  const hostState = createTiangongHostState();
-  const stars = bootstrapStars({
+/** 仅在已连接的窗口根上附着，不创建全局默认引擎。 */
+export async function attachTiangongStars(
+  root: HTMLElement,
+  role: StarsWindow,
+  signal?: AbortSignal,
+): Promise<TiangongRuntime> {
+  const contributions = createStarsContributions();
+  const localSlots = new WeakMap<HTMLElement, string>();
+  const hostState = createTiangongHostState(contributions.pluginId);
+  const host = await Stars.attach(root, {
+    name: `tiangong-${role}`,
+    signal,
     rootAnchor: 'app.root',
-    targetAliases: TIANGONG_TARGET_ALIASES,
+    targetAliases: role === 'main' ? TIANGONG_TARGET_ALIASES : {},
     protectedSelectors: TIANGONG_PROTECTED_SELECTORS,
+    // 只认 React 交给宿主的实际节点，HTML Meta、同名锚点和 DOM 属性不能自行授权。
+    protectedSlotMountId(element) {
+      if (element.closest('[data-star-protected], [role="alertdialog"]')) return undefined;
+      return localSlots.get(element);
+    },
     getTheme: () =>
       typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
         ? 'dark'
         : 'light',
     collectTokens: () => (typeof document !== 'undefined' ? collectHostTokens() : {}),
-    bridge: { ...createTiangongBridgeAdapter(), subscribeState: hostState.subscribeState },
+    bridge: createTiangongBridgeAdapter(hostState, contributions.pluginId),
     onInteraction: (event: InteractionResponseEvent) => {
       interactionLog.unshift(event);
       if (interactionLog.length > 30) interactionLog.pop();
@@ -132,7 +153,7 @@ export function getTiangongStarsRuntime(): TiangongRuntime {
               : typeof (event.data as { text?: unknown }).text === 'string'
                 ? String((event.data as { text: string }).text)
                 : JSON.stringify(event.data);
-        insertTextIntoComposer(text);
+        if (role === 'main') insertTextIntoComposer(text, root);
       }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('tiangong:stars-interaction', { detail: event }));
@@ -143,16 +164,54 @@ export function getTiangongStarsRuntime(): TiangongRuntime {
     },
   });
 
-  hostState.attach(stars.engine);
+  if (host.disposed || signal?.aborted) throw new Error('attach-aborted');
+  let disposed = false;
   const runtime: TiangongRuntime = {
-    ...stars,
+    host,
+    engine: host.engine,
     hostState,
+    mount(spec, localAnchor) {
+      if (!localAnchor) return contributions.mount(host, spec);
+      localSlots.set(localAnchor, spec.id);
+      try {
+        const release = contributions.mount(host, spec);
+        return () => {
+          localSlots.delete(localAnchor);
+          release();
+        };
+      } catch (error) {
+        localSlots.delete(localAnchor);
+        throw error;
+      }
+    },
     dispose() {
+      if (disposed) return;
+      disposed = true;
+      signal?.removeEventListener('abort', runtime.dispose);
       hostState.dispose();
-      stars.dispose();
+      host.dispose();
+      contributions.clear();
+      if (window.__TIANGONG_STARS__?.runtime === runtime) delete window.__TIANGONG_STARS__;
     },
   };
+  try {
+    hostState.attach(host.engine);
+    registerCommands(runtime, root, role);
+    signal?.addEventListener('abort', runtime.dispose, { once: true });
+    window.__TIANGONG_STARS__ = {
+      runtime, engine: host.engine,
+      inspect: () => host.inspect(),
+      setSafeMode: enabled => host.engine.setSafeMode(enabled),
+      listInteractions: getInteractionLog,
+    };
+    return runtime;
+  } catch (error) {
+    runtime.dispose();
+    throw error;
+  }
+}
 
+function registerCommands(runtime: TiangongRuntime, root: HTMLElement, role: StarsWindow) {
   // 注册首批宿主工作台命令（供繁星插件经 CommandBus 1 对 1 安全调用）
   runtime.engine.commands.registerHost(
     'host.theme.toggle',
@@ -161,7 +220,11 @@ export function getTiangongStarsRuntime(): TiangongRuntime {
   );
   runtime.engine.commands.registerHost(
     'host.stars.inspect',
-    () => runtime.engine.inspect(),
+    () => {
+      // 诊断命令对普通插件开放，其他 Slot 的 scopeId 可能是真实会话 ID。
+      const snapshot = runtime.host.inspect();
+      return { ...snapshot, liveAnchors: snapshot.liveAnchors.map(({ anchor }) => ({ anchor })) };
+    },
     { title: '读取繁星诊断快照', description: '返回在线插件、挂载、命令与故障列表' },
   );
   runtime.engine.commands.registerHost(
@@ -185,7 +248,7 @@ export function getTiangongStarsRuntime(): TiangongRuntime {
           : args && typeof args === 'object' && typeof (args as { text?: unknown }).text === 'string'
             ? (args as { text: string }).text
             : '';
-      return { inserted: insertTextIntoComposer(text) };
+      return { inserted: role === 'main' && insertTextIntoComposer(text, root) };
     },
     { title: '写入聊天草稿', description: '向当前会话输入框追加文本内容' },
   );
@@ -219,30 +282,17 @@ export function getTiangongStarsRuntime(): TiangongRuntime {
     { title: '显示宿主通知', description: '以天工原生 Toast 提示成功、警告或错误信息' },
   );
 
-  singletonRuntime = runtime;
+}
 
-  if (typeof window !== 'undefined') {
-    window.__TIANGONG_STARS__ = {
-      runtime,
-      engine: runtime.engine,
-      inspect: () => runtime.engine.inspect(),
-      setSafeMode: (enabled: boolean) => runtime.engine.setSafeMode(enabled),
-      listInteractions: getInteractionLog,
-    };
-  }
-
+/** 只读诊断：绝不在渲染或查询期间隐式启动。 */
+export function getTiangongStarsRuntime(): TiangongRuntime {
+  const runtime = window.__TIANGONG_STARS__?.runtime;
+  if (!runtime || runtime.host.disposed) throw new Error('Stars Host 尚未就绪');
   return runtime;
 }
 
-/** 测试辅助：销毁单例并重置，保证跨用例完全隔离。 */
 export function resetTiangongStarsRuntimeForTests(): void {
-  if (singletonRuntime) {
-    singletonRuntime.dispose();
-    singletonRuntime = null;
-  }
+  window.__TIANGONG_STARS__?.runtime.dispose();
   interactionLog.length = 0;
   interactionListeners.clear();
-  if (typeof window !== 'undefined') {
-    delete window.__TIANGONG_STARS__;
-  }
 }

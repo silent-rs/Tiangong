@@ -1,8 +1,10 @@
-import { useEffect, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from 'react';
 import { api } from '@/api/tauri';
 import { useOptionalToast } from '@/components/Toast';
 import { useResolvedTheme } from '@/hooks/useTheme';
-import { getTiangongStarsRuntime } from './tiangongStars';
+import {
+  attachTiangongStars, StarsRuntimeContext, type StarsWindow, type TiangongRuntime,
+} from './tiangongStars';
 import {
   buildStarsMountSpec,
   hasExternalStarsTarget,
@@ -32,28 +34,32 @@ declare global {
   }
 }
 
-/**
- * 轻量主题同步钩子：供独立插件弹窗（PluginPopout）等副窗口使用，保持主题一致。
- */
-export function useTiangongStarsThemeSync() {
+/** 在 React 提交后附着，子树不等待异步启动，也不因 Host 就绪而重建。 */
+export function TiangongStarsRoot({ children, role = 'main' }: { children?: ReactNode; role?: StarsWindow }) {
+  const anchor = useRef<HTMLElement>(null);
+  const [runtime, setRuntime] = useState<TiangongRuntime | null>();
+  const [safeMode, setSafeMode] = useState(false);
   const theme = useResolvedTheme();
+
   useEffect(() => {
-    const { engine } = getTiangongStarsRuntime();
-    engine.setTheme(theme);
-  }, [theme]);
-}
+    const root = anchor.current;
+    if (!root) return;
+    const session = new AbortController();
+    void attachTiangongStars(root, role, session.signal).then(next => {
+      if (session.signal.aborted) next.dispose();
+      else setRuntime(next);
+    }).catch(error => {
+      if (session.signal.aborted) return;
+      console.warn('[tiangong:stars] 附着失败，保留原生界面', error);
+      setRuntime(null);
+    });
+    return () => session.abort();
+  }, [role]);
 
-/**
- * 天工根部繁星（Stars）单一接入层（仅挂在 App.tsx 根部，业务组件零 `<star-anchor>` 埋点）：
- * 1. 将天工现有 React 界面包裹在 `<star-anchor name="app.root">` 中作为默认兜底层（绞杀者模式）；
- * 2. 同步宿主主题与 Token 至繁星引擎，并桥接后端 Tauri `plugins_changed` 事件至全局热刷新；
- * 3. 绑定安全模式快捷键（`Cmd/Ctrl+Shift+Alt+R`），开启时在受保护安全区内显示一键恢复横幅。
- */
-export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
-  useTiangongStarsThemeSync();
+  useEffect(() => {
+    if (runtime && !runtime.host.disposed) runtime.engine.setTheme(theme);
+  }, [runtime, theme]);
 
-  const runtime = getTiangongStarsRuntime();
-  const [safeMode, setSafeMode] = useState(() => runtime.engine.isSafeMode());
   const toast = useOptionalToast();
 
   useEffect(() => {
@@ -77,19 +83,20 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
   }, [toast]);
 
   useEffect(() => {
-    const { engine } = getTiangongStarsRuntime();
+    if (!runtime || runtime.host.disposed) return;
+    const { engine } = runtime;
     setSafeMode(engine.isSafeMode());
     const stopEngine = engine.subscribe(() => setSafeMode(engine.isSafeMode()));
 
     // 统一桥接 Tauri 后端 plugins_changed → 前端全量热刷新事件
     let disposed = false;
     let stopPluginsChanged: (() => void) | null = null;
-    const mountedGlobalIds = new Set<string>();
+    const mounted = new Map<string, { html: string; sandbox: string; title: string; release: () => void }>();
     let syncQueue = Promise.resolve();
 
     const syncGlobalStarsPlugins = () => {
       if (
-        typeof api.listSlotContributions !== 'function' ||
+        role !== 'main' || typeof api.listSlotContributions !== 'function' ||
         typeof api.pluginOpenEntry !== 'function'
       ) {
         return;
@@ -109,8 +116,12 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
                 const meta = parseStarsPluginMeta(html);
                 if (!meta || !hasExternalStarsTarget(meta)) return null;
                 const mountId = `global:${item.plugin_id}:${item.contribution_id}`;
-                desiredIds.add(mountId);
-                return buildStarsMountSpec({
+                const existing = mounted.get(mountId);
+                if (existing && existing.html === html && existing.sandbox === item.sandbox && existing.title === item.title) {
+                  desiredIds.add(mountId);
+                  return null;
+                }
+                const spec = buildStarsMountSpec({
                   mountId,
                   pluginId: item.plugin_id,
                   contributionId: item.contribution_id,
@@ -121,6 +132,7 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
                   defaultAutoSize: 'both',
                   title: item.title,
                 });
+                return { spec, html, sandbox: item.sandbox, title: item.title };
               } catch (error) {
                 console.warn(
                   `[tiangong:stars] 加载全局繁星插件 ${item.plugin_id}:${item.contribution_id} 失败`,
@@ -133,16 +145,20 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
 
           if (disposed) return;
 
-          for (const oldId of [...mountedGlobalIds]) {
-            if (!desiredIds.has(oldId)) {
-              engine.unmount(oldId);
-              mountedGlobalIds.delete(oldId);
+          for (const [id, entry] of mounted) {
+            if (!desiredIds.has(id)) {
+              entry.release();
+              mounted.delete(id);
             }
           }
-          for (const spec of mounts) {
-            if (!spec) continue;
-            engine.mount(spec);
-            mountedGlobalIds.add(spec.id);
+          for (const entry of mounts) {
+            if (!entry) continue;
+            const { spec, ...meta } = entry;
+            try {
+              mounted.set(spec.id, { ...meta, release: runtime.mount(spec) });
+            } catch (error) {
+              console.warn(`[tiangong:stars] 无法挂载 ${spec.id}`, error);
+            }
           }
         })
         .catch((error) => {
@@ -156,7 +172,7 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
     const onPluginChanged = () => syncGlobalStarsPlugins();
     window.addEventListener('tiangong:plugin-changed', onPluginChanged);
 
-    if (typeof api.onPluginsChanged === 'function') {
+    if (role !== 'config' && typeof api.onPluginsChanged === 'function') {
       void Promise.resolve(
         api.onPluginsChanged(() => {
           if (disposed) return;
@@ -186,22 +202,22 @@ export function TiangongStarsRoot({ children }: { children?: ReactNode }) {
       stopPluginsChanged?.();
       window.removeEventListener('tiangong:plugin-changed', onPluginChanged);
       window.removeEventListener('keydown', onKeyDown);
-      for (const id of [...mountedGlobalIds]) {
-        engine.unmount(id);
-      }
-      mountedGlobalIds.clear();
+      for (const entry of mounted.values()) entry.release();
+      mounted.clear();
     };
-  }, []);
+  }, [runtime, role]);
 
   return (
     <>
       {/* 天工现有 React 界面直接作为繁星根锚点 app.root 的默认兜底层（Strangler Fig 模式） */}
-      <star-anchor name="app.root" style={{ display: 'contents' }}>
-        {children}
-      </star-anchor>
+      <StarsRuntimeContext.Provider value={runtime}>
+        <star-anchor ref={anchor} name="app.root" style={{ display: 'contents' }}>
+          {children}
+        </star-anchor>
+      </StarsRuntimeContext.Provider>
 
       {/* 安全模式逃生横幅（受保护安全区，绝不可被插件隐藏或篡改） */}
-      {safeMode && (
+      {runtime && safeMode && (
         <div
           data-star-protected="true"
           role="status"

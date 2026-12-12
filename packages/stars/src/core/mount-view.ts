@@ -26,6 +26,10 @@ export function mountView(
   container.dataset.starInstance = identity.instanceId;
   const trust = mount.trust ?? 'sandboxed';
   const scopeId = initialContext.scopeId ?? mount.scopeId;
+  const project = (ctx: AnchorContext) => mount.getContextData
+    ? { ...ctx, scopeId, data: mount.getContextData() }
+    : ctx;
+  initialContext = project(initialContext);
   let disposed = false;
   const onFault = (code: StarFaultCode, message: string) => {
     // 初始化失败时等调用方登记句柄再回退，避免重入后留下孤儿实例。
@@ -70,7 +74,7 @@ export function mountView(
     };
   }
   return {
-    updateContext: next => view.updateContext(next),
+    updateContext: next => view.updateContext(project(next)),
     setVisible: visible => view.setVisible(visible),
     dispose() {
       if (disposed) return;

@@ -99,6 +99,7 @@ export class StarsEngine {
   private readonly protectedAnchors: Set<string>;
   private readonly targetAliases = new Map<string, string>();
   private readonly protectedSelectors = new Set<string>();
+  private readonly protectedSlotMountId?: StarsEngineOptions['protectedSlotMountId'];
   private readonly targetRootFn?: () => ParentNode | null;
   private readonly circuitBreakerThreshold: number;
   private readonly ephemeralPolicy: EphemeralPolicy;
@@ -150,6 +151,7 @@ export class StarsEngine {
       if (sel.trim()) this.protectedSelectors.add(sel.trim());
     }
     this.targetRootFn = options.targetRoot;
+    this.protectedSlotMountId = options.protectedSlotMountId;
     this.circuitBreakerThreshold = Math.max(1, options.circuitBreakerThreshold ?? 3);
     this.ephemeralPolicy = {
       allowedMethods: options.ephemeralPolicy?.allowedMethods ?? DEFAULT_EPHEMERAL_POLICY.allowedMethods,
@@ -614,7 +616,7 @@ export class StarsEngine {
 
   // ── 锚点解析与优先级回退栈 ──
 
-  resolveAnchor(anchor: string, ctx: AnchorContext): ResolvedAnchorPlan {
+  resolveAnchor(anchor: string, ctx: AnchorContext, element?: HTMLElement): ResolvedAnchorPlan {
     const empty: ResolvedAnchorPlan = {
       inserts: { before: [], after: [], prepend: [], append: [] },
       layers: { backdrop: [], overlay: [] },
@@ -626,9 +628,15 @@ export class StarsEngine {
       return empty;
     }
 
+    let delegatedId: string | undefined;
+    if (element && this.hostId && this.getProtectedSelectors().some(sel => element.closest(sel))) {
+      delegatedId = this.protectedSlotMountId?.(element);
+      if (!delegatedId) return empty;
+    }
     const candidates: MountRecord[] = [];
     for (const record of this.mounts.values()) {
       const { mount } = record;
+      if (delegatedId && mount.id !== delegatedId) continue;
       if (mount.anchor !== anchor || mount.selector?.trim()) continue;
       if (mount.op === 'style' || mount.op === 'popover') continue;
       if (mount.scopeId !== undefined && mount.scopeId !== ctx.scopeId) continue;

@@ -5,7 +5,7 @@ import type { BridgeCallContext } from 'stars-ui';
 import { useStore } from '@/store/useStore';
 import { liveTpsTracker } from '@/utils/tps';
 import { PluginSandbox } from '@/components/PluginSandbox';
-import { getTiangongStarsRuntime, resetTiangongStarsRuntimeForTests } from '@/plugin-host/tiangongStars';
+import { attachTiangongStars, getTiangongStarsRuntime, resetTiangongStarsRuntimeForTests, StarsRuntimeContext } from '@/plugin-host/tiangongStars';
 
 const authorize = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('@/api/tauri', () => ({ api: { bridgeSubscribe: authorize } }));
@@ -18,12 +18,17 @@ function receive() {
   return { messages, handle: (raw: string) => { messages.push(JSON.parse(raw)); } };
 }
 
-beforeEach(() => {
+let hostRoot: HTMLElement;
+beforeEach(async () => {
+  hostRoot = document.createElement('div');
+  document.body.appendChild(hostRoot);
+  await attachTiangongStars(hostRoot, 'main');
   authorize.mockReset().mockResolvedValue(undefined);
   useStore.setState({ activeSessionId: 'a', isNewConversation: false, sessionCwd: '/a', runStatus: 'idle' });
 });
 afterEach(() => {
   resetTiangongStarsRuntimeForTests();
+  hostRoot.remove();
   useStore.setState(initial, true);
   liveTpsTracker.reset('a');
   vi.restoreAllMocks();
@@ -168,14 +173,14 @@ describe('天工 Host 只读状态', () => {
   it('真实 Shadow Slot 投射到外部目标，隐藏再显示不重建，卸载释放订阅', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     const el = document.createElement('div');
-    document.body.appendChild(el);
+    hostRoot.appendChild(el);
     const root = createRoot(el);
     const { engine } = getTiangongStarsRuntime();
     const html = `<meta name="stars-ui" data-stars-selector="#host-data-test" data-stars-position="append">
       <span></span><script>bridge.on('state.workspace', raw => { pluginRoot.querySelector('span').textContent = JSON.parse(raw).path; });</script>`;
     const render = (visible: boolean) => act(async () => {
-      root.render(<><div id="host-data-test" /><PluginSandbox sandbox="shadow" html={html}
-        sessionId="a" visible={visible} pluginId="demo" contributionId="test" /></>);
+      root.render(<StarsRuntimeContext.Provider value={getTiangongStarsRuntime()}><div id="host-data-test" /><PluginSandbox sandbox="shadow" html={html}
+        sessionId="a" visible={visible} pluginId="demo" contributionId="test" /></StarsRuntimeContext.Provider>);
     });
     try {
       await render(false);

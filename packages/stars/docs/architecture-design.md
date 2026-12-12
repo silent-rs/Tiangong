@@ -208,8 +208,8 @@ P0 只加载站点与插件，`state.order.visibleCount` 由宿主主动提供�
 ### 天工作为宿主案例，不是核心依赖
 
 - 沿用 [V3 设计](../../../docs/plugin-system-v3-design.md) 与 [天工开发契约](../../../docs/plugin-development.md)。[Host 数据层](../../../frontend/src/plugin-host/tiangongHostState.ts) 已提供四个公共域 `state.workbench`、`state.session.runtime`、`state.session.metrics`、`state.workspace.status`；真实 ID 与路径分别保留在 `state.session.meta`、`state.workspace`，临时 A2UI 仅允许工作台域。
-- 保留 `bootstrapStars`、`engine.use()`、`star-anchor`、现有 Guest API、`global.command` 和 HTML Meta 接入。先用新 Host 在独立示例中验收，再通过适配器渐进迁移。没有声明繁星入口的旧插件继续使用原容器，不要求一次性迁移。
-- 待验证缺口：[资源桥](../../../frontend/src/plugin-host/tiangongBridgeAdapter.ts) 当前将 `mountId` 传给需要贡献 ID 的资源接口；[ShadowHost](../src/sandbox/shadow-host.ts) 的 `registerBeforeClose` 尚未接入真实业务关闭流程。迁移前按真实贡献和业务实例绑定资源，关闭前钩子只保存状态；由宿主发出幂等的 `instanceClosed` 释放实例资源。原生 WebView 和 Sidecar 不移入 Runtime。
+- 天工的[窗口适配器](../../../frontend/src/plugin-host/tiangongStars.ts)在 React 提交后调用 `Stars.attach`，主窗、配置页和插件弹窗各自管理生命周期。沿用 Tauri 发现、HTML Meta 和 Guest API，仅主窗加载 `global.command` 全局贡献。[贡献登记](../../../frontend/src/plugin-host/starsContributions.ts)按插件安装，按视图挂载和回收。无 Meta 的旧视图继续使用原容器，其他宿主仍可使用 `bootstrapStars`。
+- [资源桥](../../../frontend/src/plugin-host/tiangongBridgeAdapter.ts)按真实贡献和业务标签读取入口资源，不使用渲染实例 ID。[ShadowHost](../src/sandbox/shadow-host.ts)通过宿主传入的 `registerBeforeClose` 登记保存钩子，销毁视图时注销；实例资源仍由宿主通过幂等的 `instanceClosed` 释放。原生 WebView 和 Sidecar 不移入 Runtime。
 
 ## 7. 接入、交付与管理工具
 
