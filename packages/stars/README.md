@@ -8,6 +8,8 @@
 
 基于原生浏览器标准（Custom Elements `<star-anchor>`、Shadow `<slot>`、`MessageChannel`/`MessagePort`、`ResizeObserver`、离线 CSP），可在 React、Vue、Svelte 或原生 HTML 应用中无损接管任意区域，并支持 LLM 实时生成交互界面、跨沙箱双向命令调用与秒级故障回退。
 
+[面向新建及存量 Web 系统的架构设计方案](./docs/architecture-design.md)（评审稿）：独立接入、多宿主隔离、站点配置、CLI、网关与可视化管理的规划。当前可用接口见下方示例。
+
 ## 核心特性
 
 - **原生锚点 `<star-anchor>`**：宿主默认子树保留在 Light DOM `<slot>`，触发 `replace` 仅隐藏默认槽，零框架侵入且支持插件内部递归声明子锚点。
