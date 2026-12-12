@@ -39,6 +39,15 @@ if (fs.existsSync(localBin)) {
   process.exit(1);
 }
 
+if (tool === 'vite' && args.includes('--config')) {
+  const index = args.indexOf('--config') + 1;
+  args[index] = path.resolve(starsRoot, args[index]);
+}
+if (tool === 'tsc' && args.includes('-p')) {
+  const index = args.indexOf('-p') + 1;
+  args[index] = path.resolve(starsRoot, args[index]);
+}
+
 const child = spawn(binPath, args, {
   cwd,
   stdio: 'inherit',

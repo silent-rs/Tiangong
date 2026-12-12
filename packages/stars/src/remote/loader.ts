@@ -526,6 +526,21 @@ function validateManifest(raw: unknown): RemotePluginManifest {
     if (typeof m.anchor !== 'string' || !isValidAnchorId(m.anchor)) {
       throw new Error(`mounts[${i}].anchor "${String(m.anchor)}" 格式非法`);
     }
+    for (const field of ['id', 'entry', 'url', 'js', 'css', 'integrity', 'jsIntegrity', 'cssIntegrity']) {
+      const value = m[field];
+      if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+        throw new Error(`mounts[${i}].${field} 必须是非空字符串`);
+      }
+    }
+    if (m.op !== 'style' && [m.entry, m.js, m.url].filter(Boolean).length > 1) {
+      throw new Error(`mounts[${i}] 只能指定一个 entry / js / url`);
+    }
+    if (m.position !== undefined && !['before', 'after', 'prepend', 'append'].includes(String(m.position))) {
+      throw new Error(`mounts[${i}].position 非法`);
+    }
+    if (m.layer !== undefined && m.layer !== 'overlay' && m.layer !== 'backdrop') {
+      throw new Error(`mounts[${i}].layer 非法`);
+    }
     if (typeof m.op !== 'string' || !validOps.has(m.op)) {
       throw new Error(`mounts[${i}].op "${String(m.op)}" 不被支持`);
     }

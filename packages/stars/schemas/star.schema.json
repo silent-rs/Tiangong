@@ -1,0 +1,52 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stars Remote Plugin Manifest v1",
+  "type": "object",
+  "required": ["schemaVersion", "id", "version", "mounts"],
+  "definitions": {
+    "text": { "type": "string", "pattern": "\\S" },
+    "permissions": { "type": "array", "items": { "$ref": "#/definitions/text" } },
+    "digest": { "type": "string", "pattern": "^sha256-[A-Za-z0-9+/]{43}=( sha256-[A-Za-z0-9+/]{43}=)*$" }
+  },
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+    "name": { "type": "string" },
+    "version": { "$ref": "#/definitions/text" },
+    "description": { "type": "string" },
+    "permissions": {
+      "type": "object",
+      "properties": {
+        "commands": { "$ref": "#/definitions/permissions" },
+        "events": { "$ref": "#/definitions/permissions" },
+        "stateDomains": { "$ref": "#/definitions/permissions" },
+        "remoteUrls": { "$ref": "#/definitions/permissions" }
+      }
+    },
+    "mounts": {
+      "type": "array", "minItems": 1, "maxItems": 32,
+      "items": {
+        "type": "object", "required": ["anchor", "op"],
+        "properties": {
+          "id": { "$ref": "#/definitions/text" },
+          "anchor": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$" },
+          "op": { "enum": ["insert", "replace", "layer", "popover", "style"] },
+          "position": { "enum": ["before", "after", "prepend", "append"] },
+          "layer": { "enum": ["backdrop", "overlay"] },
+          "autoSize": { "enum": ["none", "both", "height"] },
+          "pointerEvents": { "enum": ["none", "auto"] },
+          "order": { "type": "number" }, "priority": { "type": "number" },
+          "when": { "type": "object" }, "cssTokens": { "type": "object" },
+          "entry": { "$ref": "#/definitions/text" }, "js": { "$ref": "#/definitions/text" },
+          "css": { "$ref": "#/definitions/text" }, "url": { "$ref": "#/definitions/text" },
+          "integrity": { "$ref": "#/definitions/digest" },
+          "jsIntegrity": { "$ref": "#/definitions/digest" },
+          "cssIntegrity": { "$ref": "#/definitions/digest" }
+        },
+        "if": { "properties": { "op": { "const": "style" } } },
+        "then": { "anyOf": [{ "required": ["entry"] }, { "required": ["cssTokens"] }] },
+        "else": { "oneOf": [{ "required": ["entry"] }, { "required": ["js"] }, { "required": ["url"] }] }
+      }
+    }
+  }
+}

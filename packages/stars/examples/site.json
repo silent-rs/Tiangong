@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "orders-site",
+  "version": "1.0.0",
+  "host": { "mode": "attach", "root": "#app" },
+  "targets": { "app.tools": { "selector": "header", "match": "one" } },
+  "plugins": [{ "id": "clock", "source": "./clock/star.json" }]
+}

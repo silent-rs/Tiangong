@@ -44,6 +44,7 @@ interface AppliedStyleEntry {
 }
 
 export interface StyleManagerOptions {
+  scopeKey?: string;
   anchorAttribute: string;
   rootAnchor: string;
   allowedThemeTokens?: readonly string[];
@@ -219,10 +220,21 @@ export class StyleManager {
       styleEl = document.createElement('style');
       styleEl.setAttribute('data-star-style', mountId);
       styleEl.setAttribute('data-star-owner', entry.mount.ownerId);
+      if (this.options.scopeKey && typeof CSSScopeRule === 'undefined') {
+        styleEl.type = 'text/plain'; // 不支持 @scope 时保留诊断内容，不把规则降级为全局 CSS
+      }
       document.head.appendChild(styleEl);
       this.styleElements.set(mountId, styleEl);
     }
-    styleEl.textContent = entry.validatedCss;
+    const key = this.options.scopeKey;
+    // 不支持 @scope 的浏览器忽略该块，不能降级为注入全局规则。
+    styleEl.textContent = key
+      ? `@scope ([data-stars-root="${key}"]) to (stars-host, [data-stars-root]) {\n${entry.validatedCss}\n}`
+      : entry.validatedCss;
+  }
+
+  refreshTheme(): void {
+    if (this.options.scopeKey && this.tokenStyleEl) this.rebuildTokenStylesheet();
   }
 
   private rebuildTokenStylesheet(): void {
@@ -277,7 +289,19 @@ export class StyleManager {
       this.tokenStyleEl.setAttribute('data-star-tokens', 'true');
       document.head.appendChild(this.tokenStyleEl);
     }
-    this.tokenStyleEl.textContent = lines.join('\n');
+    const key = this.options.scopeKey;
+    if (key) {
+      const root = `[data-stars-root="${key}"]`;
+      const vars = this.options.getTheme() === 'dark' ? darkVars : rootVars;
+      const declarations = [...vars].map(([k, v]) => `--${k}: ${v};`).join(' ');
+      // CSS custom properties inherit even across @scope boundaries. Reset only our
+      // overrides at child boundaries; a child's own rules have higher specificity.
+      const reset = [...vars.keys()].map(k => `--${k}: initial;`).join(' ');
+      this.tokenStyleEl.textContent = `${root},[data-stars-portal="${key}"] { ${declarations} }\n` +
+        `:where(${root} stars-host, ${root} [data-stars-root]) { ${reset} }`;
+    } else {
+      this.tokenStyleEl.textContent = lines.join('\n');
+    }
     this.options.onTokensChanged?.();
   }
 }

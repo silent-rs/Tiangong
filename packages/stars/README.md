@@ -10,6 +10,34 @@
 
 [面向新建及存量 Web 系统的架构设计方案](./docs/architecture-design.md)（评审稿）：独立接入、多宿主隔离、站点配置、CLI、网关与可视化管理的规划。当前可用接口见下方示例。
 
+## 给已有页面接入繁星（P0）
+
+在仓库中安装 `frontend` 的开发依赖后，进入 `packages/stars` 运行 `yarn build:runtime`。在本目录运行 `python3 -m http.server 15227 --bind 127.0.0.1 --directory dist`，打开 `/examples/` 和 `/examples/standalone.html`。两页共用一份[时钟清单](examples/clock/star.json)。生产请使用 HTTPS，开发可使用 localhost，摘要校验依赖 Web Crypto。
+
+```html
+<!-- 将 dist/ 部署在 /_stars/，页面已有唯一的 #app 及其中一个 header。 -->
+<script defer src="/_stars/stars.js" data-stars-root="#app"
+        data-stars-profile="/_stars/examples/site.json"></script>
+```
+
+脚本按元素认领入口，状态写入 `data-stars-status`。`stars:ready` 的 `detail` 是 Host，`stars:error` 携带错误。动态增加入口后可调用 `window.Stars.start()`。单脚本还会注册 `<stars-host name="orders" profile="/orders.json">`，就绪后通过容器 `.host` 访问。不要在同一文档混用多份运行时。
+
+```js
+// 手动接入时改用 ESM，保留 dist 中的依赖分块；需要容器时显式调用 defineStarsHost()。
+import { Stars } from '/_stars/stars.esm.js';
+const host = await Stars.attach('#app', { profile: '/_stars/examples/site.json', rediscover: true });
+console.log(host.inspect());
+host.disable('clock');
+host.enable('clock');
+// 销毁原系统或主动退出增强时：host.dispose();
+```
+
+- `attach` 接受当前文档中的元素或唯一选择器。等待根默认 5 秒，可传 `timeoutMs` 和 `signal`。重复附着时配置须一致。根移除默认销毁，选择器入口可显式选择 `rediscover` 或 `data-stars-rediscover`。嵌套时最近 Host 优先；逻辑作用域不是安全沙箱。
+- [Profile v1](schemas/profile.schema.json) 声明目标、插件和路由。`match: one` 有歧义时暂停，见 `inspect().ambiguousTargets`；默认 `all`。路由按 pathname 分段匹配，支持 `:id`，监听 `popstate` / `hashchange`；SPA 通过 `subscribeRoute(notify)` 返回清理函数，或在导航后调用 `host.refresh()`。不改写 History。
+- `host.install(plugin)` 注册内置插件，或在 `builtins` 提供定义并由 Profile 按 ID 引用。站点可按 `plugins[].overrides[挂载ID]` 覆盖 `anchor` 和 `order`。Host 内挂载 ID 须唯一。`updateProfile()` 先校验和加载，失败保留原计划；切换时会重建配置管理的插件。禁用只停止激活，不保证不预取资源。
+- Profile URL 限同源，`source` 相对 Profile，资源相对 [star.json](schemas/star.schema.json)。跨源清单需 `remote.allowedOrigins` 及 `integrity`，静态资源也须带摘要；托管 iframe 另需 `remoteIframePolicy`。同源生产资源建议启用 `remote.requireIntegrity`。默认网络请求不携带凭据或跟随重定向。局部样式依赖 CSS `@scope`，不支持时停用，不降级为全局样式。
+- `dist/stars.js` 与 `stars.min.js` 是同一压缩脚本。ESM、Guest、React/Vue 适配器和声明文件分别见 `dist/*.esm.js`、`dist/adapters/`、`dist/types/`。P0 不包含网关、CLI、Studio 或自动采集 DOM 的 Provider。
+
 ## 核心特性
 
 - **原生锚点 `<star-anchor>`**：宿主默认子树保留在 Light DOM `<slot>`，触发 `replace` 仅隐藏默认槽，零框架侵入且支持插件内部递归声明子锚点。

@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "clock-site",
+  "version": "1.0.0",
+  "host": { "mode": "standalone" },
+  "plugins": [{ "id": "clock", "source": "./clock/star.json" }]
+}
