@@ -1,0 +1,74 @@
+<p align="center">
+  <img src="./assets/stars-icon-128.png" alt="繁星 Stars 图标" width="96" height="96" />
+</p>
+
+# 繁星（Stars）
+
+零运行时依赖、框架无关的纯前端动态 UI 插件与 Generative A2UI 渲染引擎。
+
+基于原生浏览器标准（Custom Elements `<star-anchor>`、Shadow `<slot>`、`MessageChannel`/`MessagePort`、`ResizeObserver`、离线 CSP），可在 React、Vue、Svelte 或原生 HTML 应用中无损接管任意区域，并支持 LLM 实时生成交互界面、跨沙箱双向命令调用与秒级故障回退。
+
+## 核心特性
+
+- **原生锚点 `<star-anchor>`**：宿主默认子树保留在 Light DOM `<slot>`，触发 `replace` 仅隐藏默认槽，零框架侵入且支持插件内部递归声明子锚点。
+- **五种界面算子**：`insert`（before / after / prepend / append）、`replace`（优先级回退栈）、`layer`（backdrop / overlay）、`popover`（顶层 Portal 浮层）、`style`（规则级防逃逸 CSS + 分主题 `cssTokens`）。
+- **三级信任隔离**：`trusted`（Shadow / Iframe / Element）、`sandboxed`（断网 CSP + 私有 `MessagePort` Iframe）、`ephemeral`（强制断网 Iframe + 封闭端口 + 硬白名单，专供 LLM 直出 A2UI）。
+- **LLM 咨询反馈闭环**：`window.stars.respond(data)` / `cancel(reason)` 内置 `navigator.userActivation` 防 `onload` 自提交与单次幂等锁；咨询组件崩溃时自动降级为宿主原生答复卡片。
+- **跨区与跨插件协作**：1 对 1 请求-响应 `CommandBus`（双向跨 iframe RPC + `<ownerId>.*` 防劫持）、1 对多命名空间 `EventBus`、按需节流只读 `StateHub`。
+- **声明式插件包**：`defineStarPlugin()` + `engine.use()` 一键声明多锚点视图、样式、命令与副作用，支持事务回滚与热替换卸载；`engine.inspect()` 提供实时诊断快照。
+
+## 本地开发与验证台（Home / Docs / Playground）
+
+在 `packages/stars` 目录直接运行：
+
+```bash
+npm run dev        # 启动 Home / Docs / Playground 三页签一体化站点（默认 http://localhost:15188）
+npm test           # 运行全部单元测试
+npm run typecheck  # TypeScript 严格类型检查
+npm run build      # 生产构建站点包
+```
+
+> 在当前 monorepo 内无需额外安装依赖，`scripts/run-tool.mjs` 会自动复用 `../../frontend/node_modules`，未来拆分独立仓库后自动优先使用本包 `node_modules`。
+
+## 10 行快速上手
+
+```ts
+import { bootstrapStars, defineStarPlugin } from 'stars-ui';
+
+// 1. 启动引擎并注册原生 <star-anchor>
+const { engine } = bootstrapStars({
+  protectedAnchors: ['security.guard'],
+  onInteraction: (ev) => console.log('收到用户咨询回流:', ev),
+});
+
+// 2. 声明并挂载一个多视图便民插件
+const demoPlugin = defineStarPlugin({
+  id: 'quick-note',
+  mounts: [
+    {
+      anchor: 'app.titlebar.right',
+      op: 'insert',
+      position: 'append',
+      render: {
+        kind: 'iframe',
+        autoSize: 'both',
+        html: `<button onclick="window.stars.execute('quick-note.ping')">✦ 点我</button>`,
+      },
+    },
+  ],
+  commands: {
+    ping: () => ({ ok: true, time: Date.now() }),
+  },
+});
+
+const uninstall = engine.use(demoPlugin);
+```
+
+在页面任意位置放置锚点：
+
+```html
+<star-anchor name="app.titlebar.right" inline></star-anchor>
+<star-anchor name="chat.empty">
+  <div>宿主默认欢迎页（插件崩溃或开启安全模式时瞬时恢复）</div>
+</star-anchor>
+```

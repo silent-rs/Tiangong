@@ -1,0 +1,271 @@
+import { useEffect, useId, useMemo } from 'react';
+import type { AutoSizeMode, InsertPosition, LayerKind, StarMount } from 'stars-ui';
+import type { SandboxKind } from '@/api/tauri';
+import { getTiangongStarsRuntime } from './tiangongStars';
+
+export type StarsMetaOp = 'insert' | 'replace' | 'layer';
+
+export interface StarsPluginMeta {
+  /** 目标语义锚点名（命中根部 `TIANGONG_TARGET_ALIASES` 或显式 `<star-anchor>`）。 */
+  anchor?: string;
+  /** 目标 DOM CSS 选择器（直达任意非受保护界面节点，无需宿主埋点）。 */
+  selector?: string;
+  /** 挂载算子（外部目标缺省 `insert`，原位 Slot 缺省 `replace`）。 */
+  op?: StarsMetaOp;
+  /** `insert` 算子插入位置（缺省 `before`）。 */
+  position?: InsertPosition;
+  /** `layer` 算子层级（缺省 `overlay`）。 */
+  layer?: LayerKind;
+  /** 同锚点排序权重（越小越靠前）。 */
+  order?: number;
+  autoSize?: AutoSizeMode;
+  width?: number;
+  height?: number;
+  inline?: boolean;
+  title?: string;
+}
+
+const STARS_META_FAST_RE = /<meta\b[^>]*\bname\s*=\s*["']stars-ui["']/i;
+const VALID_ANCHOR_RE = /^[a-z][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$/;
+
+function sanitizeAnchorSegment(val: string): string {
+  return (
+    val
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '-')
+      .replace(/^[^a-z0-9]+/, 's') || 'item'
+  );
+}
+
+/**
+ * 解析随插件 HTML 注入的 `<meta name="stars-ui" ...>` 声明。
+ * 返回 `null` 表示存量非繁星插件，继续走天工原有容器兜底（Strangler Fig）。
+ */
+export function parseStarsPluginMeta(html: string): StarsPluginMeta | null {
+  if (!html || !STARS_META_FAST_RE.test(html)) return null;
+
+  let el: Element | null = null;
+  if (typeof DOMParser !== 'undefined') {
+    try {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      el = doc.querySelector('meta[name="stars-ui"]');
+    } catch {
+      el = null;
+    }
+  }
+  if (!el) return {};
+
+  const readTrimmed = (attr: string): string | undefined => {
+    const raw = el?.getAttribute(attr)?.trim();
+    return raw ? raw : undefined;
+  };
+
+  const rawAutoSize = readTrimmed('data-stars-auto-size');
+  const autoSize: AutoSizeMode | undefined =
+    rawAutoSize === 'none' || rawAutoSize === 'height' || rawAutoSize === 'both'
+      ? rawAutoSize
+      : undefined;
+
+  const rawOp = readTrimmed('data-stars-op');
+  const op: StarsMetaOp | undefined =
+    rawOp === 'insert' || rawOp === 'replace' || rawOp === 'layer' ? rawOp : undefined;
+
+  const rawPosition = readTrimmed('data-stars-position');
+  const position: InsertPosition | undefined =
+    rawPosition === 'before' ||
+    rawPosition === 'after' ||
+    rawPosition === 'prepend' ||
+    rawPosition === 'append'
+      ? rawPosition
+      : undefined;
+
+  const rawLayer = readTrimmed('data-stars-layer');
+  const layer: LayerKind | undefined =
+    rawLayer === 'backdrop' || rawLayer === 'overlay' ? rawLayer : undefined;
+
+  const parsePositivePx = (attr: string): number | undefined => {
+    const raw = readTrimmed(attr);
+    if (!raw) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
+
+  const parseOrder = (): number | undefined => {
+    const raw = readTrimmed('data-stars-order');
+    if (!raw) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  const inlineAttr = readTrimmed('data-stars-inline');
+  return {
+    anchor: readTrimmed('data-stars-anchor'),
+    selector: readTrimmed('data-stars-selector'),
+    op,
+    position,
+    layer,
+    order: parseOrder(),
+    autoSize,
+    width: parsePositivePx('data-stars-width'),
+    height: parsePositivePx('data-stars-height'),
+    inline: inlineAttr === 'true' ? true : inlineAttr === 'false' ? false : undefined,
+    title: readTrimmed('data-stars-title'),
+  };
+}
+
+export function hasExternalStarsTarget(meta: StarsPluginMeta): boolean {
+  return Boolean(meta.anchor || meta.selector);
+}
+
+export interface BuildStarsMountOptions {
+  mountId: string;
+  pluginId: string;
+  contributionId: string;
+  sandbox: SandboxKind;
+  html: string;
+  meta: StarsPluginMeta;
+  /** 未声明外部 `data-stars-anchor` / `data-stars-selector` 时的回落锚点名。 */
+  fallbackAnchor: string;
+  defaultAutoSize?: AutoSizeMode;
+  sessionId?: string | null;
+  title?: string;
+}
+
+/**
+ * 将解析出的 `<meta name="stars-ui">` 与插件入口 HTML 组装为标准 `StarMount`：
+ * - 若指定 `anchor` / `selector`：直接交由根部 `DomTargetManager` 投射到任意非受保护 DOM 节点；
+ * - 否则：落入调用方提供的局部 `<star-anchor>`（原 Slot 位置兜底）。
+ */
+export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount {
+  const {
+    mountId,
+    pluginId,
+    contributionId,
+    sandbox,
+    html,
+    meta,
+    fallbackAnchor,
+    defaultAutoSize = 'both',
+    sessionId,
+    title,
+  } = options;
+
+  const external = hasExternalStarsTarget(meta);
+  const candidateAnchor = meta.anchor?.trim();
+  const anchor =
+    candidateAnchor && VALID_ANCHOR_RE.test(candidateAnchor)
+      ? candidateAnchor
+      : external
+        ? `custom.${sanitizeAnchorSegment(pluginId)}.${sanitizeAnchorSegment(contributionId)}`
+        : fallbackAnchor;
+
+  const autoSize: AutoSizeMode = meta.autoSize ?? defaultAutoSize;
+  const render =
+    sandbox === 'shadow'
+      ? { kind: 'shadow' as const, html }
+      : {
+          kind: 'iframe' as const,
+          html,
+          autoSize,
+          ...(meta.width ? { minWidth: meta.width, maxWidth: meta.width } : {}),
+          ...(meta.height ? { minHeight: meta.height, maxHeight: meta.height } : {}),
+          renderTimeoutMs: 5000,
+        };
+
+  const base = {
+    id: mountId,
+    ownerId: pluginId,
+    anchor,
+    ...(meta.selector ? { selector: meta.selector } : {}),
+    ...(sessionId && !external ? { scopeId: sessionId } : {}),
+    trust: sandbox === 'shadow' ? ('trusted' as const) : ('sandboxed' as const),
+    ...(typeof meta.order === 'number' ? { order: meta.order } : {}),
+    title: meta.title || title || contributionId,
+  };
+
+  const op: StarsMetaOp = meta.op ?? (external ? 'insert' : 'replace');
+  if (op === 'replace') {
+    return { ...base, op: 'replace', render };
+  }
+  if (op === 'layer') {
+    return { ...base, op: 'layer', layer: meta.layer ?? 'overlay', render };
+  }
+  return {
+    ...base,
+    op: 'insert',
+    position: meta.position ?? 'before',
+    render,
+  };
+}
+
+export interface StarsSlotViewProps {
+  pluginId: string;
+  contributionId: string;
+  sandbox: SandboxKind;
+  html: string;
+  meta: StarsPluginMeta;
+  className?: string;
+  sessionId?: string | null;
+}
+
+/**
+ * 繁星 Slot 视图承载层：
+ * - 未声明 `data-stars-anchor` / `data-stars-selector` 时，在原 Slot 位置用局部 `<star-anchor>` 就地渲染；
+ * - 声明了外部目标时，不在原 Slot 留空占位（返回 `null`），交由根部 `DomTargetManager` 投射到任意位置。
+ */
+export function StarsSlotView({
+  pluginId,
+  contributionId,
+  sandbox,
+  html,
+  meta,
+  className,
+  sessionId,
+}: StarsSlotViewProps) {
+  const uid = useId().replace(/[^a-zA-Z0-9]/g, '') || 'inst';
+  const external = hasExternalStarsTarget(meta);
+  const localAnchorName = `slot.${sanitizeAnchorSegment(pluginId)}.${sanitizeAnchorSegment(contributionId)}.${uid}`;
+  const mountId = `slot:${pluginId}:${contributionId}:${uid}`;
+  const isInline = meta.inline ?? meta.autoSize === 'both';
+
+  const mountSpec = useMemo<StarMount>(
+    () =>
+      buildStarsMountSpec({
+        mountId,
+        pluginId,
+        contributionId,
+        sandbox,
+        html,
+        meta,
+        fallbackAnchor: localAnchorName,
+        defaultAutoSize: className ? 'both' : 'none',
+        sessionId,
+      }),
+    [className, contributionId, html, localAnchorName, meta, mountId, pluginId, sandbox, sessionId],
+  );
+
+  useEffect(() => {
+    const { engine } = getTiangongStarsRuntime();
+    engine.mount(mountSpec);
+    return () => {
+      engine.unmount(mountSpec.id);
+    };
+  }, [mountSpec]);
+
+  if (external) return null;
+
+  return (
+    <div
+      className={className}
+      style={className ? undefined : { display: 'contents' }}
+      data-stars-slot-host={pluginId}
+    >
+      <star-anchor
+        name={localAnchorName}
+        scope={sessionId ?? undefined}
+        inline={isInline ? true : undefined}
+      />
+    </div>
+  );
+}

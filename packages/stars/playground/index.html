@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>繁星（Stars）· 由繁星自举驱动的纯前端动态 UI 插件引擎</title>
+  <link rel="icon" type="image/png" href="/stars-icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="portal-shell" data-star-anchor="app.root">
+    <!-- 永不挂 <star-anchor> 的双安全逃生栏（门户自举安全模式 & Playground 安全模式） -->
+    <div id="portal-safe-banner" class="safe-banner portal-safe" data-active="false">
+      <span>🛡️ 门户自举安全模式已开启：Home / Docs / 导航栏 / 源码面板等繁星插件已全部旁路，当前呈现 Light DOM 原生兜底内容。</span>
+      <button id="exit-portal-safe-btn" class="btn">恢复门户插件</button>
+    </div>
+    <div id="safe-banner" class="safe-banner" data-active="false">
+      <span>🛡️ Playground 安全模式已开启：工作台内所有插件界面、样式、主题、插件命令与动态 A2UI 均已旁路回退至宿主原生视图。</span>
+      <button id="exit-safe-btn" class="btn">恢复正常模式</button>
+    </div>
+
+    <!-- 顶层导航栏：中间页签与右侧「自举源码开关」均由 portalEngine 插件接管 -->
+    <header class="portal-nav">
+      <div class="nav-brand" id="brand-home" title="返回繁星首页">
+        <img src="/stars-icon.png" alt="繁星 Stars" class="brand-logo" width="32" height="32" />
+        <span class="brand-title">繁星 Stars</span>
+        <span class="brand-sub">Self-Hosted · v0.1</span>
+      </div>
+
+      <!-- 导航锚点（Light DOM 内保留零 JS 兜底导航，安全模式不失联） -->
+      <star-anchor name="portal.nav.tabs" engine="portal" inline>
+        <div class="fallback-nav">
+          <a href="#home">Home</a>
+          <span>·</span>
+          <a href="#docs">Docs</a>
+          <span>·</span>
+          <a href="#playground">Playground</a>
+        </div>
+      </star-anchor>
+
+      <div class="nav-actions">
+        <!-- 门户操作区锚点：由 stars-source 插件注入「</> 查看/隐藏自举源码」按钮 -->
+        <star-anchor name="portal.nav.actions" engine="portal" inline style="gap: 8px;"></star-anchor>
+        <button type="button" id="theme-btn" class="btn">切换暗色</button>
+        <button type="button" id="safe-btn" class="btn danger" title="Playground 安全模式（快捷键 Cmd/Ctrl+Shift+Alt+R）">安全模式</button>
+      </div>
+    </header>
+
+    <!-- 主体区：左侧页面舞台 + 右侧可隐藏的繁星自举源码抽屉 -->
+    <div class="portal-body">
+      <div class="portal-stage">
+        <!-- Tab 1: Home（由 stars-home 插件通过 replace 接管，Light DOM 为原生兜底） -->
+        <section id="view-home" class="tab-panel" role="tabpanel">
+          <star-anchor name="portal.page.home" engine="portal" class="page-anchor">
+            <div class="portal-fallback-card">
+              <h2>✦ 繁星（Stars）— 首页 Light DOM 原生兜底视图</h2>
+              <p>
+                你现在看到的是 <code>&lt;star-anchor name="portal.page.home" engine="portal"&gt;</code>
+                内部的宿主原生 Light DOM 内容。当门户开启<strong>安全模式</strong>或 <code>stars-home</code> 插件卸载/异常时，
+                页面会瞬时回退到这里，绝不白屏。
+              </p>
+              <p>点击顶部黄色逃生条中的「恢复门户插件」即可无损恢复完整的繁星自举首页。</p>
+            </div>
+          </star-anchor>
+        </section>
+
+        <!-- Tab 2: Docs（由 stars-docs 插件通过 replace 接管，Light DOM 为原生兜底） -->
+        <section id="view-docs" class="tab-panel docs-panel" role="tabpanel" hidden>
+          <star-anchor name="portal.page.docs" engine="portal" class="page-anchor full-height">
+            <div class="portal-fallback-card">
+              <h2>📖 繁星（Stars）— 开发文档 Light DOM 原生兜底视图</h2>
+              <p>
+                文档插件 <code>stars-docs</code> 当前处于安全模式旁路或未加载状态。
+                本地源码位于 <code>packages/stars/src/</code>，可执行 <code>npm test</code> 运行全量单元测试。
+              </p>
+            </div>
+          </star-anchor>
+        </section>
+
+        <!-- Tab 3: Playground（独立实验引擎 defaultEngine，常驻 DOM 切页不丢状态） -->
+        <section id="view-playground" class="tab-panel playground-panel" role="tabpanel" hidden>
+          <div class="pg-frame">
+            <div class="pg-host-bar">
+              <div class="pg-host-bar-left">
+                <span>模拟宿主工作台（独立实验引擎 · 与门户自举引擎物理隔离）</span>
+                <span class="badge">锚点：app.titlebar.right · chat.* · composer.box · workbench.dock.right</span>
+              </div>
+              <div class="pg-host-bar-right">
+                <star-anchor name="app.titlebar.right" inline style="gap: 8px;"></star-anchor>
+              </div>
+            </div>
+
+            <div class="workbench">
+              <!-- 左侧实验控制面板 -->
+              <aside class="sidebar" id="pg-sidebar">
+                <div>
+                  <p class="section-title">1. 五算子、插件包与递归锚点</p>
+                  <div class="control-grid">
+                    <button id="btn-insert-popover" class="btn">insert + popover（顶栏自适应微件）</button>
+                    <button id="btn-define-plugin" class="btn">📦 defineStarPlugin 结构化日报插件</button>
+                    <button id="btn-replace-empty" class="btn">replace（替换空会话欢迎页）</button>
+                    <button id="btn-layer-backdrop" class="btn">layer(backdrop) 氛围流光层</button>
+                    <button id="btn-style-composer" class="btn">style（输入框毛玻璃受控样式）</button>
+                    <button id="btn-theme-tokens" class="btn">app.root cssTokens（深海换肤）</button>
+                    <button id="btn-nested-shadow" class="btn">递归嵌套 &lt;star-anchor&gt;（Shadow 子槽）</button>
+                  </div>
+                </div>
+
+                <div>
+                  <p class="section-title">2. 咨询回流与跨插件协作</p>
+                  <div class="control-grid">
+                    <button id="btn-llm-consult" class="btn">LLM 咨询卡片（respond 回流对话）</button>
+                    <button id="btn-llm-autosubmit" class="btn danger">恶意 onload 自提交拦截测试</button>
+                    <button id="btn-llm-consult-crash" class="btn danger">咨询崩溃 → 宿主原生兜底框</button>
+                    <button id="btn-cross-plugin" class="btn">跨区插件协作（CommandBus + EventBus）</button>
+                  </div>
+                </div>
+
+                <div>
+                  <p class="section-title">3. 在线插件加载（方案 1 + 方案 2）</p>
+                  <div class="control-grid">
+                    <input
+                      type="text"
+                      id="remote-url-input"
+                      class="docs-search"
+                      value="/remote-plugins/pomodoro/star.json"
+                      placeholder="输入在线 star.json 清单 URL…"
+                    />
+                    <button id="btn-remote-p1" class="btn">🌐 方案 1：拉取 + SHA-256 校验 + 离线沙箱</button>
+                    <button id="btn-remote-tamper" class="btn danger">🛡️ 方案 1：哈希篡改拦截测试（SRI）</button>
+                    <button id="btn-remote-p2" class="btn">🔗 方案 2：直连托管页面（iframe src）</button>
+                  </div>
+                </div>
+
+                <div>
+                  <p class="section-title">4. 容错回退与安全边界验证</p>
+                  <div class="control-grid">
+                    <button id="btn-fault-replace" class="btn danger">注入会崩溃的 replace（秒级回退）</button>
+                    <button id="btn-protected-test" class="btn danger">尝试挂载受保护安全区（应拦截）</button>
+                    <button id="btn-bad-css-test" class="btn danger">CSS 逃逸 / 兄弟泄露 / 动画冲突拦截</button>
+                    <button id="btn-dispose-demo" class="btn">Owner 原子卸载（清空演示插件）</button>
+                  </div>
+                </div>
+
+                <div class="protected-box">
+                  <strong>受保护安全区（security.guard）</strong><br />
+                  已登记为 <code>protectedAnchors</code>，任何插件与 LLM 动态界面均无法覆盖或篡改此区域。
+                </div>
+
+                <div>
+                  <p class="section-title">5. 诊断日志 / Engine Inspector</p>
+                  <div class="diag-tabs">
+                    <button type="button" id="diag-tab-log" class="diag-tab" data-active="true">实时日志</button>
+                    <button type="button" id="diag-tab-inspector" class="diag-tab" data-active="false">引擎检视器</button>
+                  </div>
+                  <div id="event-log" class="event-log"></div>
+                  <div id="engine-inspector" class="inspector-box" hidden></div>
+                </div>
+              </aside>
+
+              <div class="pg-resizer" id="pg-resize-left" role="separator" aria-orientation="vertical" title="按住左右拖动调节控制栏宽度 · 双击恢复默认"></div>
+
+              <!-- 中间对话工作区 -->
+              <main class="main-col">
+                <star-anchor name="chat.viewport" class="viewport-wrap">
+                  <star-anchor name="chat.empty" data-star-context='{"empty":true}'>
+                    <div class="default-empty-card">
+                      <h2>宿主默认空会话界面</h2>
+                      <p>
+                        本卡片位于 <code>&lt;star-anchor name="chat.empty"&gt;</code> Light DOM 中。
+                        触发 <code>replace</code> 时会被无损接管；若插件报错、超时或开启安全模式，这里会瞬间恢复。
+                      </p>
+                    </div>
+                  </star-anchor>
+
+                  <div id="chat-feed" class="chat-feed"></div>
+                  <star-anchor name="chat.messages"></star-anchor>
+                </star-anchor>
+
+                <div class="composer-shell">
+                  <star-anchor name="composer.box">
+                    <div class="composer-card">
+                      <div id="capsules" class="capsules"></div>
+                      <div class="composer-input-row">
+                        <textarea
+                          id="composer-input"
+                          class="composer-textarea"
+                          placeholder="输入框：点击顶栏插件或右侧 A2UI 动态组件中的按钮，可把上下文胶囊或草稿回流到这里…"
+                        ></textarea>
+                        <button id="send-btn" class="btn primary">发送</button>
+                      </div>
+                    </div>
+                  </star-anchor>
+                </div>
+              </main>
+
+              <div class="pg-resizer" id="pg-resize-right" role="separator" aria-orientation="vertical" title="按住左右拖动调节 A2UI 画布宽度 · 双击恢复默认"></div>
+
+              <!-- 右侧 Generative A2UI 动态画布 + 实时代码编辑 -->
+              <section class="right-col" id="pg-right-col">
+                <div class="dock-header">
+                  <span>🤖 Generative A2UI 画布（workbench.dock.right）</span>
+                  <button id="btn-clear-a2ui" class="btn">清空</button>
+                </div>
+                <div class="dock-body">
+                  <star-anchor name="workbench.dock.right" style="flex:1; min-height: 180px;">
+                    <div style="padding:20px;text-align:center;font-size:12px;color:hsl(var(--muted-foreground));border:1px dashed hsl(var(--border));border-radius:10px;">
+                      右侧动态画布默认空态。<br />在下方选择或编写 HTML/CSS/JS，点击「挂载 / 热更新」以 <code>trust: 'ephemeral'</code> 强隔离运行。
+                    </div>
+                  </star-anchor>
+                </div>
+                <div class="a2ui-editor">
+                  <div class="control-row">
+                    <button id="tpl-dashboard" class="btn">模板 1：交互仪表盘+回流</button>
+                    <button id="tpl-attack" class="btn">模板 2：越权/联网拦截</button>
+                    <button id="tpl-crash" class="btn">模板 3：崩溃自动回退</button>
+                    <button id="tpl-empty" class="btn">模板 4：白屏自动回退</button>
+                  </div>
+                  <textarea id="a2ui-code" class="a2ui-code" spellcheck="false"></textarea>
+                  <div class="control-row" style="justify-content: space-between; align-items: center;">
+                    <span style="font-size:11px;color:hsl(var(--muted-foreground));">强制断网 CSP + MessagePort + 探针兜底</span>
+                    <button id="btn-run-a2ui" class="btn primary">LLM 挂载 / 热更新</button>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 右侧可隐藏自举源码抽屉锚点（由 stars-source 插件接管） -->
+      <star-anchor name="portal.source.drawer" engine="portal" class="source-drawer-anchor"></star-anchor>
+    </div>
+  </div>
+
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>

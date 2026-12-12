@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "hosted-saas-app",
+  "name": "方案 2 托管直连页面示例",
+  "version": "1.0.0",
+  "mounts": [
+    {
+      "id": "hosted.card",
+      "anchor": "chat.messages",
+      "op": "insert",
+      "position": "append",
+      "url": "./index.html",
+      "autoSize": "height",
+      "minHeight": 146,
+      "renderTimeoutMs": 6000
+    }
+  ]
+}

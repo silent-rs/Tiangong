@@ -10,7 +10,7 @@
     "package": "node scripts/package.mjs"
   },
   "dependencies": {
-    "@tiangong/plugin-sdk": "file:../sdk",
+    "stars-ui": "file:../../packages/stars",
     "vue": "^3.5.13"
   },
   "devDependencies": {

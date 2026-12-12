@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "pomodoro-remote",
+  "name": "在线番茄钟插件（方案 1 · SRI 校验）",
+  "version": "1.0.0",
+  "description": "演示方案 1：从在线 URL 拉取清单与资源、执行 SHA-256 完整性校验并缓存后，在断网 srcDoc 沙箱内安全运行。",
+  "permissions": {
+    "commands": ["workbench.toggleTheme"],
+    "events": ["pomodoro-remote.*"]
+  },
+  "mounts": [
+    {
+      "id": "pomodoro.popover",
+      "anchor": "app.titlebar.right",
+      "op": "popover",
+      "placement": "bottom-end",
+      "width": 270,
+      "height": 204,
+      "title": "在线番茄钟面板",
+      "entry": "./popover.html",
+      "integrity": "sha256-axIANHXuZmP3vJVVuEPKROJ3JiJOjbOZamhhgSojhe4="
+    },
+    {
+      "id": "pomodoro.widget",
+      "anchor": "app.titlebar.right",
+      "op": "insert",
+      "position": "append",
+      "autoSize": "both",
+      "minWidth": 130,
+      "minHeight": 26,
+      "title": "在线番茄钟微件",
+      "entry": "./widget.html",
+      "integrity": "sha256-mRrqiBh1JU8tR7i6h1bh4z9mys30gNmiN6xrththYms="
+    },
+    {
+      "id": "pomodoro.style",
+      "anchor": "composer.box",
+      "op": "style",
+      "entry": "./style.css",
+      "integrity": "sha256-4UdXDxEOYKC9gbPqvzIN0CklNrXY6S08IfJBFiOj4/I="
+    }
+  ]
+}

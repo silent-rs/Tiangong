@@ -18,18 +18,16 @@
     "sidecar.invoke"
   ],
   "ui": {
-    "sandbox": "shadow",
+    "sandbox": "iframe",
     "contributions": [
       {
-        "slot": "session.input-action",
+        "slot": "global.command",
         "id": "screenshot-input",
         "title": "截图",
         "description": "截取屏幕或窗口并加入当前输入草稿",
         "icon": "camera",
         "entry": "dist/index.html",
-        "context": [
-          "session"
-        ]
+        "context": []
       }
     ]
   }

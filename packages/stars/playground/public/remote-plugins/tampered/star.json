@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "tampered-demo",
+  "name": "被篡改的在线插件（SRI 拦截测试）",
+  "version": "1.0.0",
+  "mounts": [
+    {
+      "id": "tampered.card",
+      "anchor": "chat.messages",
+      "op": "insert",
+      "position": "append",
+      "entry": "./evil.html",
+      "integrity": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    }
+  ]
+}

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { api, type SandboxKind } from '../api/tauri';
 import { useResolvedTheme } from '../hooks/useTheme';
 import { PluginIframe } from './PluginIframe';
+import { parseStarsPluginMeta, StarsSlotView } from '../plugin-host/StarsSlotView';
 import {
   hostContext,
   type HostMessageContext,
@@ -47,6 +48,20 @@ export function PluginSandbox({
   visible,
   message,
 }: PluginSandboxProps) {
+  const starsMeta = parseStarsPluginMeta(html);
+  if (starsMeta !== null && sandbox !== 'native' && sandbox !== 'webview') {
+    return (
+      <StarsSlotView
+        pluginId={pluginId}
+        contributionId={contributionId}
+        sandbox={sandbox}
+        html={html}
+        meta={starsMeta}
+        className={className}
+        sessionId={sessionId}
+      />
+    );
+  }
   // webview 贡献（如浏览器插件）：管理界面（地址栏/工具栏）跑 shadow 容器——
   // 页面本体是宿主原生 webview 实例，管理界面需要主文档坐标同步其位置，
   // iframe 内拿不到主窗口坐标，故与 shadow 同路径渲染。

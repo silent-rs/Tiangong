@@ -1,0 +1,24 @@
+{
+  "name": "stars-ui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "繁星（Stars）— 零依赖、框架无关的纯前端动态 UI 插件与 Generative A2UI 渲染引擎",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./guest": "./src/guest/bridge.ts",
+    "./adapters": "./src/adapters/index.ts",
+    "./adapters/react": "./src/adapters/react.ts",
+    "./adapters/vue": "./src/adapters/vue.ts",
+    "./remote": "./src/remote/index.ts"
+  },
+  "scripts": {
+    "dev": "node scripts/run-tool.mjs vite --port 15188 --host",
+    "build": "node scripts/run-tool.mjs tsc --noEmit && node scripts/run-tool.mjs vite build",
+    "typecheck": "node scripts/run-tool.mjs tsc --noEmit",
+    "test": "node scripts/run-tool.mjs vitest run",
+    "test:watch": "node scripts/run-tool.mjs vitest"
+  }
+}

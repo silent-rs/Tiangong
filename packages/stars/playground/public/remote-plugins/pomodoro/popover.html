@@ -1,0 +1,71 @@
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 12px; font-family: system-ui, -apple-system, sans-serif;
+    color: hsl(var(--host-foreground, 222 47% 11%)); font-size: 12px;
+  }
+  .head { font-weight: 700; font-size: 13px; margin-bottom: 6px; }
+  .sub { font-size: 11px; opacity: 0.72; margin-bottom: 10px; }
+  .clock {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 28px; font-weight: 700; text-align: center;
+    padding: 12px 0; margin-bottom: 10px; border-radius: 10px;
+    background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.25);
+  }
+  .row { display: flex; gap: 6px; }
+  button {
+    flex: 1; padding: 6px 8px; border-radius: 7px; cursor: pointer; font-size: 11.5px; font-weight: 500;
+    border: 1px solid hsl(var(--host-border, 214 32% 91%));
+    background: transparent; color: inherit;
+  }
+  button.primary { background: #ef4444; color: #fff; border-color: #ef4444; }
+</style>
+<div class="head">🍅 在线番茄钟（方案 1 · 离线沙箱运行）</div>
+<div class="sub">由 URL 拉取并通过 SHA-256 SRI 校验，运行期已锁死断网 CSP。</div>
+<div class="clock" id="clock">25:00</div>
+<div class="row">
+  <button class="primary" id="toggle">开始专注</button>
+  <button id="reset">重置</button>
+  <button id="attach">📎 挂胶囊</button>
+</div>
+<script>
+  let left = 25 * 60;
+  let timer = null;
+  const clockEl = document.getElementById('clock');
+  const toggleBtn = document.getElementById('toggle');
+  function fmt(sec) {
+    const m = String(Math.floor(sec / 60)).padStart(2, '0');
+    const s = String(sec % 60).padStart(2, '0');
+    return m + ':' + s;
+  }
+  function sync() {
+    const display = fmt(left);
+    clockEl.textContent = display;
+    toggleBtn.textContent = timer ? '暂停' : '开始专注';
+    window.stars.emit('pomodoro-remote.tick', { running: Boolean(timer), display });
+  }
+  toggleBtn.onclick = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+    else {
+      timer = setInterval(() => {
+        if (left > 0) left -= 1;
+        sync();
+      }, 1000);
+    }
+    sync();
+  };
+  document.getElementById('reset').onclick = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+    left = 25 * 60;
+    sync();
+  };
+  document.getElementById('attach').onclick = async () => {
+    await window.stars.attachContext({
+      id: 'pomodoro-focus',
+      label: '🍅 专注剩余 ' + fmt(left),
+      text: '当前正在番茄钟专注周期，剩余时间 ' + fmt(left),
+    });
+    await window.stars.dismiss();
+  };
+  sync();
+</script>
