@@ -69,6 +69,7 @@ export interface PopoverController {
     resolvedMount?: PopoverMount,
   ): void;
   dismissByOwner(ownerId: string): void;
+  dismissByView?(id: string): void;
   dismissByMount(mountId: string): void;
   dismissAll(): void;
 }
@@ -85,6 +86,9 @@ export interface ManagedRuntimeBridgeClient extends RuntimeBridgeClient {
  * - 零外部框架依赖、零业务耦合。
  */
 export class StarsEngine {
+  readonly hostId?: string;
+  readonly scopeKey?: string;
+  readonly singleTargets = new Set<string>();
   readonly anchorAttribute: string;
   readonly rootAnchor: string;
   readonly stateHub = new StarsStateHub();
@@ -130,6 +134,8 @@ export class StarsEngine {
   private nextSeq = 1;
 
   constructor(options: StarsEngineOptions = {}) {
+    this.hostId = options.hostScope?.id;
+    this.scopeKey = options.hostScope?.key;
     this.anchorAttribute = options.anchorAttribute ?? 'data-star-anchor';
     this.rootAnchor = options.rootAnchor ?? 'app.root';
     this.protectedAnchors = new Set(options.protectedAnchors ?? []);
@@ -172,6 +178,7 @@ export class StarsEngine {
     this.styleManager = new StyleManager({
       anchorAttribute: this.anchorAttribute,
       rootAnchor: this.rootAnchor,
+      scopeKey: this.scopeKey,
       allowedThemeTokens: options.allowedThemeTokens,
       getTheme: () => this.getTheme(),
       onTokensChanged: () => this.notifyContextChanged(),
@@ -187,6 +194,7 @@ export class StarsEngine {
   setTheme(theme: ThemeMode): void {
     if (this.currentTheme === theme) return;
     this.currentTheme = theme;
+    this.styleManager.refreshTheme();
     this.notifyContextChanged();
   }
 
@@ -270,11 +278,26 @@ export class StarsEngine {
     return this.faultFallbackRenderer;
   }
 
+  dismissView(id: string): void {
+    this.popoverController?.dismissByView?.(id);
+  }
+
   setPopoverController(controller: PopoverController | null): void {
     this.popoverController = controller;
   }
 
   // ── 无埋点动态目标别名与受保护区配置 ──
+
+  /** 批量更新站点映射，不在逐项修改期间投射中间状态。 */
+  configureTargets(aliases: Record<string, string>, single: string[], protectedSelectors: readonly string[]): void {
+    this.targetAliases.clear();
+    for (const [key, value] of Object.entries(aliases)) this.targetAliases.set(key, value);
+    this.singleTargets.clear();
+    for (const key of single) this.singleTargets.add(key);
+    this.protectedSelectors.clear();
+    for (const selector of protectedSelectors) this.protectedSelectors.add(selector);
+    this.notifyContextChanged();
+  }
 
   setTargetAlias(anchor: string, selector: string): void {
     if (!anchor.trim() || !selector.trim()) return;
@@ -301,7 +324,7 @@ export class StarsEngine {
   }
 
   getTargetRoot(): ParentNode | null {
-    return this.targetRootFn ? this.targetRootFn() : null;
+    return this.targetRootFn ? this.targetRootFn() : typeof document !== 'undefined' ? document.body : null;
   }
 
   // ── 锚点注册 ──
@@ -336,6 +359,8 @@ export class StarsEngine {
       throw new Error(`锚点 "${spec.anchor}" 为受保护安全区，禁止挂载`);
     }
 
+    const previous = this.mounts.get(spec.id);
+    if (previous && previous.mount.ownerId !== spec.ownerId) throw new Error(`mount-conflict: ${spec.id}`);
     const trust = this.effectiveTrust(spec);
     this.validateTrustForMount(spec, trust);
 
@@ -604,7 +629,7 @@ export class StarsEngine {
     const candidates: MountRecord[] = [];
     for (const record of this.mounts.values()) {
       const { mount } = record;
-      if (mount.anchor !== anchor) continue;
+      if (mount.anchor !== anchor || mount.selector?.trim()) continue;
       if (mount.op === 'style' || mount.op === 'popover') continue;
       if (mount.scopeId !== undefined && mount.scopeId !== ctx.scopeId) continue;
       if (!evaluateWhen(mount.when, ctx)) continue;

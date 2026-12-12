@@ -1,6 +1,7 @@
 import type {
   AnchorContext,
   BridgeCallContext,
+  ViewIdentity,
   StarFaultCode,
   StarRenderSpec,
   TrustLevel,
@@ -12,6 +13,7 @@ export type ShadowRenderSpec = Extract<StarRenderSpec, { kind: 'shadow' }>;
 
 export interface ShadowHostOptions {
   engine: StarsEngine;
+  identity?: ViewIdentity;
   container: HTMLElement;
   mountId: string;
   ownerId: string;
@@ -59,6 +61,7 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
   const contextHandlers = new Set<(ctx: AnchorContext) => void>();
 
   const callCtx: BridgeCallContext = {
+    ...options.identity,
     ownerId,
     mountId,
     anchor,

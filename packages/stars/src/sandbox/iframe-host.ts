@@ -2,6 +2,7 @@ import type {
   AnchorContext,
   AutoSizeMode,
   BridgeCallContext,
+  ViewIdentity,
   StarFaultCode,
   StarRenderSpec,
   TrustLevel,
@@ -13,6 +14,7 @@ export type IframeRenderSpec = Extract<StarRenderSpec, { kind: 'iframe' }>;
 
 export interface IframeHostOptions {
   engine: StarsEngine;
+  identity?: ViewIdentity;
   container: HTMLElement;
   mountId: string;
   ownerId: string;
@@ -101,6 +103,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
   const callCtx: BridgeCallContext = {
+    ...options.identity,
     ownerId,
     mountId,
     anchor,
@@ -161,6 +164,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
 
   const buildHostContextMessage = (ctx: AnchorContext) => ({
     type: 'stars_host_context',
+    ...(options.identity ? { identity: options.identity } : {}),
     channel,
     theme: ctx.theme,
     tokens: ctx.tokens,

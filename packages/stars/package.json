@@ -16,7 +16,8 @@
   },
   "scripts": {
     "dev": "node scripts/run-tool.mjs vite --port 15188 --host",
-    "build": "node scripts/run-tool.mjs tsc --noEmit && node scripts/run-tool.mjs vite build",
+    "build": "yarn typecheck && yarn build:runtime && node scripts/run-tool.mjs vite build",
+    "build:runtime": "node scripts/run-tool.mjs vite build --config vite.runtime.config.mjs && node scripts/run-tool.mjs vite build --config vite.runtime.config.mjs --mode browser && node scripts/run-tool.mjs tsc -p tsconfig.runtime.json && node scripts/copy-runtime-assets.mjs",
     "typecheck": "node scripts/run-tool.mjs tsc --noEmit",
     "test": "node scripts/run-tool.mjs vitest run",
     "test:watch": "node scripts/run-tool.mjs vitest"

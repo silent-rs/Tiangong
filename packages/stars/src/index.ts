@@ -82,3 +82,7 @@ export function bootstrapStars(
     },
   };
 }
+
+export { Stars, StarsHost, type HostOptions } from './host/host';
+export { defineStarsHost } from './host/element';
+export { parseProfile, type SiteProfile, type ProfileOptions } from './host/profile';

@@ -4,14 +4,14 @@ import type {
   LayerMount,
   ReplaceMount,
   StarFault,
-  StarFaultCode,
   StarMount,
-  StarRenderSpec,
   StyleMount,
 } from '../types';
 import type { StarsEngine } from './engine';
-import { mountIframeHost, type MountedSandboxHandle } from '../sandbox/iframe-host';
-import { mountShadowHost } from '../sandbox/shadow-host';
+import type { MountedSandboxHandle } from '../sandbox/iframe-host';
+import { mountView } from './mount-view';
+import { evaluateWhen } from './condition';
+import { boundary, owns } from '../host/scope';
 
 const VOID_ELEMENTS = new Set([
   'AREA',
@@ -69,6 +69,9 @@ export class DomTargetManager {
   private readonly instances = new Map<string, ActiveTargetInstance>();
   private readonly faultProxies = new Map<string, ActiveFaultProxy>();
   private readonly replacedTargets = new Map<HTMLElement, string>();
+  private readonly originalMarkers = new WeakMap<HTMLElement, string | null>();
+  private observedRoot: ParentNode | null = null;
+  readonly ambiguousTargets = new Set<string>();
   private readonly stampedStyleTargets = new Map<HTMLElement, string>();
   private readonly targetIds = new WeakMap<HTMLElement, number>();
   private nextTargetId = 1;
@@ -98,10 +101,21 @@ export class DomTargetManager {
     }));
   }
 
-  /** 立即同步无埋点目标挂载状态。 */
+  private reconciling = false;
+
+  /** 子锚点连接时会同步通知引擎；先登记当前实例，再合并刷新。 */
   reconcile(): void {
     if (this.disposed || typeof document === 'undefined') return;
+    if (this.reconciling) {
+      this.scheduleReconcile();
+      return;
+    }
+    this.reconciling = true;
+    try { this.reconcileOnce(); } finally { this.reconciling = false; }
+  }
 
+  private reconcileOnce(): void {
+    this.ambiguousTargets.clear();
     // 1. 清理宿主已卸载（脱离文档树）的残留代理实例
     for (const [key, inst] of [...this.instances.entries()]) {
       if (!inst.target.isConnected) {
@@ -116,11 +130,13 @@ export class DomTargetManager {
     }
     for (const [el] of [...this.replacedTargets.entries()]) {
       if (!el.isConnected) {
+        this.restoreMarker(el);
         this.replacedTargets.delete(el);
       }
     }
     for (const [el] of [...this.stampedStyleTargets.entries()]) {
       if (!el.isConnected) {
+        el.removeAttribute(this.engine.anchorAttribute);
         this.stampedStyleTargets.delete(el);
       }
     }
@@ -134,16 +150,15 @@ export class DomTargetManager {
 
     // 3. 收集所有应由 DomTargetManager 承接的挂载项
     const targetMounts = this.collectSelectorMounts();
-    if (targetMounts.length === 0) {
+    const root = this.engine.getTargetRoot();
+    if (!root || targetMounts.length === 0) {
       this.teardownAllMounts();
       this.stopObserver();
       return;
     }
 
     this.ensureGlobalStyle();
-    this.ensureObserver();
-
-    const root = this.engine.getTargetRoot() ?? document.body ?? document;
+    this.ensureObserver(root);
     const desiredKeys = new Set<string>();
     const newlyMountedKeys = new Set<string>();
     const desiredFaultKeys = new Set<string>();
@@ -261,12 +276,13 @@ export class DomTargetManager {
 
     for (const [el] of [...this.replacedTargets.entries()]) {
       if (!desiredReplacedTargets.has(el)) {
-        el.removeAttribute('data-star-replaced');
+        this.restoreMarker(el);
         this.replacedTargets.delete(el);
       }
     }
     for (const [el, mountId] of desiredReplacedTargets.entries()) {
       if (this.replacedTargets.get(el) !== mountId) {
+        if (!this.replacedTargets.has(el)) this.originalMarkers.set(el, el.getAttribute('data-star-replaced'));
         el.setAttribute('data-star-replaced', mountId);
         this.replacedTargets.set(el, mountId);
       }
@@ -328,8 +344,6 @@ export class DomTargetManager {
     this.unsubscribeEngine();
     this.stopObserver();
     this.teardownAllMounts();
-    this.styleEl?.remove();
-    this.styleEl = null;
     this.layerPortalEl?.remove();
     this.layerPortalEl = null;
   }
@@ -341,6 +355,7 @@ export class DomTargetManager {
     const result: Array<{ mount: StarMount; selector: string }> = [];
     for (const mount of this.engine.listMounts()) {
       if (mount.op === 'popover') continue;
+      if (mount.when && !evaluateWhen(mount.when, { ...this.buildContext(mount.anchor), scopeId: mount.scopeId })) continue;
       if (mount.op === 'style' && !(mount as StyleMount).css?.trim()) continue;
       const explicitSelector = mount.selector?.trim();
       if (explicitSelector) {
@@ -363,8 +378,13 @@ export class DomTargetManager {
       const out: HTMLElement[] = [];
       for (const el of list) {
         if (el.closest(INTERNAL_SELECTOR)) continue;
-        if (el.tagName === 'STAR-ANCHOR') continue;
+        if (el.tagName === 'STAR-ANCHOR' || !owns(this.engine, el)) continue;
+        if (mount.op !== 'insert' && el.querySelector(boundary)) continue;
         out.push(el);
+      }
+      if (!mount.selector && out.length > 1 && this.engine.singleTargets.has(mount.anchor)) {
+        this.ambiguousTargets.add(mount.anchor);
+        return [];
       }
       return out;
     } catch {
@@ -382,7 +402,7 @@ export class DomTargetManager {
       if (!sel.trim()) continue;
       try {
         if (el.matches(sel) || el.closest(sel)) return true;
-        if (op === 'replace' && el.querySelector(sel)) return true;
+        if (op !== 'insert' && el.querySelector(sel)) return true;
       } catch {
         // 忽略无效的受保护选择器配置
       }
@@ -419,7 +439,22 @@ export class DomTargetManager {
       if (mount.render.kind === 'iframe' && mount.render.autoSize !== 'both') {
         proxy.setAttribute('data-star-block', 'true');
       }
-      this.insertProxy(proxy, target, mount.position);
+      // 只插入新视图，不能为了排序反复移动已连接的 iframe（会重载）。
+      const peers = this.engine.listMounts().filter((item): item is InsertMount =>
+        item.op === 'insert' && item.position === mount.position,
+      ).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      const index = peers.findIndex(item => item.id === mount.id);
+      const sibling = (items: InsertMount[]) => {
+        for (const item of items) {
+          const el = this.instances.get(this.instanceKey(item.id, target))?.proxy;
+          if (el?.isConnected) return el;
+        }
+      };
+      const next = sibling(peers.slice(index + 1));
+      const prev = next ? undefined : sibling(peers.slice(0, index).reverse());
+      if (next) next.before(proxy);
+      else if (prev) prev.after(proxy);
+      else this.insertProxy(proxy, target, mount.position);
     } else {
       proxy.setAttribute('data-star-block', 'true');
       const parent = target.parentElement;
@@ -436,7 +471,7 @@ export class DomTargetManager {
       parent.insertBefore(proxy, target.nextSibling);
     }
 
-    const handle = this.mountSpecInto(proxy, mount, target);
+    const handle = mountView(this.engine, mount, proxy, target, this.buildContext(mount.anchor));
     this.instances.set(key, {
       key,
       mountId: mount.id,
@@ -492,7 +527,7 @@ export class DomTargetManager {
     window.addEventListener('resize', onViewportChange, { passive: true });
     window.addEventListener('scroll', onViewportChange, { passive: true, capture: true });
 
-    const handle = this.mountSpecInto(proxy, mount, target);
+    const handle = mountView(this.engine, mount, proxy, target, this.buildContext(mount.anchor));
     this.instances.set(key, {
       key,
       mountId: mount.id,
@@ -509,110 +544,6 @@ export class DomTargetManager {
         window.removeEventListener('scroll', onViewportChange, true);
       },
     });
-  }
-
-  private mountSpecInto(
-    container: HTMLElement,
-    mount: InsertMount | ReplaceMount | LayerMount,
-    target: HTMLElement,
-  ): MountedSandboxHandle {
-    const trust = mount.trust ?? 'sandboxed';
-    const initialContext = this.buildContext(mount.anchor);
-    const onFault = (code: StarFaultCode, message: string) => {
-      this.engine.reportFault(mount.id, code, message);
-    };
-    const render: StarRenderSpec = mount.render;
-
-    if (render.kind === 'iframe') {
-      return mountIframeHost({
-        engine: this.engine,
-        container,
-        mountId: mount.id,
-        ownerId: mount.ownerId,
-        anchor: mount.anchor,
-        scopeId: mount.scopeId,
-        trust,
-        title: mount.title,
-        spec: render,
-        anchorElement: target,
-        initialContext,
-        onFault,
-      });
-    }
-
-    if (render.kind === 'shadow') {
-      return mountShadowHost({
-        engine: this.engine,
-        container,
-        mountId: mount.id,
-        ownerId: mount.ownerId,
-        anchor: mount.anchor,
-        scopeId: mount.scopeId,
-        trust,
-        spec: render,
-        anchorElement: target,
-        initialContext,
-        onFault,
-      });
-    }
-
-    // element 载体
-    const bridge = this.engine.createRuntimeBridge(
-      {
-        ownerId: mount.ownerId,
-        mountId: mount.id,
-        anchor: mount.anchor,
-        scopeId: mount.scopeId,
-        trust,
-        anchorElement: target,
-        getContext: () => this.buildContext(mount.anchor),
-      },
-      true,
-    );
-    let elementCleanup: (() => void) | null = null;
-    let updateContextFn: ((ctx: AnchorContext) => void) | null = null;
-    try {
-      const result = render.render({
-        mount,
-        anchorElement: target,
-        anchorContext: initialContext,
-        bridge,
-        onFault,
-      });
-      if (typeof result === 'function') {
-        elementCleanup = result;
-      } else if (result instanceof HTMLElement) {
-        container.appendChild(result);
-      } else if (result && typeof result === 'object' && 'element' in result) {
-        container.appendChild(result.element);
-        updateContextFn = result.updateContext ?? null;
-        elementCleanup = result.cleanup ?? null;
-      }
-    } catch (error) {
-      onFault('mount-error', error instanceof Error ? error.message : String(error));
-    }
-
-    return {
-      updateContext(ctx: AnchorContext) {
-        try {
-          updateContextFn?.(ctx);
-        } catch (error) {
-          onFault('runtime-error', error instanceof Error ? error.message : String(error));
-        }
-      },
-      setVisible(visible: boolean) {
-        bridge.setVisible(visible);
-      },
-      dispose() {
-        try {
-          elementCleanup?.();
-        } catch {
-          // ignore
-        }
-        bridge.dispose();
-        container.innerHTML = '';
-      },
-    };
   }
 
   private createFaultProxy(
@@ -759,6 +690,18 @@ export class DomTargetManager {
       // ignore
     }
     inst.proxy.remove();
+    if (this.layerPortalEl && !this.layerPortalEl.childElementCount) {
+      this.layerPortalEl.remove();
+      this.layerPortalEl = null;
+    }
+  }
+
+  private restoreMarker(el: HTMLElement) {
+    if (el.getAttribute('data-star-replaced') !== this.replacedTargets.get(el)) return;
+    const original = this.originalMarkers.get(el);
+    if (original == null) el.removeAttribute('data-star-replaced');
+    else el.setAttribute('data-star-replaced', original);
+    this.originalMarkers.delete(el);
   }
 
   private teardownAllMounts(): void {
@@ -770,7 +713,7 @@ export class DomTargetManager {
     }
     this.faultProxies.clear();
     for (const [el] of this.replacedTargets) {
-      el.removeAttribute('data-star-replaced');
+      this.restoreMarker(el);
     }
     this.replacedTargets.clear();
     for (const [el, anchor] of this.stampedStyleTargets) {
@@ -779,6 +722,8 @@ export class DomTargetManager {
       }
     }
     this.stampedStyleTargets.clear();
+    this.styleEl?.remove();
+    this.styleEl = null;
   }
 
   private buildContext(anchor: string): AnchorContext {
@@ -803,12 +748,13 @@ export class DomTargetManager {
     if (this.styleEl || typeof document === 'undefined') return;
     const style = document.createElement('style');
     style.setAttribute('data-stars-dom-targets', 'true');
+    const scope = this.engine.scopeKey ? `[data-stars-root="${this.engine.scopeKey}"] ` : '';
     style.textContent = [
       '[data-star-replaced] { display: none !important; }',
       'star-mount-proxy { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }',
       'star-mount-proxy[data-star-block="true"] { display: block; width: 100%; flex-shrink: 0; }',
       'star-mount-proxy[data-star-role="replace"] { display: block; min-width: 0; max-width: 100%; }',
-    ].join('\n');
+    ].map(rule => scope + rule).join('\n');
     document.head.appendChild(style);
     this.styleEl = style;
   }
@@ -820,15 +766,16 @@ export class DomTargetManager {
     portal.setAttribute('data-stars-target-portal', 'true');
     portal.setAttribute('data-stars-internal', 'true');
     portal.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:40;';
+    if (this.engine.scopeKey) portal.dataset.starsPortal = this.engine.scopeKey;
     document.body.appendChild(portal);
     this.layerPortalEl = portal;
     return portal;
   }
 
-  private ensureObserver(): void {
+  private ensureObserver(root: ParentNode): void {
+    if (this.observer && root !== this.observedRoot) this.stopObserver();
+    this.observedRoot = root;
     if (this.observer || typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
-    const root = this.engine.getTargetRoot() ?? document.body ?? document.documentElement;
-    if (!root) return;
     this.observer = new MutationObserver((records) => {
       // 忽略繁星自身代理节点变动，防止自触发递归
       let hasExternalMutation = false;
@@ -853,6 +800,7 @@ export class DomTargetManager {
   }
 
   private stopObserver(): void {
+    this.observedRoot = null;
     if (this.observer) {
       this.observer.disconnect();
       this.observer = null;

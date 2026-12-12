@@ -5,13 +5,12 @@ import type {
   LiveAnchorHandle,
   ReplaceMount,
   StarFault,
-  StarFaultCode,
   StarMount,
-  StarRenderSpec,
 } from '../types';
 import type { StarsEngine } from '../core/engine';
-import { mountIframeHost, type MountedSandboxHandle } from '../sandbox/iframe-host';
-import { mountShadowHost } from '../sandbox/shadow-host';
+import type { MountedSandboxHandle } from '../sandbox/iframe-host';
+import { mountView } from '../core/mount-view';
+import { boundary, nearestEngine } from '../host/scope';
 
 interface ActiveRenderedMount {
   key: string;
@@ -29,7 +28,7 @@ const connectedAnchors = new Set<StarAnchorElement>();
 export function setDefaultStarsEngine(engine: StarsEngine | null): void {
   defaultEngine = engine;
   for (const anchor of connectedAnchors) {
-    if (!anchor.hasAttribute('engine')) {
+    if (!anchor.hasAttribute('engine') && nearestEngine(anchor) === undefined) {
       anchor.rebindEngine();
     }
   }
@@ -66,6 +65,15 @@ export function registerStarsEngine(name: string, engine: StarsEngine): () => vo
 
 export function getRegisteredStarsEngine(name: string): StarsEngine | null {
   return namedEngines.get(name.trim()) ?? null;
+}
+
+/** Only rebind anchors whose nearest root changed, including anchors in Shadow DOM. */
+export function updateAnchorOwners(change: () => void) {
+  const previous = new Map([...connectedAnchors].map(el => [el, el.engine]));
+  change();
+  for (const [el, old] of previous) {
+    if (el.isConnected && el.engine !== old) el.rebindEngine();
+  }
 }
 
 const ANCHOR_SHADOW_STYLES = `
@@ -329,6 +337,8 @@ export class StarAnchorElement extends HTMLElement {
   }
 
   get engine(): StarsEngine | null {
+    const scoped = nearestEngine(this);
+    if (scoped !== undefined) return scoped;
     if (this.boundEngine) return this.boundEngine;
     const engineId = this.getAttribute('engine')?.trim();
     if (engineId) return namedEngines.get(engineId) ?? null;
@@ -409,7 +419,7 @@ export class StarAnchorElement extends HTMLElement {
   refresh(): void {
     const engine = this.engine;
     const anchor = this.anchorName;
-    if (!engine || !anchor) {
+    if (!engine || !anchor || (engine.hostId && engine.getProtectedSelectors().some(sel => this.closest(sel)))) {
       this.teardownAllRendered();
       this.slotDefault.hidden = false;
       this.slotReplace.hidden = true;
@@ -420,6 +430,10 @@ export class StarAnchorElement extends HTMLElement {
 
     const ctx = this.getContext();
     const plan = engine.resolveAnchor(anchor, ctx);
+    if (this.querySelector(boundary) || (engine.hostId && engine.getProtectedSelectors().some(sel => this.querySelector(sel)))) {
+      plan.activeReplace = null;
+      plan.layers = { backdrop: [], overlay: [] };
+    }
 
     const desired: Array<{
       mount: InsertMount | ReplaceMount | LayerMount;
@@ -496,7 +510,7 @@ export class StarAnchorElement extends HTMLElement {
       const wrapper = this.createWrapper(item.mount, item.slotKey);
       placeInOrder(item.container, wrapper);
 
-      const handle = this.mountRenderSpec(engine, item.mount, wrapper, ctx);
+      const handle = mountView(engine, item.mount, wrapper, this, ctx);
       this.rendered.set(item.mount.id, {
         key: item.mount.id,
         signature: sig,
@@ -533,117 +547,6 @@ export class StarAnchorElement extends HTMLElement {
       }
     }
     return wrapper;
-  }
-
-  private mountRenderSpec(
-    engine: StarsEngine,
-    mount: InsertMount | ReplaceMount | LayerMount,
-    wrapper: HTMLElement,
-    ctx: AnchorContext,
-  ): MountedSandboxHandle {
-    const trust = mount.trust ?? 'sandboxed';
-    const onFault = (code: StarFaultCode, message: string) => {
-      engine.reportFault(mount.id, code, message);
-    };
-
-    const render: StarRenderSpec = mount.render;
-    if (render.kind === 'iframe') {
-      return mountIframeHost({
-        engine,
-        container: wrapper,
-        mountId: mount.id,
-        ownerId: mount.ownerId,
-        anchor: mount.anchor,
-        scopeId: ctx.scopeId,
-        trust,
-        title: mount.title,
-        spec: render,
-        anchorElement: this,
-        initialContext: ctx,
-        onFault,
-      });
-    }
-
-    if (render.kind === 'shadow') {
-      return mountShadowHost({
-        engine,
-        container: wrapper,
-        mountId: mount.id,
-        ownerId: mount.ownerId,
-        anchor: mount.anchor,
-        scopeId: ctx.scopeId,
-        trust,
-        spec: render,
-        anchorElement: this,
-        initialContext: ctx,
-        onFault,
-      });
-    }
-
-    // 原生 DOM / 框架适配载体（仅 trusted 可用）
-    if (trust !== 'trusted') {
-      onFault('trust-violation', `信任级别 "${trust}" 不允许使用 element 载体`);
-      return { updateContext() {}, setVisible() {}, dispose() {} };
-    }
-
-    const bridge = engine.createRuntimeBridge(
-      {
-        ownerId: mount.ownerId,
-        mountId: mount.id,
-        anchor: mount.anchor,
-        scopeId: ctx.scopeId,
-        trust,
-        anchorElement: this,
-      },
-      true,
-    );
-    let cleanup: (() => void) | undefined;
-    let updateCtxFn: ((nextCtx: AnchorContext) => void) | undefined;
-    let mountedEl: HTMLElement | null = null;
-    try {
-      const result = render.render({
-        mount,
-        anchorElement: this,
-        anchorContext: ctx,
-        bridge,
-        onFault,
-      });
-      if (typeof result === 'function') {
-        cleanup = result;
-      } else if (result instanceof HTMLElement) {
-        mountedEl = result;
-        wrapper.appendChild(result);
-      } else if (result && typeof result === 'object' && 'element' in result) {
-        mountedEl = result.element;
-        updateCtxFn = result.updateContext;
-        cleanup = result.cleanup;
-        wrapper.appendChild(result.element);
-      }
-    } catch (error) {
-      onFault('mount-error', error instanceof Error ? error.message : String(error));
-    }
-
-    return {
-      updateContext(nextCtx: AnchorContext) {
-        try {
-          updateCtxFn?.(nextCtx);
-        } catch (error) {
-          onFault('runtime-error', error instanceof Error ? error.message : String(error));
-        }
-      },
-      setVisible(visible: boolean) {
-        bridge.setVisible(visible);
-      },
-      dispose() {
-        try {
-          cleanup?.();
-        } catch {
-          // ignore cleanup failure
-        }
-        mountedEl?.remove();
-        bridge.dispose();
-      },
-    };
   }
 
   private renderFaultFallbacks(
@@ -857,7 +760,10 @@ export function defineStarAnchor(
   tagName = 'star-anchor',
   engineId?: string,
 ): () => void {
-  const unregister = engineId ? registerStarsEngine(engineId, engine) : (setDefaultStarsEngine(engine), () => {});
+  if (!engineId) setDefaultStarsEngine(engine);
+  const unregister = engineId ? registerStarsEngine(engineId, engine) : () => {
+    if (defaultEngine === engine) setDefaultStarsEngine(null);
+  };
   if (typeof customElements !== 'undefined' && !customElements.get(tagName)) {
     customElements.define(tagName, class extends StarAnchorElement {});
   }

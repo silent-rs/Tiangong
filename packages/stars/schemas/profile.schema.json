@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Stars Site Profile v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "version", "plugins"],
+  "definitions": {
+    "text": { "type": "string", "pattern": "\\S" },
+    "anchor": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$" }
+  },
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "$ref": "#/definitions/text" },
+    "version": { "$ref": "#/definitions/text" },
+    "host": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "root": { "$ref": "#/definitions/text" }, "mode": { "enum": ["attach", "standalone"] } }
+    },
+    "routes": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^/" } },
+    "protectedSelectors": { "type": "array", "items": { "$ref": "#/definitions/text" } },
+    "targets": {
+      "type": "object", "propertyNames": { "$ref": "#/definitions/anchor" },
+      "additionalProperties": {
+        "type": "object", "required": ["selector"], "additionalProperties": false,
+        "properties": { "selector": { "$ref": "#/definitions/text" }, "match": { "enum": ["one", "all"] } }
+      }
+    },
+    "plugins": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["id"], "additionalProperties": false,
+        "dependencies": { "integrity": ["source"] },
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+          "source": { "$ref": "#/definitions/text" },
+          "integrity": { "type": "string", "pattern": "^sha256-[A-Za-z0-9+/]{43}=$" },
+          "enabled": { "type": "boolean" },
+          "route": { "$ref": "#/definitions/text" },
+          "overrides": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object", "additionalProperties": false,
+              "properties": { "anchor": { "$ref": "#/definitions/anchor" }, "order": { "type": "number" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}

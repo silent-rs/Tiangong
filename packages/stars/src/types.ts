@@ -98,7 +98,17 @@ export type CommandHandler = (
 ) => unknown | Promise<unknown>;
 
 /** 原生 DOM 渲染载体上下文（适用于框架无关或宿主适配组件）。 */
+export interface ViewIdentity {
+  hostId?: string;
+  pluginId: string;
+  contributionId: string;
+  mountId: string;
+  targetId: string;
+  instanceId: string;
+}
+
 export interface ElementMountContext {
+  identity?: ViewIdentity;
   mount: StarMount;
   anchorElement: HTMLElement;
   anchorContext: AnchorContext;
@@ -167,6 +177,7 @@ export type StarRenderSpec =
 
 /** 挂载项公共字段。 */
 export interface StarMountBase {
+  contributionId?: string;
   /** 挂载唯一 ID（同 ID 重复挂载执行原地更新，适合 LLM 迭代热更新）。 */
   id: string;
   /** 归属者 ID（插件 ID 或临时会话/生成分组 ID），用于原子回收。 */
@@ -256,7 +267,7 @@ export interface StarFault {
 }
 
 /** 宿主桥接调用上下文（权威身份由宿主硬绑定，不信任沙箱自报）。 */
-export interface BridgeCallContext {
+export interface BridgeCallContext extends Partial<ViewIdentity> {
   ownerId: string;
   mountId: string;
   anchor: string;
@@ -313,6 +324,7 @@ export interface RuntimeBridgeClient {
 
 /** 宿主通过探针下发给沙箱的主题与锚点上下文消息。 */
 export interface StarsHostContextMessage {
+  identity?: ViewIdentity;
   type?: string;
   channel?: string;
   theme: ThemeMode;
@@ -478,6 +490,8 @@ export type FaultFallbackRenderer = (
 
 /** `StarsEngine` 构造选项。 */
 export interface StarsEngineOptions {
+  /** Scoped runtime only. CSS key is generated internally, never a user selector. */
+  hostScope?: { id: string; key: string };
   /** DOM 锚点属性名，默认 `data-star-anchor`。 */
   anchorAttribute?: string;
   /** 根锚点 ID（允许叠加 `cssTokens`），默认 `app.root`。 */

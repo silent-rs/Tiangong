@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body{margin:0;color:#184882;background:#e6f2ff;font:600 16px/36px system-ui;text-align:center;border-radius:8px}time{font-variant-numeric:tabular-nums}</style>
+<time></time>
+<script>
+  function tick() { document.querySelector('time').textContent = new Date().toLocaleTimeString('zh-CN'); }
+  tick();
+  setInterval(tick, 1000);
+</script>

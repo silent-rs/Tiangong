@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "clock",
+  "version": "1.0.0",
+  "mounts": [
+    {
+      "id": "clock.inline", "anchor": "app.tools", "op": "insert", "position": "append",
+      "entry": "./index.html", "autoSize": "both", "minWidth": 112, "minHeight": 36,
+      "integrity": "sha256-KBOvHea5zmXt6eh5kii+tYwgMvAwpAB1FLTTnf/rzyI="
+    },
+    {
+      "id": "clock.page", "anchor": "app.root", "op": "replace",
+      "entry": "./index.html", "autoSize": "height", "minHeight": 36,
+      "integrity": "sha256-KBOvHea5zmXt6eh5kii+tYwgMvAwpAB1FLTTnf/rzyI="
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # 繁星（Stars）—— 面向新建及存量 Web 系统的纯前端动态插件平台架构设计方案
 
-> **评审稿，非发布说明。** 基线：`0d45fddc`（含 #820、#821）。当前可用 API 以 [包 README](../README.md) 和 [公开导出](../src/index.ts) 为准。下文的 `Stars.attach`、`<stars-host>`、Profile、CLI、Gateway 和 Studio 是目标契约，尚非可用产品。
+> **评审稿，非发布说明。** 基线：`0d45fddc`（含 #820、#821）。当前可用 API 以 [包 README](../README.md) 和 [公开导出](../src/index.ts) 为准。P0 已实现 `Stars.attach`、`<stars-host>`、Profile v1 与浏览器分发，详见 [P0 接入说明](../README.md)。本文仍包含后续阶段目标，特别是 DOM Provider、CLI、Gateway 和 Studio，不能视为已有接口。
 
 ## 1. 先用三个场景定义成功
 
@@ -156,19 +156,13 @@ async function teardown() { await host.dispose(); }
     "order.list": { "selector": "#orders tbody", "match": "one" }
   },
   "protectedSelectors": ["[data-sensitive]", "[role=alertdialog]"],
-  "states": {
-    "state.order.visibleCount": {
-      "source": "dom", "target": "order.list", "select": "tr[data-order-row]",
-      "extract": "count", "route": "orders.list"
-    }
-  },
   "plugins": [
     { "id": "order-summary", "source": "./plugins/order-summary/star.json", "enabled": true, "route": "orders.list" }
   ]
 }
 ```
 
-`count` 在这里表示渲染到当前表体且符合选择条件的行数，不是全库总数，也不是视口内像素可见行数。虚拟列表或分页系统如需业务总数，改由宿主 Provider 发布。目标不存在表示数据未就绪，区别于已挂载空表的 `0`。
+P0 只加载站点与插件，`state.order.visibleCount` 由宿主主动提供。P1 再增加声明式 DOM Provider；届时 `count` 表示渲染到当前表体且符合选择条件的行数，不是全库总数，也不是视口内像素可见行数。虚拟列表或分页系统如需业务总数，改由宿主 Provider 发布。目标不存在表示数据未就绪，区别于已挂载空表的 `0`。
 
 ### 5.2 插件文件 `plugins/order-summary/star.json`（沿用清单 v1）
 

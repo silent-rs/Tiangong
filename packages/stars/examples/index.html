@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stars · 静态站点接入</title>
+<style>body{max-width:48rem;margin:10vh auto;padding:1rem;font:16px/1.6 system-ui;color:#182842}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ccd4e0}input{padding:.6rem;font:inherit}a{color:#2052b8}</style>
+<main id="app">
+  <header><h1>订单记录</h1></header>
+  <p>原系统输入框与右上角的插件独立运行。</p>
+  <input aria-label="订单备注" placeholder="订单备注">
+</main>
+<p><a href="./standalone.html">查看纯插件自举示例</a></p>
+<script defer src="../stars.js" data-stars-root="#app" data-stars-profile="./site.json"></script>
+</html>

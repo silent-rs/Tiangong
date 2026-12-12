@@ -7,12 +7,14 @@ import type {
   StarRenderSpec,
 } from '../types';
 import type { PopoverController, StarsEngine } from '../core/engine';
+import { nearestEngine } from '../host/scope';
 import { mountIframeHost, type MountedSandboxHandle } from '../sandbox/iframe-host';
 import { mountShadowHost } from '../sandbox/shadow-host';
 
 interface ActivePopover {
   id: string;
   ownerId: string;
+  sourceViewId?: string;
   sourceMountId: string;
   panel: HTMLElement;
   sandbox: MountedSandboxHandle;
@@ -32,8 +34,16 @@ export class PopoverHost implements PopoverController {
   private readonly onDocKeyDown: (ev: KeyboardEvent) => void;
 
   constructor(private readonly engine: StarsEngine) {
+    const belongsHere = (event: Event) => {
+      const el = event.target;
+      if (!(el instanceof Element)) return !engine.scopeKey;
+      const portal = el.closest('[data-stars-portal]');
+      if (portal) return portal.getAttribute('data-stars-portal') === engine.scopeKey;
+      const owner = nearestEngine(el);
+      return owner === engine || (owner === undefined && !engine.scopeKey);
+    };
     this.onDocPointerDown = (ev) => {
-      if (this.active.size === 0) return;
+      if (this.active.size === 0 || !belongsHere(ev)) return;
       const target = ev.target as Node | null;
       for (const [id, pop] of [...this.active.entries()]) {
         if (target && (pop.panel.contains(target) || pop.anchorEl?.contains(target))) {
@@ -43,7 +53,7 @@ export class PopoverHost implements PopoverController {
       }
     };
     this.onDocKeyDown = (ev) => {
-      if (ev.key === 'Escape' && this.active.size > 0) {
+      if (ev.key === 'Escape' && this.active.size > 0 && belongsHere(ev)) {
         this.dismissAll();
       }
     };
@@ -60,9 +70,9 @@ export class PopoverHost implements PopoverController {
     resolvedMount?: PopoverMount,
   ): void {
     if (typeof document === 'undefined') return;
-    const layer = this.ensureLayer();
+
     // 同一来源重复调用 ui.present 视为切换/刷新，避免浮层堆叠
-    const popId = `${ctx.ownerId}:${ctx.mountId}:${request.view ?? 'inline'}`;
+    const popId = `${ctx.ownerId}:${ctx.instanceId ?? ctx.mountId}:${request.view ?? 'inline'}`;
     if (this.active.has(popId)) {
       this.close(popId);
     }
@@ -86,7 +96,7 @@ export class PopoverHost implements PopoverController {
     panel.style.overflow = 'hidden';
 
     positionPanel(panel, ctx.anchorElement, placement, width, height);
-    layer.appendChild(panel);
+    this.ensureLayer().appendChild(panel);
 
     const renderSpec: StarRenderSpec = resolvedMount
       ? resolvedMount.render
@@ -147,6 +157,7 @@ export class PopoverHost implements PopoverController {
     this.active.set(popId, {
       id: popId,
       ownerId: ctx.ownerId,
+      sourceViewId: ctx.instanceId,
       sourceMountId: ctx.mountId,
       panel,
       sandbox,
@@ -159,12 +170,21 @@ export class PopoverHost implements PopoverController {
     if (!entry) return;
     this.active.delete(popId);
     entry.sandbox.dispose();
+    const restore = entry.panel.contains(document.activeElement);
     entry.panel.remove();
+    if (restore && entry.anchorEl?.isConnected) entry.anchorEl.focus({ preventScroll: true });
+    if (!this.active.size) this.layer?.remove();
   }
 
   dismissByOwner(ownerId: string): void {
     for (const [id, entry] of [...this.active.entries()]) {
       if (entry.ownerId === ownerId) this.close(id);
+    }
+  }
+
+  dismissByView(id: string): void {
+    for (const entry of this.active.values()) {
+      if (entry.sourceViewId === id) this.close(entry.id);
     }
   }
 
@@ -199,6 +219,8 @@ export class PopoverHost implements PopoverController {
     layer.style.inset = '0';
     layer.style.zIndex = '2147483000';
     layer.style.pointerEvents = 'none';
+    layer.dataset.starsInternal = 'true';
+    if (this.engine.scopeKey) layer.dataset.starsPortal = this.engine.scopeKey;
     document.body.appendChild(layer);
     this.layer = layer;
     return layer;
