@@ -419,7 +419,7 @@ export class StarAnchorElement extends HTMLElement {
   refresh(): void {
     const engine = this.engine;
     const anchor = this.anchorName;
-    if (!engine || !anchor || (engine.hostId && engine.getProtectedSelectors().some(sel => this.closest(sel)))) {
+    if (!engine || !anchor) {
       this.teardownAllRendered();
       this.slotDefault.hidden = false;
       this.slotReplace.hidden = true;
@@ -429,7 +429,7 @@ export class StarAnchorElement extends HTMLElement {
     }
 
     const ctx = this.getContext();
-    const plan = engine.resolveAnchor(anchor, ctx);
+    const plan = engine.resolveAnchor(anchor, ctx, this);
     if (this.querySelector(boundary) || (engine.hostId && engine.getProtectedSelectors().some(sel => this.querySelector(sel)))) {
       plan.activeReplace = null;
       plan.layers = { backdrop: [], overlay: [] };
