@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布标签，留空时使用 v0.18.2"
+        description: "发布标签，默认读取 Cargo.toml 工作区版本；仅 OSS 补发可指定历史标签"
         required: false
         type: string
       release_draft:
@@ -36,7 +36,42 @@ defaults:
     shell: bash
 
 jobs:
+  resolve-release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve and verify release version
+        id: release
+        shell: python
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          OSS_ONLY: ${{ inputs.oss_only }}
+        run: |
+          import json, os, re, tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path('Cargo.toml').read_text())['workspace']['package']['version']
+          expected = f'v{version}'
+          tag = (os.environ['GITHUB_REF_NAME'] if os.environ['GITHUB_REF_TYPE'] == 'tag'
+                 else os.environ['REQUESTED_TAG'] or expected)
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?', tag):
+              raise SystemExit('Invalid release tag')
+          # 仅镜像 OSS 时允许指定历史版本，不要求与当前源码一致。
+          if os.environ['OSS_ONLY'] != 'true':
+              if tag != expected:
+                  raise SystemExit(f'Release tag {tag} does not match {expected}')
+              for path in ('frontend/package.json', 'src-tauri/tauri.conf.json'):
+                  if json.loads(Path(path).read_text())['version'] != version:
+                      raise SystemExit(f'{path} version must match Cargo.toml ({version})')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'tag={tag}', file=output)
+
   publish-tauri:
+    needs: resolve-release
     name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.platform }}
     if: ${{ !inputs.oss_only }}
@@ -63,27 +98,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve release options
-        id: release
-        run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            tag="$GITHUB_REF_NAME"
-            draft="false"
-          else
-            tag="${{ inputs.tag }}"
-            if [[ -z "$tag" ]]; then
-              tag="v0.18.2"
-            fi
-            draft="${{ inputs.release_draft }}"
-          fi
-
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "draft=$draft" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
         id: release_notes
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
         run: |
           git fetch --force --tags
 
@@ -263,10 +282,10 @@ jobs:
           APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
         with:
           projectPath: .
-          tagName: ${{ steps.release.outputs.tag }}
-          releaseName: "天工 v0.18.2"
+          tagName: ${{ needs.resolve-release.outputs.tag }}
+          releaseName: "天工 ${{ needs.resolve-release.outputs.tag }}"
           releaseBody: ${{ steps.release_notes.outputs.body }}
-          releaseDraft: ${{ steps.release.outputs.draft }}
+          releaseDraft: ${{ github.ref_type != 'tag' && inputs.release_draft }}
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
@@ -298,10 +317,10 @@ jobs:
 
   upload-to-oss:
     name: Upload to Aliyun OSS
-    needs: publish-tauri
+    needs: [resolve-release, publish-tauri]
     runs-on: ubuntu-22.04
     # oss_only=true 时跳过构建，仅把已有 Release 重新镜像到 OSS（补发历史版本）
-    if: ${{ always() && (needs.publish-tauri.result == 'success' || (inputs.oss_only && needs.publish-tauri.result == 'skipped')) }}
+    if: ${{ always() && needs.resolve-release.result == 'success' && (needs.publish-tauri.result == 'success' || (inputs.oss_only && needs.publish-tauri.result == 'skipped')) }}
     env:
       OSS_BASE: https://silent-tiangong.oss-cn-hangzhou.aliyuncs.com
       OSS_BUCKET: oss://silent-tiangong
@@ -309,25 +328,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve release tag
-        id: release
-        run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            tag="$GITHUB_REF_NAME"
-          else
-            tag="${{ inputs.tag }}"
-            if [[ -z "$tag" ]]; then
-              tag="v0.18.2"
-            fi
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       # 以 GitHub Release 的 latest.json 为唯一事实来源：清单引用了哪些产物就镜像哪些，
       # 不再按扩展名白名单挑选（曾漏传 .app.tar.gz/.deb/.rpm，导致 OSS 上的更新地址 404）。
       - name: Download release assets referenced by latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
         run: |
           mkdir -p oss-upload
           cd oss-upload
@@ -373,7 +380,7 @@ jobs:
       - name: Prepare OSS latest.json
         working-directory: oss-upload
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
         run: |
           python3 ../scripts/ci/oss_release_manifest.py rewrite \
             latest.json ../oss-latest.json "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$OSS_BASE"
@@ -405,7 +412,7 @@ jobs:
       - name: Upload version assets to OSS
         working-directory: oss-upload
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
         run: |
           # 对象路径与 rewrite 生成的 URL 一致：<tag>/<文件名>
           while IFS= read -r f; do

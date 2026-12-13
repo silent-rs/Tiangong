@@ -1,0 +1,55 @@
+# 天工插件繁星化清单
+
+[宿主接入 PR #824](https://github.com/silent-rs/Tiangong/pull/824) 合并时，[plugins/](../plugins/) 下 22 个插件中，19 个声明了 27 个 UI 入口。截图输入已接入，剩余 18 个插件、26 个入口可分批迁移。`analyze-attachment`、`command`、`fetch` 没有 UI 入口，无需迁移。
+
+每项对应 `plugin.json` 中的一个插件 ID 和 Slot。建议先做单入口，再处理跨视图联动和实例资源。每迁完一项，按[接入指南](plugin-development.md#繁星视图接入天工)检查构建产物中的 `stars-ui` 声明，验证启停、重挂无重复视图或残留订阅，再勾选并附上 PR。优先原位渲染，不必为了迁移改变入口位置或扩大权限。
+
+## 已接入的参考实现
+
+- [x] `screenshot-input` · `global.command` — [截图按钮](../plugins/screenshot-input/index.html)通过 `chat.composer.actions` 锚点插入主窗口输入区。
+
+## 第一批：单入口设置页
+
+建议从 `prompt` 开始，验证独立配置页关闭再打开后能读回修改，再复用到其他设置页。
+
+- [ ] `prompt` · `settings.plugin-page` — 编辑、保存和回读提示词。
+- [ ] `index` · `settings.plugin-page` — 检查索引状态刷新。
+- [ ] `memory` · `settings.plugin-page` — 检查记忆列表加载和更新。
+- [ ] `skill` · `settings.plugin-page` — 检查技能列表和启停状态。
+- [ ] `generate-image-openai` · `settings.plugin-page` — 检查生图配置保存与敏感字段展示。
+- [ ] `mcp` · `settings.plugin-page` — 检查服务配置与连接状态。
+
+## 第二批：会话与消息
+
+同开两个会话，切换后确认动作、消息和异步结果仍归属原会话。
+
+- [ ] `coding` · `session.input-status` — 状态随会话切换。
+- [ ] `computer-use` · `session.input-action` — 验证恢复窗口动作。
+- [ ] `fs` · `session.message-item` — 文件工具视图对应正确的工具调用。
+- [ ] `interaction` · `session.interaction` — 验证提交、取消和超时只结算一次；宿主权限提示仍在保护区内。
+- [ ] `bot` · `settings.plugin-page` — 核对各平台配置与登录状态。
+- [ ] `bot` · `session.message-item` — 核对 IM 消息来源与内容。
+- [ ] `scheduler` · `settings.plugin-page` — 验证定时任务编辑与启停。
+- [ ] `scheduler` · `session.message-item` — 核对任务消息与对应任务。
+
+## 第三批：拓展区应用
+
+验证标签切换、弹出和停靠。对声明 `instance_resources` 的应用，用业务 `app.instance_id` 归属资源，不能把视图重挂当作业务实例关闭。
+
+- [ ] `workspace-files` · `extension.tab` — 切换工作区后文件树不串目录。
+- [ ] `plugin-creator` · `extension.tab` — 检查构建状态与日志订阅。
+- [ ] `subagent` · `extension.tab` — 核对智能体列表和选中项。
+- [ ] `subagent` · `session.message-item` — 消息与对应智能体匹配。
+- [ ] `browser` · `extension.tab` — 重挂后浏览实例仍可用，关闭一个标签不影响其他实例。
+- [ ] `terminal` · `extension.tab` — 重挂不断开 PTY，关闭实例后释放对应资源。
+
+## 第四批：火山引擎语音联动
+
+按配置、录音和朗读分别迁移。新旧入口并存期间，重点检查停止录音、切换会话和停用插件时的清理。
+
+- [ ] `volcengine` · `settings.plugin-page` — 保存并回读语音配置。
+- [ ] `volcengine` · `session.input-action` — 验证录音启动与停止。
+- [ ] `volcengine` · `session.input-overlay` — 覆盖层跟随录音状态出现和消失。
+- [ ] `volcengine` · `session.message-item` — 语音气泡对应正确消息。
+- [ ] `volcengine` · `session.message-action` — 验证逐条朗读与停止。
+- [ ] `volcengine` · `global.status-item` — 自动朗读开关与实际播放状态一致。
