@@ -1,7 +1,10 @@
-import { useEffect, useId, useMemo } from 'react';
-import type { AutoSizeMode, InsertPosition, LayerKind, StarMount } from 'stars-ui';
+import { useEffect, useId, useMemo, useRef } from 'react';
+import type { AutoSizeMode, InsertPosition, LayerKind, StarMount, StarAnchorElement } from 'stars-ui';
 import type { SandboxKind } from '@/api/tauri';
-import { getTiangongStarsRuntime } from './tiangongStars';
+import type { TiangongRuntime } from './tiangongStars';
+import type { HostMessageContext } from '@/components/pluginHostContext';
+import { entryResourceResolver } from './tiangongBridgeAdapter';
+import { registerPluginBeforeClose } from './pluginBeforeClose';
 
 export type StarsMetaOp = 'insert' | 'replace' | 'layer';
 
@@ -34,7 +37,7 @@ function sanitizeAnchorSegment(val: string): string {
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, '-')
-      .replace(/^[^a-z0-9]+/, 's') || 'item'
+      .replace(/^(?=[^a-z])/, 's') || 'item'
   );
 }
 
@@ -120,6 +123,7 @@ export function hasExternalStarsTarget(meta: StarsPluginMeta): boolean {
 
 export interface BuildStarsMountOptions {
   mountId: string;
+  instanceId?: string;
   pluginId: string;
   contributionId: string;
   sandbox: SandboxKind;
@@ -163,7 +167,14 @@ export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount 
   const autoSize: AutoSizeMode = meta.autoSize ?? defaultAutoSize;
   const render =
     sandbox === 'shadow'
-      ? { kind: 'shadow' as const, html }
+      ? {
+          kind: 'shadow' as const,
+          html,
+          resolveResource: entryResourceResolver(pluginId, contributionId, options.instanceId),
+          registerBeforeClose: options.instanceId
+            ? (handler: () => void | Promise<void>) => registerPluginBeforeClose(options.instanceId!, handler)
+            : undefined,
+        }
       : {
           kind: 'iframe' as const,
           html,
@@ -176,6 +187,7 @@ export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount 
   const base = {
     id: mountId,
     ownerId: pluginId,
+    contributionId,
     anchor,
     ...(meta.selector ? { selector: meta.selector } : {}),
     ...(sessionId && !external ? { scopeId: sessionId } : {}),
@@ -200,6 +212,10 @@ export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount 
 }
 
 export interface StarsSlotViewProps {
+  runtime: TiangongRuntime;
+  instanceId?: string;
+  message?: HostMessageContext;
+  workspace?: string | null;
   pluginId: string;
   contributionId: string;
   sandbox: SandboxKind;
@@ -216,6 +232,10 @@ export interface StarsSlotViewProps {
  * - 声明了外部目标时，不在原 Slot 留空占位（返回 `null`），交由根部 `DomTargetManager` 投射到任意位置。
  */
 export function StarsSlotView({
+  runtime,
+  instanceId,
+  message,
+  workspace,
   pluginId,
   contributionId,
   sandbox,
@@ -225,7 +245,8 @@ export function StarsSlotView({
   sessionId,
   visible = true,
 }: StarsSlotViewProps) {
-  const uid = useId().replace(/[^a-zA-Z0-9]/g, '') || 'inst';
+  const uid = 'v' + useId().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  const anchorRef = useRef<HTMLElement>(null);
   const external = hasExternalStarsTarget(meta);
   const localAnchorName = `slot.${sanitizeAnchorSegment(pluginId)}.${sanitizeAnchorSegment(contributionId)}.${uid}`;
   const mountId = `slot:${pluginId}:${contributionId}:${uid}`;
@@ -235,6 +256,7 @@ export function StarsSlotView({
     () =>
       buildStarsMountSpec({
         mountId,
+        instanceId,
         pluginId,
         contributionId,
         sandbox,
@@ -244,21 +266,47 @@ export function StarsSlotView({
         defaultAutoSize: className ? 'both' : 'none',
         sessionId,
       }),
-    [className, contributionId, html, localAnchorName, meta, mountId, pluginId, sandbox, sessionId],
+    [className, contributionId, html, instanceId, localAnchorName, meta, mountId, pluginId, sandbox, sessionId],
   );
 
-  useEffect(() => {
-    getTiangongStarsRuntime().hostState.setSlot(mountSpec.id, sessionId, visible);
-  }, [mountSpec, sessionId, visible]);
+  // 只传递调用方已授予此 Slot 的上下文。不能从选择器推断消息或从全局 Store 补路径。
+  const data = useMemo(() => ({
+    ...(sessionId || workspace ? { session: { id: sessionId ?? undefined, workspace: workspace ?? undefined } } : {}),
+    ...(instanceId ? { app: { instance_id: instanceId, visible } } : {}),
+    ...(message ? { message } : {}),
+  }), [instanceId, message, sessionId, visible, workspace]);
+  const context = useRef(data);
 
   useEffect(() => {
-    const { engine, hostState } = getTiangongStarsRuntime();
-    engine.mount(mountSpec);
+    context.current = data;
+    if (runtime.host.disposed) return;
+    runtime.hostState.setSlot(mountId, sessionId, visible, instanceId);
+    if (runtime.engine.getMount(mountId)) {
+      if (external) {
+        // Host.refresh 同步 DOM 目标；显式语义锚点由引擎独立更新。
+        if (!mountSpec.selector) runtime.engine.refreshAnchor(mountSpec.anchor);
+        runtime.host.refresh();
+      } else (anchorRef.current as StarAnchorElement | null)?.refresh();
+    }
+  }, [runtime, mountSpec, mountId, sessionId, visible, instanceId, data, external]);
+
+  useEffect(() => {
+    if (runtime.host.disposed) return;
+    const anchor = anchorRef.current as StarAnchorElement | null;
+    // React Portal 中的本地锚点可能位于窗口根外，显式关联所属引擎，不扩大 DOM 查询根。
+    if (anchor) anchor.engine = runtime.engine;
+    let release: (() => void) | undefined;
+    try {
+      release = runtime.mount({ ...mountSpec, getContextData: () => context.current }, anchor ?? undefined);
+    } catch (error) {
+      console.warn(`[tiangong:stars] 无法挂载 ${mountId}`, error);
+    }
     return () => {
-      hostState.removeSlot(mountSpec.id);
-      engine.unmount(mountSpec.id);
+      release?.();
+      runtime.hostState.removeSlot(mountId);
+      if (anchor) anchor.engine = null;
     };
-  }, [mountSpec]);
+  }, [runtime, mountSpec, mountId]);
 
   if (external) return null;
 
@@ -269,6 +317,7 @@ export function StarsSlotView({
       data-stars-slot-host={pluginId}
     >
       <star-anchor
+        ref={anchorRef}
         name={localAnchorName}
         scope={sessionId ?? undefined}
         inline={isInline ? true : undefined}

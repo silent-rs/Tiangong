@@ -1,95 +1,62 @@
 import type { BridgeAdapter, BridgeCallContext } from 'stars-ui';
 import { api } from '@/api/tauri';
 import { useStore } from '@/store/useStore';
+import type { createTiangongHostState } from './tiangongHostState';
 
-/**
- * 天工 Tauri 桥接适配器（供繁星 `StarsEngine` 注入，保持 `packages/stars/` 零 Tauri 依赖）：
- * - 按 `pluginId` 维护串行调用队列，避免同一插件多界面并发写入存储引发竞争；
- * - 从 `useStore` 动态读取当前活跃 `sessionId`（或使用挂载作用域 `ctx.scopeId`）透传至 Tauri IPC；
- * - `subscribe` 严格先挂好 `api.onBridgeEvent` 监听再发起 `api.bridgeSubscribe`，防首包事件丢失。
- */
-export function createTiangongBridgeAdapter(): BridgeAdapter {
-  const pluginCallQueues = new Map<string, Promise<void>>();
-
-  const resolveSessionId = (ctx: BridgeCallContext): string | undefined => {
-    if (ctx.scopeId) return ctx.scopeId;
-    const state = useStore.getState();
-    return state.activeSessionId ?? state.newConversationId ?? undefined;
-  };
-
+/** IPC 绑定的是天工标签，不是随渲染重建的 Stars 视图实例。 */
+export function createTiangongBridgeAdapter(
+  state: ReturnType<typeof createTiangongHostState>,
+  pluginIdOf: (owner: string) => string,
+): BridgeAdapter {
+  const queues = new Map<string, Promise<void>>();
   return {
-    call(ctx: BridgeCallContext, method: string, payload: string): Promise<string> {
-      const pluginId = ctx.ownerId;
-      const sessionId = resolveSessionId(ctx);
-      const prev = pluginCallQueues.get(pluginId) ?? Promise.resolve();
-
-      let resolveResult!: (value: string) => void;
-      let rejectResult!: (reason: unknown) => void;
-      const out = new Promise<string>((resolve, reject) => {
-        resolveResult = resolve;
-        rejectResult = reject;
+    subscribeState: state.subscribeState,
+    call(ctx: BridgeCallContext, method: string, payload: string) {
+      const pluginId = pluginIdOf(ctx.ownerId);
+      const slot = state.getSlot(ctx.mountId);
+      const { activeSessionId, newConversationId } = useStore.getState();
+      const sessionId = slot?.sessionId ?? ctx.scopeId ?? activeSessionId ?? newConversationId ?? undefined;
+      const previous = queues.get(pluginId) ?? Promise.resolve();
+      const result = previous.then(() => {
+        if (slot?.instanceId) return api.bridgeCall(pluginId, method, payload, sessionId, slot.instanceId);
+        return sessionId ? api.bridgeCall(pluginId, method, payload, sessionId) : api.bridgeCall(pluginId, method, payload);
       });
-
-      const next = prev.then(async () => {
-        try {
-          const res = sessionId
-            ? await api.bridgeCall(pluginId, method, payload, sessionId)
-            : await api.bridgeCall(pluginId, method, payload);
-          resolveResult(res);
-        } catch (error) {
-          rejectResult(error);
-        }
-      });
-      pluginCallQueues.set(pluginId, next);
-      void next.finally(() => {
-        if (pluginCallQueues.get(pluginId) === next) {
-          pluginCallQueues.delete(pluginId);
-        }
-      });
-      return out;
+      const end = result.then(() => {}, () => {});
+      queues.set(pluginId, end);
+      void end.then(() => { if (queues.get(pluginId) === end) queues.delete(pluginId); });
+      return result;
     },
-
-    async subscribe(
-      ctx: BridgeCallContext,
-      channel: string,
-      handler: (payload: string) => void,
-    ): Promise<() => void> {
-      const pluginId = ctx.ownerId;
+    async subscribe(ctx, channel, handler) {
+      const pluginId = pluginIdOf(ctx.ownerId);
+      const instance = state.getSlot(ctx.mountId)?.instanceId;
+      const args: [string?] = instance ? [instance] : [];
       let disposed = false;
-      let subscribed = false;
-
-      const unlisten = await api.onBridgeEvent((event) => {
-        if (disposed) return;
-        if (event.plugin_id !== pluginId || event.channel !== channel) return;
-        handler(event.payload);
+      // 先监听后订阅，避免错过工具调用重放的首包。
+      const stop = await api.onBridgeEvent(event => {
+        if (!disposed && event.plugin_id === pluginId && event.channel === channel) handler(event.payload);
       });
-
-      if (disposed) {
-        unlisten();
-        return () => {};
-      }
-
       try {
-        await api.bridgeSubscribe(pluginId, channel);
-        subscribed = true;
+        await api.bridgeSubscribe(pluginId, channel, ...args);
       } catch (error) {
-        unlisten();
+        stop();
         throw error;
       }
-
       return () => {
         if (disposed) return;
         disposed = true;
-        unlisten();
-        if (subscribed) {
-          api.bridgeUnsubscribe(pluginId, channel).catch(() => {});
-        }
+        stop();
+        void api.bridgeUnsubscribe(pluginId, channel, ...args).catch(() => {});
       };
     },
+  };
+}
 
-    async resolveResource(ownerId: string, mountId: string, path: string): Promise<string> {
-      const resource = await api.pluginReadEntryResource(ownerId, mountId, path);
-      return new TextDecoder().decode(new Uint8Array(resource.data));
-    },
+/** 每个贡献固定自己的资源基目录，不能拿 mountId 代替 contributionId。 */
+export function entryResourceResolver(pluginId: string, contributionId: string, instanceId?: string) {
+  return async (path: string) => {
+    const resource = instanceId
+      ? await api.pluginReadEntryResource(pluginId, contributionId, path, instanceId)
+      : await api.pluginReadEntryResource(pluginId, contributionId, path);
+    return new TextDecoder().decode(new Uint8Array(resource.data));
   };
 }

@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { registerPluginBeforeClose, type ShadowBeforeClose } from '../plugin-host/pluginBeforeClose';
+import { useContext, useEffect, useMemo, useRef } from 'react';
 import { api, type SandboxKind } from '../api/tauri';
 import { useResolvedTheme } from '../hooks/useTheme';
 import { PluginIframe } from './PluginIframe';
+import { StarsRuntimeContext } from '../plugin-host/tiangongStars';
 import { parseStarsPluginMeta, StarsSlotView } from '../plugin-host/StarsSlotView';
 import {
   hostContext,
@@ -48,10 +50,16 @@ export function PluginSandbox({
   visible,
   message,
 }: PluginSandboxProps) {
+  const runtime = useContext(StarsRuntimeContext);
   const starsMeta = useMemo(() => parseStarsPluginMeta(html), [html]);
-  if (starsMeta !== null && sandbox !== 'native' && sandbox !== 'webview') {
+  if (runtime !== null && starsMeta !== null && sandbox !== 'native' && sandbox !== 'webview') {
+    if (!runtime || runtime.host.disposed) return null;
     return (
       <StarsSlotView
+        runtime={runtime}
+        workspace={workspace}
+        instanceId={instanceId}
+        message={message}
         pluginId={pluginId}
         contributionId={contributionId}
         sandbox={sandbox}
@@ -112,15 +120,9 @@ interface DisposableHostBridge extends HostBridge {
 }
 
 type ShadowCleanup = () => void;
-type ShadowBeforeClose = () => void | Promise<void>;
 type HostContextHandler = (context: PluginHostContext) => void;
 
-const beforeCloseHandlersByInstance = new Map<string, Set<ShadowBeforeClose>>();
-
-export async function runPluginBeforeClose(instanceId: string): Promise<void> {
-  const handlers = [...(beforeCloseHandlersByInstance.get(instanceId) ?? [])];
-  await Promise.all(handlers.map((handler) => handler()));
-}
+export { runPluginBeforeClose } from '../plugin-host/pluginBeforeClose';
 
 interface ShadowRuntimeState {
   updateContext(context: PluginHostContext): void;
@@ -269,8 +271,6 @@ function ShadowContainer({
     let cancelled = false;
     const contextHandlers = new Set<HostContextHandler>();
     const cleanups: ShadowCleanup[] = [];
-    const beforeCloseHandlers = new Set<ShadowBeforeClose>();
-    if (instanceId) beforeCloseHandlersByInstance.set(instanceId, beforeCloseHandlers);
 
     const runCleanup = (cleanup: ShadowCleanup) => {
       try {
@@ -289,7 +289,7 @@ function ShadowContainer({
     };
 
     const registerBeforeClose = (handler: ShadowBeforeClose) => {
-      if (!cancelled) beforeCloseHandlers.add(handler);
+      if (!cancelled && instanceId) registerCleanup(registerPluginBeforeClose(instanceId, handler));
     };
 
     const onHostContextChange = (handler: HostContextHandler) => {
@@ -332,10 +332,6 @@ function ShadowContainer({
     return () => {
       cancelled = true;
       if (runtimeRef.current === runtime) runtimeRef.current = null;
-      if (instanceId && beforeCloseHandlersByInstance.get(instanceId) === beforeCloseHandlers) {
-        beforeCloseHandlersByInstance.delete(instanceId);
-      }
-      beforeCloseHandlers.clear();
       for (const cleanup of cleanups.reverse()) runCleanup(cleanup);
       contextHandlers.clear();
       bridge.dispose();

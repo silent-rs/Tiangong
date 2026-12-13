@@ -169,6 +169,8 @@ export type StarRenderSpec =
       kind: 'shadow';
       html: string;
       resolveResource?: (path: string) => Promise<string>;
+      /** 接入业务实例的保存钩子，视图销毁时仅注销。 */
+      registerBeforeClose?: (handler: () => void | Promise<void>) => () => void;
     }
   | {
       kind: 'element';
@@ -177,6 +179,8 @@ export type StarRenderSpec =
 
 /** 挂载项公共字段。 */
 export interface StarMountBase {
+  /** 宿主为此挂载单独提供的上下文，不写入 DOM 或共享给同锚点的其他插件。 */
+  getContextData?: () => Record<string, unknown>;
   contributionId?: string;
   /** 挂载唯一 ID（同 ID 重复挂载执行原地更新，适合 LLM 迭代热更新）。 */
   id: string;
@@ -504,6 +508,8 @@ export interface StarsEngineOptions {
   targetAliases?: Record<string, string>;
   /** 受保护的 DOM 选择器黑名单（禁止无埋点动态目标附着其自身、内部节点或包裹其的祖先 replace）。 */
   protectedSelectors?: readonly string[];
+  /** 宿主可在保护区内委派单个显式锚点。仅限指定挂载，不能放行选择器、受保护锚点名或安全模式。 */
+  protectedSlotMountId?: (element: HTMLElement) => string | undefined;
   /** 可选无埋点 DOM 观察根节点（默认 `document.body`）。 */
   targetRoot?: () => ParentNode | null;
   /** 连续故障熔断阈值（默认 3；`ephemeral` 首次故障即降级）。 */

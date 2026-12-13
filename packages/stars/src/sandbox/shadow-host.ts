@@ -167,7 +167,9 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         currentContext,
         onHostContextChange,
         registerCleanup,
-        () => {},
+        (handler: () => void | Promise<void>) => {
+          if (!disposed && spec.registerBeforeClose) registerCleanup(spec.registerBeforeClose(handler));
+        },
       );
       if (typeof returned === 'function') {
         registerCleanup(returned as () => void);

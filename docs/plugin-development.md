@@ -560,6 +560,15 @@ runtime?.registerCleanup(() => app.unmount());
 `registerCleanup` 不可省略。插件更新、禁用、卸载或 Slot 销毁时，宿主会调用登记的
 清理函数；事件订阅和定时器也应在 Vue 卸载阶段一并释放。
 
+### 繁星视图接入天工
+
+主窗口、独立配置页和插件弹窗分别通过 `Stars.attach` 建立窗口级 Host。同一窗口内，一个插件的多个贡献共享一次安装，视图按挂载分别回收。插件仍由天工发现，无需加载独立 Stars 脚本或额外的 Profile。
+
+- **原位渲染**：在入口 HTML 声明 `<meta name="stars-ui" content="1">`，不指定外部目标。普通对话框内只允许宿主明确放置的局部视图；权限提示和显式保护区不开放挂载。
+- **外部投射**：使用 `data-stars-anchor` 或 `data-stars-selector`，支持 `insert`、`replace` 和 `layer`。只有主窗口扫描 `global.command` 下带外部目标的入口。命中节点不授予该节点的业务数据访问权。
+- **上下文**：Shadow 通过 `hostContext.data` 读取首包、通过 `onHostContextChange(ctx => …)` 读取 `ctx.data`；iframe 使用 Stars Guest 桥的 `onContextChange`，对应 `stars_host_context` 的 `data`。按 Slot 已提供的内容读取可选的 `session.id`、`session.workspace`、`app.instance_id`、`app.visible` 和 `message`。Stars 的 `identity.instanceId` 只标识本次渲染，不是业务标签编号。
+- **兼容**：未声明 Meta 的旧页面仍走原容器。只认识 `tiangong_host_context` 的 iframe 应先适配 Guest 协议，不能只加 Meta。原生 WebView 不经此路径转换。
+
 ### 繁星视图读取宿主状态（桌面主窗口）
 
 入口 HTML 含 `<meta name="stars-ui" content="1">` 的繁星视图，可以用 `on` 订阅只读 JSON 快照。普通插件可直接订阅公共频道，不用声明 `capabilities.events` 或额外权限，不发起 Rust IPC。只有受控频道需要在清单中同时声明频道和读取权限。
@@ -610,7 +619,7 @@ App 实例若持有页面之外的后端资源（PTY、子进程、远程会话�
 ```
 
 - 只允许用于 `extension.tab`；非 webview 沙箱必须声明 `sidecar`（资源方）。
-- 资源一律按 `instance_id` 归属；页面从 `runtime.context.app.instance_id` 取得编号。
+- 资源一律按 `instance_id` 归属；旧容器从 `runtime.context.app.instance_id` 取得编号，繁星视图从上述上下文的 `data.app.instance_id` 取得。繁星 Shadow 的入口资源按真实贡献 ID 和业务标签读取；视图重挂只注销旧的 `registerBeforeClose` 回调，不代表业务标签关闭。
 - sidecar 必须实现两个宿主协议操作（幂等）：
   - `instanceClosed {session_id, instance_id}` → 释放该实例资源，未知编号返回成功；
   - `listInstances {session_id}` → `{instances: [{instance_id}]}`，列出会话下仍持有的实例。

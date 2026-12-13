@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Globe, Maximize, Minus, PanelRightClose, Puzzle, X } from 'lucide-react';
 import { api, type PluginPopoutContext, type PluginPopoutDragTarget } from '@/api/tauri';
 import { useTheme } from '@/hooks/useTheme';
-import { useTiangongStarsThemeSync } from '@/plugin-host/TiangongStarsRoot';
 import { PluginAppTabContent } from './PluginAppTabContent';
 import { runPluginBeforeClose } from './PluginSandbox';
 import { describeDragHint, useTabTitleDrag } from './tabPresentation';
@@ -10,7 +9,6 @@ import { Button } from './ui/button';
 
 export function PluginPopout({ label }: { label: string }) {
   useTheme();
-  useTiangongStarsThemeSync();
   const [context, setContext] = useState<PluginPopoutContext>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);

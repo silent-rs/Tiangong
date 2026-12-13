@@ -73,8 +73,8 @@ function registerDomains(engine: StarsEngine) {
 }
 
 /** 窗口级适配。全局贡献跟随当前会话；Slot 即使投射到外部 DOM 也保留原会话归属。 */
-export function createTiangongHostState() {
-  const slots = new Map<string, { sessionId?: string | null; visible: boolean }>();
+export function createTiangongHostState(pluginIdOf: (owner: string) => string) {
+  const slots = new Map<string, { sessionId?: string | null; visible: boolean; instanceId?: string }>();
   const subscriptions = new Set<{
     ctx: BridgeCallContext;
     refreshVisibility(): void;
@@ -109,7 +109,18 @@ export function createTiangongHostState() {
       source?.unsubscribe();
       source = undefined;
       try {
-        await api.bridgeSubscribe(ctx.ownerId, channel);
+        const instanceId = slots.get(ctx.mountId)?.instanceId;
+        const pluginId = pluginIdOf(ctx.ownerId);
+        if (instanceId) {
+          await api.bridgeSubscribe(pluginId, channel, instanceId);
+          // state.* 不由 Rust 推流，但独立弹窗会对所有成功订阅计数。鉴权后即归还，
+          // 即使视图已卸载或另一轮授权已开始，也必须配对原标签。
+          void api.bridgeUnsubscribe(pluginId, channel, instanceId).catch(error => {
+            console.warn('[tiangong:stars] 释放状态订阅登记失败', error);
+          });
+        } else {
+          await api.bridgeSubscribe(pluginId, channel);
+        }
         if (request === revision) connect(request);
       } catch (error) {
         if (request !== revision) return;
@@ -145,7 +156,7 @@ export function createTiangongHostState() {
   function revalidate(event: Event) {
     const owner = (event as CustomEvent<{ pluginId?: string }>).detail?.pluginId;
     for (const sub of subscriptions) {
-      if (!sub.reauthorize || (owner && owner !== sub.ctx.ownerId)) continue;
+      if (!sub.reauthorize || (owner && owner !== pluginIdOf(sub.ctx.ownerId))) continue;
       void sub.reauthorize().catch(() => { /* 不再获准的订阅已关闭 */ });
     }
   }
@@ -156,8 +167,9 @@ export function createTiangongHostState() {
       registerDomains(engine);
       window.addEventListener('tiangong:plugin-changed', revalidate);
     },
-    setSlot(mountId: string, sessionId: string | null | undefined, visible: boolean) {
-      slots.set(mountId, { sessionId, visible });
+    getSlot: (id: string) => slots.get(id),
+    setSlot(mountId: string, sessionId: string | null | undefined, visible: boolean, instanceId?: string) {
+      slots.set(mountId, { sessionId, visible, instanceId });
       for (const sub of subscriptions) {
         if (sub.ctx.mountId === mountId) sub.refreshVisibility();
       }
