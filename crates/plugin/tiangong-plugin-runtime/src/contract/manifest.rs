@@ -13,6 +13,38 @@ use crate::slots::{
 
 pub const MANIFEST_FILE: &str = "plugin.json";
 
+// 只用于可选展示元数据。不要捕获整个清单的解析错误，也不要对权限、
+// 沙箱、执行参数使用默认值替换类型错误。JSON 语法错误照常上报。
+fn display_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn display_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(display_text(d)?.unwrap_or_default())
+}
+
+type Labels = std::collections::BTreeMap<String, String>;
+fn display_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Labels>, D::Error> {
+    let serde_json::Value::Object(map) = serde_json::Value::deserialize(d)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        map.into_iter()
+            .filter_map(|(key, value)| match value {
+                serde_json::Value::String(text) => Some((key, text)),
+                _ => None,
+            })
+            .collect(),
+    ))
+}
+
+fn display_titles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Labels, D::Error> {
+    Ok(display_map(d)?.unwrap_or_default())
+}
+
 /// 插件清单：宽松解析——宿主只提取需要的字段，未知字段（如历史版本的
 /// `schema_version`、`wasm`）一律忽略；必填字段（id/version）缺失或解析
 /// 失败时插件判为无效。
@@ -20,11 +52,19 @@ pub const MANIFEST_FILE: &str = "plugin.json";
 pub struct PluginManifest {
     pub id: String,
     /// 展示名。缺省时前端以 id 兜底显示。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "display_text",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub name: Option<String>,
     /// 插件描述：一句话短描述 + 可选的完整说明（换行分隔）。
     /// 前端列表截断显示首行，悬停展示全文。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "display_text",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub description: Option<String>,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,20 +111,28 @@ pub struct PluginManifest {
     /// 工具图标：工具原名 → 图标（宿主内置图标名，或插件目录内 png/svg/jpeg
     /// 相对路径）；键 `*` 为本插件其余工具的默认图标。界面展示用，声明不合法
     /// 的条目被忽略，不影响插件装载。见 [`crate::tool_icons`]。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "display_map",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tool_icons: Option<std::collections::BTreeMap<String, String>>,
     /// 工具行标题：工具原名 → 折叠行标题（1-32 字）；特指键
     /// `工具名:参数=取值` 按调用参数取值选用。与 `session.message-item`
     /// 视图贡献的 `titles` 同键语义，供无视图插件声明；前端先查视图声明
     /// 再查本表。见 [`crate::tool_titles`]。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "display_map",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tool_titles: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// prompt 条目声明：内联文本、随包文件或 sidecar 动态提供。
 ///
 /// 对象条目经 `type` 标签精确区分（[`PromptSectionEntry`]，
-/// `deny_unknown_fields`——拼错字段 / 拼错标签直接解析失败）；字符串条目
+/// 未知标签或缺少必填字段仍解析失败）；字符串条目
 /// 是 v0.17.6 兼容的内联文本简写。三种形态都在**插件装载时**解析为段落
 /// 文本快照（registry 的组装与 `runtime.prompt_updated` 通知重取），声明
 /// 聚合只读快照、不做 I/O；文件与 sidecar 段落的内容变化计入能力指纹，
@@ -100,7 +148,7 @@ pub enum PromptSectionDecl {
 
 /// prompt 条目的标签形态（对象条目）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum PromptSectionEntry {
     /// 内联文本段落。
     Text {
@@ -163,7 +211,6 @@ impl PluginManifest {
 /// 两者同时出现时以 `candidates_op` 为准（静态字段被忽略，不作为 sidecar
 /// 不可用时的回退——回退会掩盖 sidecar 故障并制造双来源）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MentionManifest {
     /// 提及查询的 sidecar 操作名（如 `index.mention_candidates`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,7 +225,6 @@ pub struct MentionManifest {
 
 /// 能力声明（schema v2 的 `capabilities` 字段）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CapabilitiesManifest {
     /// 实现工具接缝（WASM 内 tool-specs/handle-tool）。
     #[serde(default)]
@@ -204,13 +250,16 @@ fn default_tool_timeout_ms() -> u64 {
 
 /// Desktop 纯 TypeScript 插件工具声明。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ToolDecl {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
     /// 折叠行标题（sidecar 动态工具可携带；静态工具用清单 `tool_titles`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "display_text",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub title: Option<String>,
     /// 前端插件崩溃或未响应时的宿主兜底上限。
     #[serde(default = "default_tool_timeout_ms")]
@@ -225,7 +274,6 @@ pub struct ToolDecl {
 
 /// UI 贡献声明（schema v2 的 `ui` 字段）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UiManifest {
     /// 全部贡献的默认沙箱级别，缺省 `shadow`；贡献级声明优先。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,20 +287,19 @@ pub struct UiManifest {
 /// `sandbox`/`open_mode` 保留「未声明」语义以便校验，归一化结果见
 /// [`PluginManifest::ui_contributions`]。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct UiContributionDecl {
     /// 目标挂载点，必须是 Slot Registry 登记的合法 ID。
     pub slot: String,
     /// 贡献 ID，插件内唯一。
     pub id: String,
     /// 展示标题，缺省用 `id`。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "display_label")]
     pub title: String,
     /// 用途说明（矩阵卡片等展示位）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "display_label")]
     pub description: String,
     /// 图标名或内联 SVG。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "display_label")]
     pub icon: String,
     /// 入口 HTML（相对插件目录）。
     pub entry: String,
@@ -285,7 +332,11 @@ pub struct UiContributionDecl {
     /// 工具行标题（仅声明了 `tools` 的工具视图）：键与 `tools` 同格式
     /// （`工具名` 或 `工具名:参数=取值`，特指优先），值为固定标题文本。
     /// 键的工具名必须在 `tools` 中；未声明标题的调用显示通用标题「工具调用」。
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "display_titles",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
     pub titles: std::collections::BTreeMap<String, String>,
 }
 
@@ -1133,7 +1184,7 @@ mod tests {
         ));
         assert!(manifest.declares_sidecar_prompt());
         assert_eq!(manifest.prompt_files(), ["assets/guide.md"]);
-        // 拼错标签 / 未知字段：解析失败（deny_unknown_fields 精确报错）
+        // 拼错标签或缺少必填字段：解析失败
         for bad in [
             json.replace(r#"{"type":"sidecar"}"#, r#"{"type":"sidcar"}"#),
             json.replace(
@@ -1221,15 +1272,12 @@ mod tests {
             manifest.validate().is_ok() && manifest.sidecar.is_none(),
             "静态 hint 不要求 sidecar"
         );
-        // 拼错字段仍然拒绝（deny_unknown_fields 不因兼容放松）
+        // 未知键忽略，但不能替代有效的候选来源
         let typo = json.replace(
             r#""candidates_op":"demo.mention_candidates""#,
             r#""candidates":"demo.mention_candidates""#,
         );
-        assert!(
-            serde_json::from_str::<PluginManifest>(&typo).is_err(),
-            "拼错字段应报错"
-        );
+        assert!(parse(&typo).is_err(), "拼错字段应报错");
     }
 
     /// 测试辅助：静态 hint 形态应通过完整校验（含无 sidecar 场景）。
@@ -1494,13 +1542,42 @@ mod tests {
     }
 
     #[test]
-    fn v2_未知字段被拒绝() {
-        let json = full_json().replace(
-            "\"entry\": \"index.html\"",
-            "\"entry\": \"index.html\", \"panel\": true",
+    fn nested_extensions_and_malformed_labels_do_not_drop_valid_entries() {
+        let mut value: serde_json::Value = serde_json::from_str(&full_json()).unwrap();
+        value["name"] = serde_json::json!({"bad":true});
+        value["tool_titles"] = serde_json::json!({"good":"保留", "bad":42});
+        value["tool_icons"] = serde_json::json!([1]);
+        value["capabilities"]["future"] = serde_json::json!(true);
+        value["ui"]["layout"] = serde_json::json!({});
+        let tab = &mut value["ui"]["contributions"][0];
+        tab["hide_from_matrix"] = serde_json::json!(true);
+        tab["title"] = serde_json::json!(["bad"]);
+        tab["icon"] = serde_json::Value::Null;
+        let manifest = parse(&value.to_string()).unwrap();
+        assert!(manifest.name.is_none() && manifest.tool_icons.is_none());
+        let tabs = manifest.ui_contributions();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].title, "board-tab");
+        assert!(tabs[0].icon.is_empty());
+        assert_eq!(
+            manifest.tool_titles.unwrap(),
+            Labels::from([("good".into(), "保留".into())])
         );
-        let error = serde_json::from_str::<PluginManifest>(&json).unwrap_err();
-        assert!(error.to_string().contains("panel"));
+    }
+
+    #[test]
+    fn invalid_sensitive_fields_are_not_defaulted() {
+        for (pointer, invalid) in [
+            ("/permissions", serde_json::json!(true)),
+            ("/ui/sandbox", serde_json::json!("unknown")),
+            ("/ui/contributions/0/entry", serde_json::json!("../escape")),
+            ("/capabilities/lifecycle", serde_json::json!("true")),
+            ("/id", serde_json::Value::Null),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(&full_json()).unwrap();
+            *value.pointer_mut(pointer).unwrap() = invalid;
+            assert!(parse(&value.to_string()).is_err(), "{pointer}");
+        }
     }
 
     #[test]
