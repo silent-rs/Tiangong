@@ -1,6 +1,6 @@
 [package]
 name = "tiangong-plugin-coding-sidecar"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -23,5 +23,5 @@ chrono = { workspace = true, default-features = false, features = ["std", "clock
 hex = { workspace = true }
 sha2 = { workspace = true }
 
-[dev-dependencies]
+diffy = { workspace = true }
 tempfile = { workspace = true }

@@ -1,3 +1,5 @@
+mod history;
+
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -210,6 +212,14 @@ impl CodingService {
         let data_dir = coding_data_dir()?;
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("创建 Coding 数据目录失败: {}", data_dir.display()))?;
+        let history_root =
+            tiangong_plugin_sidecar::storage::storage_data_dir(PLUGIN_ID).join("turns");
+        if let Err(error) = history::collect_deleted(
+            &history_root,
+            &tiangong_plugin_sidecar::storage::storage_root(),
+        ) {
+            tracing::warn!(%error,"清理已删除会话的变更记录失败");
+        }
         Ok(Self { data_dir })
     }
 
@@ -221,6 +231,13 @@ impl CodingService {
         // 宿主清单直连（v2 无 wasm 桥接）：4 个工具操作的调用参数不带
         // workspace/full_trust（原由 WASM set_workspace 缓存注入），这里从
         // 宿主注入的请求上下文补齐；UI 的 branches/switch 自带 workspace 不受影响。
+        let operation = match operation {
+            TOOL_PROJECT_CONTEXT => ProjectContext::NAME,
+            TOOL_PREFLIGHT => Preflight::NAME,
+            TOOL_CHECKPOINT => Checkpoint::NAME,
+            TOOL_REVIEW => Review::NAME,
+            other => other,
+        };
         let payload = inject_tool_context(payload, operation);
         macro_rules! decode {
             ($ty:ty) => {
@@ -230,6 +247,18 @@ impl CodingService {
         }
         match operation {
             HANDSHAKE_OPERATION => self.handshake().map_err(DispatchError::Internal),
+            "lifecycle.on_session_ready" | "lifecycle.on_session_ended" => {
+                Ok(serde_json::json!({}))
+            }
+            "lifecycle.on_turn_started"
+            | "lifecycle.on_turn_finished"
+            | "turn_index"
+            | "turn_history"
+            | "turn_diff" => {
+                let root =
+                    tiangong_plugin_sidecar::storage::storage_data_dir(PLUGIN_ID).join("turns");
+                history::dispatch(&root, operation, payload).map_err(DispatchError::Internal)
+            }
             name if name == ProjectContext::NAME => {
                 let request = decode!(WorkspaceRequest);
                 tool_outcome(

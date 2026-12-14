@@ -2,7 +2,8 @@
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>分支切换</title>
+  <meta name="stars-ui" content="1">
+  <title>Coding · 分支与变更</title>
   <style>
     * { box-sizing: border-box; }
     :host, .cs-root { all: initial; }
@@ -110,14 +111,6 @@
   </style>
 </head>
 <body>
-  <!--
-    Coding 插件 · 分支切换器（session.input-status 挂载点）
-    宿主只提供通用插槽；本文件是插件自带的自包含 UI：
-    - 数据/切换经 bridge.call('plugin.branches' / 'sidecar.switch') 走
-      WASM handle-view-message → sidecar（on_demand，沙箱可写域随会话工作区）。
-    - 工作区路径取自宿主会话上下文（hostContext().session.workspace），
-      会话切换时经 onHostContextChange 重新加载。
-  -->
   <div class="cs-root" id="cs-root" style="display:none">
     <button class="cs-trigger" id="cs-trigger" type="button" title="切换分支" hidden>
       <svg class="cs-spin" id="cs-loading" viewBox="0 0 16 16" width="10" height="10" hidden></svg>
@@ -141,51 +134,6 @@
     const $ = (id) => uiRoot.getElementById(id);
     const SVG_NS = 'http://www.w3.org/2000/svg';
 
-    // ── 天工插件桥接（Shadow 容器注入 bridge；iframe 容器走 postMessage 协议）──
-    function detectBridge() {
-      if (typeof bridge !== 'undefined' && bridge) return Promise.resolve(bridge);
-      if (window.parent !== window) return createIframeBridge();
-      return Promise.reject(new Error('未检测到天工容器'));
-    }
-
-    function createIframeBridge() {
-      let channel = null;
-      let context = null;
-      const contextHandlers = [];
-      let callId = 0;
-      const pending = new Map();
-      window.addEventListener('message', (event) => {
-        const data = event.data;
-        if (!data) return;
-        if (data.type === 'tiangong_host_context') {
-          channel = data.channel;
-          context = data;
-          contextHandlers.forEach((handler) => handler(data));
-          return;
-        }
-        if (data.id && pending.has(data.id)) {
-          const waiter = pending.get(data.id);
-          pending.delete(data.id);
-          data.error ? waiter.reject(new Error(data.error)) : waiter.resolve(data.result);
-        }
-      });
-      return Promise.resolve({
-        call(method, payload) {
-          return new Promise((resolve, reject) => {
-            if (!channel) return reject(new Error('宿主通道未就绪'));
-            const id = 'cs-' + (++callId);
-            pending.set(id, { resolve, reject });
-            window.parent.postMessage({ type: 'plugin_call', channel, id, method, payload }, '*');
-          });
-        },
-        hostContext() { return context; },
-        onHostContextChange(handler) {
-          contextHandlers.push(handler);
-          if (context) handler(context);
-        },
-      });
-    }
-
     // ── 状态 ──
     const state = {
       workspace: null,
@@ -197,13 +145,13 @@
       error: null,
       open: false,
     };
-    let hostBridge = null;
+    let session = null, generation = 0;
+    const events = new AbortController();
 
-    function hideRoot() { $('cs-root').style.display = 'none'; }
     function showRoot() { $('cs-root').style.display = ''; }
 
     async function callPlugin(method, payload) {
-      const raw = await hostBridge.call(method, JSON.stringify(payload));
+      const raw = await bridge.call(method, JSON.stringify(payload));
       return JSON.parse(raw);
     }
 
@@ -220,11 +168,13 @@
         renderPlaceholder('当前会话未绑定 git 工作区');
         return;
       }
+      const token = ++generation;
       state.loading = true;
       state.error = null;
       render();
       try {
         const data = await callPlugin('sidecar.branches', { workspace: state.workspace });
+        if (token !== generation) return;
         if (data && data.is_repo) {
           state.data = data;
           state.checkError = null;
@@ -246,6 +196,7 @@
           showRoot();
         }
       } catch (error) {
+        if (token !== generation) return;
         state.error = (error && error.message) || String(error);
         if (state.data && state.data.is_repo) {
           // 已确认过是 git 仓库，保留显示供排查（如切换失败后的错误）。
@@ -258,6 +209,7 @@
           showRoot();
         }
       } finally {
+        if (token !== generation) return;
         state.loading = false;
         render();
       }
@@ -265,6 +217,7 @@
 
     async function switchTo(branch) {
       if (state.switching || !state.workspace) return;
+      const current = session;
       state.switching = branch;
       state.error = null;
       render();
@@ -273,11 +226,13 @@
           workspace: state.workspace,
           branch,
         });
-        await load();
+        if (current === session) await load();
       } catch (error) {
+        if (current !== session) return;
         state.error = (error && error.message) || String(error);
         render();
       } finally {
+        if (current !== session) return;
         state.switching = null;
         render();
       }
@@ -441,44 +396,28 @@
         state.open = false;
         render();
       }
-    });
+    }, { signal: events.signal });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && state.open) {
         state.open = false;
         render();
       }
-    });
+    }, { signal: events.signal });
 
-    // ── 启动 ──
-    (async () => {
-      try {
-        hostBridge = await detectBridge();
-      } catch {
-        return hideRoot();
-      }
-      const onContext = (context) => {
-        const workspace = context && context.session && context.session.workspace;
-        const changed = workspace !== state.workspace;
-        state.workspace = workspace || null;
-        if (changed) void load();
-      };
-      // Shadow 容器：hostContext（上下文对象）与 onHostContextChange（函数）是
-      // 宿主以脚本参数注入的自由变量，不在 bridge 对象上；iframe 容器则挂在
-      // 桥对象上（hostContext 为返回对象的函数）。
-      let initial = null;
-      if (typeof hostContext !== 'undefined' && hostContext) {
-        initial = typeof hostContext === 'function' ? hostContext() : hostContext;
-      } else if (typeof hostBridge.hostContext === 'function') {
-        initial = hostBridge.hostContext();
-      }
-      if (initial) onContext(initial);
-      if (typeof onHostContextChange === 'function') {
-        onHostContextChange(onContext);
-      } else if (typeof hostBridge.onHostContextChange === 'function') {
-        hostBridge.onHostContextChange(onContext);
-      }
-      if (!initial) void load();
-    })();
+    function onContext(ctx) {
+      const next = ctx?.data?.session;
+      const id = next?.id || null, workspace = next?.workspace || null;
+      if (id === session && workspace === state.workspace) return;
+      session = id;
+      ++generation;
+      Object.assign(state, { workspace, data:null, open:false, switching:null, checkError:null, plainNonGit:false });
+      showRoot();
+      renderDrop();
+      void load();
+    }
+    onContext(hostContext);
+    onHostContextChange(onContext);
+    registerCleanup(() => { events.abort(); ++generation; });
   </script>
 </body>
 </html>
