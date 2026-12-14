@@ -48,10 +48,10 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it('严格模式只保留一个正式 Host；同一插件全局和局部共享安装，热刷新不重建未变视图', async () => {
-  const outside = document.createElement('div');
-  outside.className = 'toolbar';
-  document.body.append(outside);
+it('严格模式只保留一个正式 Host 且接管整窗（含 Portal）；同一插件全局和局部共享安装，热刷新不重建未变视图', async () => {
+  const portal = document.createElement('div');
+  portal.className = 'toolbar';
+  document.body.append(portal);
   api.listSlotContributions.mockResolvedValue([entry]);
   const render = (show: boolean) => act(async () => root.render(
     <StrictMode><TiangongStarsRoot>
@@ -62,11 +62,11 @@ it('严格模式只保留一个正式 Host；同一插件全局和局部共享�
   try {
     await render(true);
     const { host } = getTiangongStarsRuntime();
-    expect(host.root).toBe(container.querySelector('star-anchor[name="app.root"]'));
+    expect(host.root).toBe(document.body);
     expect(host.inspect().installed).toEqual(['demo']);
     expect(host.inspect().mounts).toHaveLength(2);
     expect(getDefaultStarsEngine()).toBeNull();
-    expect(outside.childNodes).toHaveLength(0);
+    expect(portal.querySelector('star-mount-proxy')).toBeTruthy();
     expect(api.onPluginsChanged).toHaveBeenCalledTimes(1);
     const bar = container.querySelector('.toolbar star-mount-proxy');
     expect(bar).toBeTruthy();
@@ -86,10 +86,10 @@ it('严格模式只保留一个正式 Host；同一插件全局和局部共享�
     expect(host.disposed).toBe(true);
     expect(unlisten).toHaveBeenCalledTimes(1);
     expect(getTiangongStarsRuntime).toThrow('尚未就绪');
-  } finally { outside.remove(); }
+  } finally { portal.remove(); }
 });
 
-it.each(['config', 'popout'] as const)('%s 窗口只装局部贡献，Portal 位于根外仍能收到宿主上下文', async role => {
+it.each(['config', 'popout'] as const)('%s 窗口与主窗口共享完整繁星动态投射能力，支持 Portal 局部与全局挂载', async role => {
   const portal = document.createElement('div');
   document.body.append(portal);
   try {
@@ -98,9 +98,10 @@ it.each(['config', 'popout'] as const)('%s 窗口只装局部贡献，Portal 位
     </TiangongStarsRoot>));
     const { host } = getTiangongStarsRuntime();
     expect(host.id).toBe(`tiangong-${role}`);
+    expect(host.root).toBe(document.body);
     expect(host.inspect().installed).toEqual(['demo']);
     expect(portal.querySelector('star-anchor')?.shadowRoot?.querySelector('iframe')).toBeTruthy();
-    expect(api.listSlotContributions).not.toHaveBeenCalled();
+    expect(api.listSlotContributions).toHaveBeenCalledWith('global.command');
     await act(async () => root.render(null));
     expect(host.disposed).toBe(true);
   } finally { portal.remove(); }

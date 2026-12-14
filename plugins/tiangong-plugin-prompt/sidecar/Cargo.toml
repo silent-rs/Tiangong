@@ -1,6 +1,6 @@
 [package]
 name = "tiangong-plugin-prompt-sidecar"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Prompt 独立 sidecar 进程（自定义指令读写、迁移与动态 prompt 段落）"

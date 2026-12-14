@@ -42,7 +42,7 @@ export function TiangongStarsRoot({ children, role = 'main' }: { children?: Reac
   const theme = useResolvedTheme();
 
   useEffect(() => {
-    const root = anchor.current;
+    const root = document.body ?? anchor.current;
     if (!root) return;
     const session = new AbortController();
     void attachTiangongStars(root, role, session.signal).then(next => {
@@ -96,7 +96,7 @@ export function TiangongStarsRoot({ children, role = 'main' }: { children?: Reac
 
     const syncGlobalStarsPlugins = () => {
       if (
-        role !== 'main' || typeof api.listSlotContributions !== 'function' ||
+        typeof api.listSlotContributions !== 'function' ||
         typeof api.pluginOpenEntry !== 'function'
       ) {
         return;

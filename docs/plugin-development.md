@@ -565,7 +565,7 @@ runtime?.registerCleanup(() => app.unmount());
 主窗口、独立配置页和插件弹窗分别通过 `Stars.attach` 建立窗口级 Host。同一窗口内，一个插件的多个贡献共享一次安装，视图按挂载分别回收。插件仍由天工发现，无需加载独立 Stars 脚本或额外的 Profile。
 
 - **原位渲染**：在入口 HTML 声明 `<meta name="stars-ui" content="1">`，不指定外部目标。普通对话框内只允许宿主明确放置的局部视图；权限提示和显式保护区不开放挂载。
-- **外部投射**：使用 `data-stars-anchor` 或 `data-stars-selector`，支持 `insert`、`replace` 和 `layer`。只有主窗口扫描 `global.command` 下带外部目标的入口。命中节点不授予该节点的业务数据访问权。
+- **外部投射**：使用 `data-stars-anchor` 或 `data-stars-selector`，支持 `insert`、`replace` 和 `layer`。窗口级繁星附着在 `document.body`，所有窗口（主窗、配置页、插件弹窗，含 Portal 弹窗）统一扫描 `global.command` 下带外部目标的入口与 `TIANGONG_TARGET_ALIASES`（如 `chat.composer.actions`、`settings.agent`）。命中节点不授予该节点的业务数据访问权。
 - **上下文**：Shadow 通过 `hostContext.data` 读取首包、通过 `onHostContextChange(ctx => …)` 读取 `ctx.data`；iframe 使用 Stars Guest 桥的 `onContextChange`，对应 `stars_host_context` 的 `data`。按 Slot 已提供的内容读取可选的 `session.id`、`session.workspace`、`app.instance_id`、`app.visible` 和 `message`。Stars 的 `identity.instanceId` 只标识本次渲染，不是业务标签编号。
 - **兼容**：未声明 Meta 的旧页面仍走原容器。只认识 `tiangong_host_context` 的 iframe 应先适配 Guest 协议，不能只加 Meta。原生 WebView 不经此路径转换。
 

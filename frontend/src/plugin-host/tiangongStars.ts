@@ -37,6 +37,7 @@ export const TIANGONG_TARGET_ALIASES: Record<string, string> = {
   'chat.composer': 'main textarea',
   'chat.composer.actions': 'button[title="添加图片、音视频或文件"]',
   'session.input-action': 'button[title="添加图片、音视频或文件"]',
+  'settings.agent': '[data-settings-agent]',
 };
 
 /** 受保护安全区选择器黑名单：插件/A2UI 绝不可篡改设置页、插件管理弹窗或权限确认框。 */
@@ -121,7 +122,7 @@ export async function attachTiangongStars(
     name: `tiangong-${role}`,
     signal,
     rootAnchor: 'app.root',
-    targetAliases: role === 'main' ? TIANGONG_TARGET_ALIASES : {},
+    targetAliases: TIANGONG_TARGET_ALIASES,
     protectedSelectors: TIANGONG_PROTECTED_SELECTORS,
     // 只认 React 交给宿主的实际节点，HTML Meta、同名锚点和 DOM 属性不能自行授权。
     protectedSlotMountId(element) {
@@ -153,7 +154,7 @@ export async function attachTiangongStars(
               : typeof (event.data as { text?: unknown }).text === 'string'
                 ? String((event.data as { text: string }).text)
                 : JSON.stringify(event.data);
-        if (role === 'main') insertTextIntoComposer(text, root);
+        insertTextIntoComposer(text, root);
       }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('tiangong:stars-interaction', { detail: event }));
@@ -196,7 +197,7 @@ export async function attachTiangongStars(
   };
   try {
     hostState.attach(host.engine);
-    registerCommands(runtime, root, role);
+    registerCommands(runtime, root);
     signal?.addEventListener('abort', runtime.dispose, { once: true });
     window.__TIANGONG_STARS__ = {
       runtime, engine: host.engine,
@@ -211,7 +212,7 @@ export async function attachTiangongStars(
   }
 }
 
-function registerCommands(runtime: TiangongRuntime, root: HTMLElement, role: StarsWindow) {
+function registerCommands(runtime: TiangongRuntime, root: HTMLElement) {
   // 注册首批宿主工作台命令（供繁星插件经 CommandBus 1 对 1 安全调用）
   runtime.engine.commands.registerHost(
     'host.theme.toggle',
@@ -248,7 +249,7 @@ function registerCommands(runtime: TiangongRuntime, root: HTMLElement, role: Sta
           : args && typeof args === 'object' && typeof (args as { text?: unknown }).text === 'string'
             ? (args as { text: string }).text
             : '';
-      return { inserted: role === 'main' && insertTextIntoComposer(text, root) };
+      return { inserted: insertTextIntoComposer(text, root) };
     },
     { title: '写入聊天草稿', description: '向当前会话输入框追加文本内容' },
   );
