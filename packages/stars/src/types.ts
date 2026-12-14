@@ -339,13 +339,19 @@ export interface StarsHostContextMessage {
   data?: Record<string, unknown>;
 }
 
+/** 单次桥接调用选项（例如长耗时 sidecar 操作按需延长超时）。 */
+export interface StarCallOptions {
+  /** 调用超时毫秒数；缺省 30000ms，范围 1..600000。 */
+  timeoutMs?: number;
+}
+
 /**
  * 沙箱内部零依赖全局对象 `window.stars` 与 `createGuestBridge()` 的统一类型契约。
  * 无论手写单文件 HTML、LLM 生成 A2UI，还是打包型 TypeScript 插件均共享同一套 API。
  */
 export interface StarsGuestApi {
-  callRaw(method: string, payload?: unknown): Promise<string>;
-  call<T = unknown>(method: string, payload?: unknown): Promise<T>;
+  callRaw(method: string, payload?: unknown, options?: StarCallOptions): Promise<string>;
+  call<T = unknown>(method: string, payload?: unknown, options?: StarCallOptions): Promise<T>;
   on(channel: string, handler: (payload: string) => void): () => void;
   handle(
     commandId: string,

@@ -13,7 +13,7 @@
 建议从 `prompt` 开始，验证独立配置页关闭再打开后能读回修改，再复用到其他设置页。
 
 - [x] `prompt` · `global.command`（原 `settings.plugin-page`）— 通过繁星无埋点语义目标 `data-stars-anchor="settings.agent"` 直接插入「智能体」配置区（不再占独立侧栏菜单，主窗设置弹窗与独立配置页统一生效），验证编辑、保存和关闭重开回读提示词。
-- [ ] `index` · `settings.plugin-page` — 检查索引状态刷新。
+- [x] `index` · `settings.plugin-page` — 接入繁星原位全铺满 iframe 视图与长耗时 `timeoutMs` 调用支持，补充删除二次确认与 `host.notify` 宿主消息提醒，验证索引状态刷新、重建计数与删除清理。
 - [ ] `memory` · `settings.plugin-page` — 检查记忆列表加载和更新。
 - [ ] `skill` · `settings.plugin-page` — 检查技能列表和启停状态。
 - [ ] `generate-image-openai` · `settings.plugin-page` — 检查生图配置保存与敏感字段展示。
