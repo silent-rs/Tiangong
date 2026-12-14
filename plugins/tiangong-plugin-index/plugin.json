@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "index",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "sidecar": {
     "binary": "tiangong-index-sidecar",
     "transport_protocol": "0.1.0",

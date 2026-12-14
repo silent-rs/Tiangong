@@ -149,6 +149,7 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
     if (typeof data.id === 'string' && pending[data.id]) {
       var waiter = pending[data.id];
       delete pending[data.id];
+      if (waiter.timer) clearTimeout(waiter.timer);
       if (typeof data.error === 'string') waiter.reject(new Error(data.error));
       else waiter.resolve(typeof data.result === 'string' ? data.result : '');
     }
@@ -268,7 +269,13 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
     document.addEventListener('DOMContentLoaded', function() { setTimeout(checkReady, 0); }, { once: true });
   }
 
-  function callRaw(method, payload) {
+  function resolveTimeoutMs(options) {
+    var raw = options && typeof options === 'object' ? options.timeoutMs : undefined;
+    if (typeof raw !== 'number' || !isFinite(raw) || raw <= 0) return 30000;
+    return Math.min(Math.max(Math.floor(raw), 1), 600000);
+  }
+
+  function callRaw(method, payload, options) {
     var safePayload = typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? {} : payload);
     // 对交互咨询提交强制由探针覆写底层 userActivation 标记，防止沙箱脚本绕过 respond/cancel 伪造手势
     if (method === 'ui.respond' || method === 'ui.cancel') {
@@ -280,22 +287,23 @@ export function buildSandboxedSrcDoc(options: BuildIframeDocumentOptions): strin
       parsedPayload.userActivated = readUserActivated();
       safePayload = JSON.stringify(parsedPayload);
     }
+    var timeoutMs = resolveTimeoutMs(options);
     return new Promise(function(resolve, reject) {
       var id = 'stars-' + (++nextCallId);
-      pending[id] = { resolve: resolve, reject: reject };
-      sendPort({ type: 'plugin_call', channel: channel, id: id, method: method, payload: safePayload });
-      setTimeout(function() {
+      var timer = setTimeout(function() {
         if (pending[id]) {
           delete pending[id];
           reject(new Error('stars.call(' + method + ') 超时'));
         }
-      }, 30000);
+      }, timeoutMs);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      sendPort({ type: 'plugin_call', channel: channel, id: id, method: method, payload: safePayload });
     });
   }
 
-  function callJson(method, payload) {
+  function callJson(method, payload, options) {
     var raw = typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? {} : payload);
-    return callRaw(method, raw).then(function(res) {
+    return callRaw(method, raw, options).then(function(res) {
       if (!res) return null;
       try { return JSON.parse(res); } catch (_) { return res; }
     });

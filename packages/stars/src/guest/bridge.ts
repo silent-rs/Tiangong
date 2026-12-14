@@ -3,9 +3,21 @@ import type {
   CommandDescriptor,
   PresentPopoverRequest,
   RuntimeBridgeClient,
+  StarCallOptions,
   StarsGuestApi,
   StarsHostContextMessage,
 } from '../types';
+
+const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const MAX_CALL_TIMEOUT_MS = 600_000;
+
+function resolveCallTimeoutMs(options?: StarCallOptions): number {
+  const raw = options?.timeoutMs;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return DEFAULT_CALL_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(Math.floor(raw), 1), MAX_CALL_TIMEOUT_MS);
+}
 
 /**
  * 繁星（Stars）Guest 侧纯前端桥接客户端：
@@ -24,13 +36,38 @@ interface WindowWithStarsPort extends Window {
 }
 
 function wrapShadowBridge(runtimeBridge: RuntimeBridgeClient): StarsGuestApi {
-  const callRaw = (method: string, payload?: unknown): Promise<string> => {
+  const callRaw = (method: string, payload?: unknown, options?: StarCallOptions): Promise<string> => {
     const raw =
       typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? {} : payload);
-    return runtimeBridge.call(method, raw);
+    const promise = runtimeBridge.call(method, raw);
+    const hasCustomTimeout =
+      typeof options?.timeoutMs === 'number' &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0;
+    if (!hasCustomTimeout) return promise;
+    const timeoutMs = resolveCallTimeoutMs(options);
+    return new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`guestBridge.call(${method}) 超时`));
+      }, timeoutMs);
+      promise.then(
+        (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
   };
-  const call = async <T = unknown>(method: string, payload?: unknown): Promise<T> => {
-    const res = await callRaw(method, payload);
+  const call = async <T = unknown>(
+    method: string,
+    payload?: unknown,
+    options?: StarCallOptions,
+  ): Promise<T> => {
+    const res = await callRaw(method, payload, options);
     if (!res) return null as T;
     try {
       return JSON.parse(res) as T;
@@ -71,7 +108,11 @@ class MessagePortOrPostMessageBridge implements StarsGuestApi {
   private nextCallId = 0;
   private readonly pending = new Map<
     string,
-    { resolve: (value: string) => void; reject: (error: Error) => void }
+    {
+      resolve: (value: string) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
   private readonly listeners = new Map<string, Set<(payload: string) => void>>();
   private readonly ctxListeners = new Set<(ctx: StarsHostContextMessage) => void>();
@@ -244,29 +285,31 @@ class MessagePortOrPostMessageBridge implements StarsGuestApi {
       if (!this.port && data.channel !== this.channel) return;
       const waiter = this.pending.get(data.id)!;
       this.pending.delete(data.id);
+      clearTimeout(waiter.timer);
       if (typeof data.error === 'string') waiter.reject(new Error(data.error));
       else waiter.resolve(typeof data.result === 'string' ? data.result : '');
     }
   }
 
-  async callRaw(method: string, payload?: unknown): Promise<string> {
+  async callRaw(method: string, payload?: unknown, options?: StarCallOptions): Promise<string> {
     await this.ensureReady();
     const raw =
       typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? {} : payload);
     const id = `star-guest-${++this.nextCallId}`;
+    const timeoutMs = resolveCallTimeoutMs(options);
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.post({ type: 'plugin_call', channel: this.channel, id, method, payload: raw });
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
           reject(new Error(`guestBridge.call(${method}) 超时`));
         }
-      }, 30_000);
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.post({ type: 'plugin_call', channel: this.channel, id, method, payload: raw });
     });
   }
 
-  async call<T = unknown>(method: string, payload?: unknown): Promise<T> {
-    const res = await this.callRaw(method, payload);
+  async call<T = unknown>(method: string, payload?: unknown, options?: StarCallOptions): Promise<T> {
+    const res = await this.callRaw(method, payload, options);
     if (!res) return null as T;
     try {
       return JSON.parse(res) as T;

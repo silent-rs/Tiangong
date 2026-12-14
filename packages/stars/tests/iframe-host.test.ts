@@ -237,4 +237,73 @@ describe('CSP 注入与加固 IframeHost', () => {
     handle.dispose();
     engine.dispose();
   });
+
+  it('探针 window.stars.call 默认 30s 超时，支持通过 timeoutMs 选项延长长耗时调用超时', async () => {
+    const srcDoc = buildSandboxedSrcDoc({
+      html: '<!doctype html><html><head></head><body><main>ok</main></body></html>',
+      autoSize: 'none',
+    });
+    const doc = new DOMParser().parseFromString(srcDoc, 'text/html');
+    const probeCode = doc.querySelector('script[data-stars-probe]')?.textContent ?? '';
+    expect(probeCode).toContain('resolveTimeoutMs');
+
+    const prevStars = window.stars;
+    const prevPort = (window as unknown as { __STARS_PORT__?: unknown }).__STARS_PORT__;
+    const sent: Array<Record<string, unknown>> = [];
+    const fakePort = {
+      onmessage: null as ((ev: { data: unknown }) => void) | null,
+      start: vi.fn(),
+      postMessage: (msg: Record<string, unknown>) => {
+        sent.push(msg);
+      },
+    };
+
+    try {
+      // eslint-disable-next-line no-new-func
+      new Function(probeCode)();
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'stars_port_init', channel: 'ch-timeout' },
+          ports: [fakePort as unknown as MessagePort],
+        }),
+      );
+
+      // 1. 未传 timeoutMs 时按默认 30s 超时
+      const defaultPromise = window.stars!.call('sidecar.fast', {});
+      const defaultRejected = defaultPromise.catch((err: Error) => err.message);
+      vi.advanceTimersByTime(29_999);
+      await Promise.resolve();
+      expect(sent.filter((m) => m.type === 'plugin_call')).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(await defaultRejected).toContain('超时');
+
+      // 2. 传入 { timeoutMs: 90000 } 时 30s 不会误超时，可在 60s 时正常收到结果
+      const longPromise = window.stars!.call<{ count: number }>(
+        'sidecar.index.rebuild_workspace_index',
+        { root: '/repo' },
+        { timeoutMs: 90_000 },
+      );
+      const longCall = sent.find((m) => m.method === 'sidecar.index.rebuild_workspace_index');
+      expect(longCall).toBeTruthy();
+
+      vi.advanceTimersByTime(60_000);
+      fakePort.onmessage?.({
+        data: { id: longCall!.id, result: JSON.stringify({ count: 42 }) },
+      });
+      await expect(longPromise).resolves.toEqual({ count: 42 });
+
+      // 3. 超过自定义 timeoutMs（90s）才超时
+      const stalePromise = window.stars!.call('sidecar.index.rebuild_workspace_index', {}, { timeoutMs: 90_000 });
+      const staleRejected = stalePromise.catch((err: Error) => err.message);
+      vi.advanceTimersByTime(89_999);
+      await Promise.resolve();
+      vi.advanceTimersByTime(1);
+      expect(await staleRejected).toContain('超时');
+    } finally {
+      if (prevStars === undefined) delete window.stars;
+      else window.stars = prevStars;
+      if (prevPort === undefined) delete (window as unknown as { __STARS_PORT__?: unknown }).__STARS_PORT__;
+      else (window as unknown as { __STARS_PORT__?: unknown }).__STARS_PORT__ = prevPort;
+    }
+  });
 });
