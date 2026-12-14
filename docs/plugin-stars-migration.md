@@ -23,7 +23,7 @@
 
 同开两个会话，切换后确认动作、消息和异步结果仍归属原会话。
 
-- [ ] `coding` · `session.input-status` — 状态随会话切换。
+- [x] `coding` · `session.input-status` — 状态随会话切换（同批已接入 `session.message-action` 与 `extension.tab` 繁星视图，见提交 `85c7fa6e`）。
 - [ ] `computer-use` · `session.input-action` — 验证恢复窗口动作。
 - [ ] `fs` · `session.message-item` — 文件工具视图对应正确的工具调用。
 - [ ] `interaction` · `session.interaction` — 验证提交、取消和超时只结算一次；宿主权限提示仍在保护区内。
