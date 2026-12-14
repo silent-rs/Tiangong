@@ -335,7 +335,7 @@ fn plugin_ui_entries(config: &PluginConfig) -> &'static [&'static str] {
         // 构建链管理台 + 手写的消息卡片视图（app/ 下从源码直接拷贝）。
         "subagent" => &["dist/index.html", "app/agent-message.html"],
         // 手写自包含单文件 UI（无前端构建链）。
-        "coding" => &["app/index.html"],
+        "coding" => &["app/index.html", "app/changes.html", "app/diff.html"],
         "skill" => &["app/skill.html"],
         "prompt" => &["app/prompt.html"],
         "mcp" => &["app/mcp.html"],

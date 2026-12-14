@@ -2,8 +2,8 @@
   "schema_version": 2,
   "id": "coding",
   "name": "Coding",
-  "description": "开发工作流：项目上下文发现、开发前检查、任务进度记录、交付审查，输入框提供分支切换。",
-  "version": "0.2.5",
+  "description": "开发工作流：项目上下文发现、开发前检查、任务进度记录、交付审查，输入框切换分支，在回复右侧打开逐轮代码 Diff，记录保留至会话删除。",
+  "version": "0.3.0",
   "sidecar": {
     "binary": "tiangong-coding-sidecar",
     "transport_protocol": "0.1.0",
@@ -14,12 +14,29 @@
   },
   "permissions": [
     "bridge.call",
+    "app.use",
     "sidecar.invoke",
     "tool.provide"
   ],
   "ui": {
     "sandbox": "shadow",
     "contributions": [
+      {
+        "slot": "session.message-action",
+        "id": "turn-changes",
+        "title": "查看本轮变更",
+        "entry": "app/changes.html",
+        "context": ["session", "message"]
+      },
+      {
+        "slot": "extension.tab",
+        "id": "diff-viewer",
+        "title": "代码变更",
+        "icon": "assets/tool-code.svg",
+        "open_mode": "multi",
+        "entry": "app/diff.html",
+        "context": ["session"]
+      },
       {
         "slot": "session.input-status",
         "id": "branch-switcher",
@@ -38,7 +55,8 @@
   ],
   "capabilities": {
     "tools": true,
-    "prompt": true
+    "prompt": true,
+    "lifecycle": true
   },
   "tools": [
     {

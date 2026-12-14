@@ -1,0 +1,181 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="stars-ui" content="1" data-stars-hide-from-matrix="true">
+  <title>Coding · 代码变更</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] {display:none!important}
+    #review { font: 12px/1.5 system-ui; color:hsl(var(--foreground)); font-variant-numeric:tabular-nums; }
+    #review button, #review input { background:transparent; color:inherit; border:1px solid hsl(var(--border)); border-radius:5px; cursor:pointer; padding:3px 7px; font:inherit; }
+    .plus { color:#15965c } .minus { color:#e05359 }
+    #total .minus { margin-left:6px; }
+    #review { display:flex; flex-direction:column; height:100%; min-height:0; container-type:inline-size; background:hsl(var(--background)); }
+    #review header, #columns { display:flex; align-items:center; gap:6px; padding:8px; border-bottom:1px solid hsl(var(--border)); flex-wrap:wrap; }
+    #review section { display:flex; flex:1; min-height:0; }
+    #review aside { width:clamp(180px,26%,300px); padding:7px; overflow:auto; border-right:1px solid hsl(var(--border)); }
+    #review input { width:100%; margin-bottom:6px; cursor:text; }
+    #review nav button { display:grid; width:100%; text-align:left; grid-template-columns:1fr auto auto; gap:4px; border:none; padding:7px; }
+    #review nav small { grid-column:1/-1; color:hsl(var(--muted-foreground)); }
+    #review nav span, #path, #review small { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+    #review button:hover { background:hsl(var(--accent)); }
+    #review [aria-current=true] { background:#4389ed22; box-shadow:inset 2px 0 #4389ed; }
+    #review article { display:flex; flex:1; min-width:0; flex-direction:column; min-height:0; }
+    #total, #path { flex:1; white-space:nowrap; } #columns { color:hsl(var(--muted-foreground)); } #columns span { flex:1; }
+    #code { flex:1; overflow:auto; font:12px/20px ui-monospace,Menlo,monospace; tab-size:4; }
+    #code .row { display:grid; grid-template-columns:1fr 1fr; } #code .line { display:flex; min-width:0; border-right:1px solid hsl(var(--border)); }
+    #code i { user-select:none; text-align:right; flex:none; width:5ch; margin-right:1ch; opacity:.5; font-style:normal; }
+    #code .src { white-space:pre-wrap; overflow-wrap:anywhere; } #code .add { background:#22b36b24; } #code .del { background:#e34c5624; }
+    #code .gap { background:#8881; } #code .hunk { background:#5389db1c; color:hsl(var(--muted-foreground)); padding:3px 9px; margin:4px 0; }
+    #code mark { background:#8883; color:inherit; } #code .add mark { background:#20bc673b; } #code .del mark { background:#ef52663b; }
+    @container (max-width:650px) { #review section { flex-direction:column; } #review aside { width:100%; max-height:30%; border-bottom:1px solid hsl(var(--border)); } }
+  </style>
+</head>
+<body>
+  <main id="review" hidden>
+    <header><strong id="stamp">本轮变更</strong><span id="total"></span><button id="reload">刷新</button></header>
+    <section><aside><input type="search" id="query" placeholder="筛选文件…" aria-label="筛选文件"><nav id="files"></nav></aside>
+      <article><header><strong id="path"></strong><button id="mode"></button><button id="prev" title="上一处变化">↑</button><button id="next" title="下一处变化">↓</button></header>
+        <div id="columns"><span>修改前</span><span>修改后</span></div><div id="code" tabindex="0"></div>
+      </article>
+    </section>
+  </main>
+  <script>
+    const uiRoot = typeof pluginRoot !== 'undefined' && pluginRoot ? pluginRoot : document;
+    const $ = (id) => uiRoot.getElementById(id);
+    const data = hostContext.data || {};
+    const sid = data.session?.id;
+    const read = async (op, args = {}) => JSON.parse(await bridge.call('sidecar.' + op, JSON.stringify({session:sid, ...args})));
+    const el = (tag, name, text = '') => {
+      const node = document.createElement(tag);
+      node.className = name;
+      node.textContent = text;
+      return node;
+    };
+    if (data.app) {
+      const review = $('review'), code = $('code');
+      review.hidden = false;
+      const anchor = pluginRoot.host.getRootNode().host;
+      if (anchor) anchor.style.height = "100%";
+      let split = review.clientWidth >= 650, files = [], selected, version = 0, hunk = -1;
+      const requested = /^coding-diff-(\d{20})$/.exec(data.app.instance_id)?.[1];
+      function stats(node, added, removed) {
+        node.append(el('b','plus','+'+added), el('b','minus','−'+removed));
+      }
+      function list() {
+        const nav = $('files');
+        nav.replaceChildren();
+        for (const file of files) {
+          if (!file.name.toLowerCase().includes($('query').value.toLowerCase())) continue;
+          const button = el('button','');
+          const parts = file.name.split('/');
+          button.title = file.name;
+          button.setAttribute('aria-current', String(file === selected));
+          button.append(el('span','',parts.pop()));
+          stats(button,file.added,file.removed);
+          button.append(el('small','',file.kind + '  ' + parts.join('/')));
+          button.onclick = () => { selected = file; list(); draw(); };
+          nav.append(button);
+        }
+        if (!nav.childElementCount) nav.textContent = files.length ? '没有匹配文件' : '本轮无变更';
+      }
+      function cell(line, other) {
+        if (!line) return el('div','line gap');
+        const node = el('div','line '+line.kind);
+        if (!split || line.side === 'left') node.append(el('i','',line.old ?? ''));
+        if (!split || line.side === 'right') node.append(el('i','',line.now ?? ''));
+        const src = el('span','src');
+        const text = line.text;
+        if (!split) src.append(line.sign);
+        if (other && line.kind) {
+          let a = 0, b = 0;
+          const limit = Math.min(text.length,other.text.length);
+          while (a < limit && text[a] === other.text[a]) a++;
+          while (b < limit-a && text.at(-1-b) === other.text.at(-1-b)) b++;
+          src.append(text.slice(0,a),el('mark','',text.slice(a,text.length-b)),text.slice(text.length-b));
+        } else src.append(text);
+        node.append(src);
+        return node;
+      }
+      function draw() {
+        $('mode').textContent = split ? '切换统一' : '切换双栏';
+        $('columns').hidden = !split;
+        $('path').textContent = $('path').title = selected?.name || '';
+        code.replaceChildren(); code.scrollTop = 0; hunk = -1;
+        if (!selected) { code.textContent = '本轮没有可展示的文本变化'; return; }
+        const out = document.createDocumentFragment();
+        let old, now, left = [], right = [];
+        function pair(a,b) {
+          const row = el('div','row');
+          row.append(cell(a && {...a,side:'left'},b),cell(b && {...b,side:'right'},a));
+          out.append(row);
+        }
+        function flush() {
+          if (split) for (let i=0;i<Math.max(left.length,right.length);i++) pair(left[i],right[i]);
+          else for (const line of [...left,...right]) out.append(cell(line));
+          left = []; right = [];
+        }
+        for (const raw of selected.lines) {
+          const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(raw);
+          if (match) {
+            flush(); old = Number(match[1]); now = Number(match[2]);
+            out.append(el('div','hunk',raw)); continue;
+          }
+          if (old === undefined || !raw) continue;
+          const sign = raw[0], line = {sign, text:raw.slice(1)};
+          if (sign === '-') left.push({...line,kind:'del',old:old++});
+          else if (sign === '+') right.push({...line,kind:'add',now:now++});
+          else if (sign === ' ') {
+            flush(); const same = {...line,kind:'',old:old++,now:now++};
+            if (split) pair(same,same); else out.append(cell(same));
+          } else if (sign === '\\') {
+            const previous = right.at(-1) || left.at(-1);
+            if (previous) previous.text += '  ⟵ 无末尾换行';
+          }
+        }
+        flush(); code.append(out);
+        if (!code.childElementCount) code.textContent = selected.kind + '空文件';
+      }
+      function jump(step) {
+        const blocks = code.querySelectorAll('.hunk');
+        if (!blocks.length) return;
+        hunk = (hunk + step + blocks.length) % blocks.length;
+        code.scrollTop += blocks[hunk].getBoundingClientRect().top - code.getBoundingClientRect().top;
+      }
+      async function loadTurn() {
+        const token = ++version;
+        files = []; selected = null; $('query').value = ''; $('total').textContent = '';
+        list(); draw(); code.textContent = '正在读取变更…';
+        try {
+          if (!requested || !sid) {
+            code.textContent = '请从对应回复的 Diff 按钮打开代码变更';
+            return;
+          }
+          $('stamp').textContent = new Date(Number(requested.slice(0,-6))).toLocaleString();
+          const diff = await read('turn_diff', {key:requested});
+          if (token !== version) return;
+          let added = 0, removed = 0;
+          files = diff.files.map(file => {
+            const lines = file.patch.split('\n').slice(2);
+            const plus = lines.filter(l => l.startsWith('+')).length;
+            const minus = lines.filter(l => l.startsWith('-')).length;
+            added += plus; removed += minus;
+            return {...file,lines,added:plus,removed:minus};
+          });
+          $('total').textContent = `${files.length} 文件  `;
+          stats($('total'), added, removed);
+          selected = files[0]; list(); draw();
+        } catch (e) { if (token === version) code.textContent = `读取失败，请刷新：${e}`; }
+      }
+      $('mode').onclick = () => { split = !split; draw(); };
+      $('prev').onclick = () => jump(-1); $('next').onclick = () => jump(1);
+      $('query').oninput = list;
+      $('reload').onclick = () => loadTurn();
+      registerCleanup(() => { ++version; });
+      void loadTurn();
+      return;
+    }
+  </script>
+</body>
+</html>

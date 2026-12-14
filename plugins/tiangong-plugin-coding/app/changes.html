@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="stars-ui" content="1">
+  <title>Coding · 本轮变更</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] {display:none!important}
+    #badge { font: 12px/1.5 system-ui; color:hsl(var(--foreground)); font-variant-numeric:tabular-nums; }
+    #badge { background:transparent; color:inherit; border:1px solid hsl(var(--border)); border-radius:5px; cursor:pointer; padding:3px 7px; font:inherit; }
+    #badge { display:inline-flex; align-items:center; gap:5px; padding:1px 6px; font:11px/17px system-ui; white-space:nowrap; }
+    .plus { color:#15965c } .minus { color:#e05359 }
+  </style>
+</head>
+<body>
+  <button id="badge" hidden title="在拓展区查看本轮代码变更">Diff <span id="count"></span><b class="plus"></b><b class="minus"></b></button>
+  <script>
+    const uiRoot = typeof pluginRoot !== 'undefined' && pluginRoot ? pluginRoot : document;
+    const $ = (id) => uiRoot.getElementById(id);
+    const data = hostContext.data || {};
+    const sid = data.session?.id;
+    const read = async (op, args = {}) => JSON.parse(await bridge.call('sidecar.' + op, JSON.stringify({session:sid, ...args})));
+    if (data.message) {
+      // 操作栏的局部贡献只改变自己的 flex 顺序，不移动 React 管理的节点。
+      const slot = pluginRoot.host.getRootNode().host?.closest('[data-stars-slot-host="coding"]');
+      const badge = $('badge');
+      const original = slot?.style.cssText;
+      if (slot) { slot.style.order = '1'; slot.style.display = 'none'; }
+      let timer, disposed = false, round = 0;
+      // 同一批消息共用一次索引读取，避免历史长会话为每条消息启动进程。
+      const cacheKey = Symbol.for('tiangong.coding.turn-index');
+      const cache = window[cacheKey] ??= new Map();
+      async function update(retries = 5) {
+        const token = ++round;
+        clearTimeout(timer);
+        if (!sid || disposed) return;
+        try {
+          if (!cache.has(sid)) {
+            const task = read('turn_index');
+            cache.set(sid, task);
+            setTimeout(() => { if (cache.get(sid) === task) cache.delete(sid); }, 180);
+          }
+          const {replies, pending} = await cache.get(sid);
+          if (disposed || token !== round) return;
+          const item = replies[data.message.id];
+          if (!item?.key) {
+            if (retries && (pending || retries === 5)) timer = setTimeout(() => update(retries-1), 400);
+            return;
+          }
+          $('count').textContent = `${item.count} 文件`;
+          badge.querySelector('.plus').textContent = '+' + item.added;
+          badge.querySelector('.minus').textContent = '−' + item.removed;
+          badge.hidden = false;
+          if (slot) slot.style.display = 'inline-flex';
+          badge.onclick = async () => {
+            try {
+              await bridge.call('app.open', JSON.stringify({session_id:sid, instance_id:'coding-diff-'+item.key, mode:'focus'}));
+            } catch (e) { badge.title = String(e); $('count').textContent = '打开失败，重试'; }
+          };
+        } catch (e) {
+          if (!disposed && retries && token === round) timer = setTimeout(() => update(retries-1), 600);
+        }
+      }
+      void update();
+      registerCleanup(bridge.on('state.session.runtime', raw => {
+        if (!JSON.parse(raw).isGenerating && badge.hidden) void update();
+      }));
+      registerCleanup(() => { disposed = true; clearTimeout(timer); if (slot) slot.style.cssText = original; });
+      return;
+    }
+  </script>
+</body>
+</html>
