@@ -251,6 +251,8 @@ export function StarsSlotView({
   const localAnchorName = `slot.${sanitizeAnchorSegment(pluginId)}.${sanitizeAnchorSegment(contributionId)}.${uid}`;
   const mountId = `slot:${pluginId}:${contributionId}:${uid}`;
   const isInline = meta.inline ?? meta.autoSize === 'both';
+  const effectiveAutoSize = meta.autoSize ?? (className ? 'both' : 'none');
+  const isFullBleed = !isInline && effectiveAutoSize === 'none';
 
   const mountSpec = useMemo<StarMount>(
     () =>
@@ -321,6 +323,7 @@ export function StarsSlotView({
         name={localAnchorName}
         scope={sessionId ?? undefined}
         inline={isInline ? true : undefined}
+        style={isFullBleed ? { flex: '1 1 0%', minHeight: 0, width: '100%', height: '100%' } : undefined}
       />
     </div>
   );

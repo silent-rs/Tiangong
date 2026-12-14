@@ -3,17 +3,28 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    name="stars-ui"
+    content="1"
+    data-stars-anchor="settings.agent"
+    data-stars-op="insert"
+    data-stars-position="append"
+    data-stars-auto-size="height"
+  />
   <title>自定义指令</title>
-  <style>/* Prompt 设置页样式（与 skill/scheduler 同一套宿主 token 体系）。 */
+  <style>/* 嵌入智能体配置的自定义指令区（由繁星探针自动同步宿主主题与 --host-* token）。 */
 :root {
   color-scheme: light;
-  --bg: hsl(var(--host-background, 210 20% 98%));
-  --surface: hsl(var(--host-card, 0 0% 100%));
   --text: hsl(var(--host-foreground, 222 47% 11%));
   --muted: hsl(var(--host-muted-foreground, 215 16% 47%));
-  --border: hsl(var(--host-border, 214 18% 88%));
+  --divider: hsl(var(--host-border, 214 32% 91%));
+  --border: hsl(var(--host-input, var(--host-border, 214 32% 91%)));
+  --ring: hsl(var(--host-ring, 222 47% 11%));
   --primary: hsl(var(--host-primary, 222 47% 11%));
   --primary-foreground: hsl(var(--host-primary-foreground, 210 40% 98%));
+  --destructive: hsl(var(--host-destructive, 0 84% 60%));
+  --success: hsl(var(--host-status-success, 142 71% 35%));
+  --radius: var(--host-radius, 0.5rem);
 }
 
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -23,155 +34,239 @@
 
 body {
   margin: 0;
-  background: var(--bg);
+  padding: 0;
+  background: transparent;
   color: var(--text);
   font-family: var(--host-font-family, Inter, ui-sans-serif, system-ui, sans-serif);
   font-size: 14px;
   line-height: 1.5;
 }
 
-.page { padding: 24px; display: flex; flex-direction: column; gap: 16px; }
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--divider);
+  padding: 20px 2px 2px;
+}
 
-.header h2 { margin: 0 0 4px; font-size: 18px; }
-.header .desc { margin: 0; color: var(--muted); font-size: 13px; }
+.label {
+  display: block;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.desc {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
 
 .prompt-editor {
   width: 100%;
-  min-height: 300px;
-  padding: 12px;
+  min-height: 180px;
+  max-height: 520px;
+  padding: 8px 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
+  border-radius: calc(var(--radius) - 2px);
+  background: transparent;
   color: var(--text);
   font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
   resize: vertical;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
 }
-.prompt-editor:focus { outline: none; border-color: var(--primary); }
+.prompt-editor::placeholder { color: var(--muted); opacity: 0.8; }
+.prompt-editor:focus {
+  outline: none;
+  border-color: var(--ring);
+  box-shadow: 0 0 0 1px var(--ring);
+}
 
-.actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 30px;
+}
 
-.status { color: var(--muted); font-size: 13px; flex: 1; }
-.status.error { color: hsl(0 84% 60%); }
-.status.success { color: hsl(142 71% 35%); }
+.status {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  flex: 1;
+}
+.status.error { color: var(--destructive); }
+.status.success { color: var(--success); }
 
 .btn {
-  padding: 8px 20px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--primary);
+  color: var(--primary-foreground);
   cursor: pointer;
+  font: inherit;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  transition: opacity 150ms ease;
+}
+.btn:hover:not(:disabled) { opacity: 0.9; }
+.btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--ring);
 }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
   </style>
 </head>
 <body>
-  <main class="page">
-    <div class="header">
-      <h2>自定义指令</h2>
-      <p class="desc">在此编辑的指令会作为系统提示的一部分注入每次对话，优先级低于系统安全规则。</p>
-    </div>
-    <textarea id="prompt-editor" class="prompt-editor" placeholder="输入自定义指令，例如：总是使用简体中文回复..." rows="12"></textarea>
+  <section class="section" aria-labelledby="prompt-title">
+    <label id="prompt-title" class="label" for="prompt-editor">自定义指令</label>
+    <textarea
+      id="prompt-editor"
+      class="prompt-editor"
+      placeholder="输入自定义指令，例如：总是使用简体中文回复..."
+      rows="8"
+    ></textarea>
+    <p class="desc">在此编辑的指令会作为系统提示的一部分注入每次对话，优先级低于系统安全规则。</p>
     <div class="actions">
-      <span id="status" class="status"></span>
-      <button id="save-btn" class="btn btn-primary" type="button">保存</button>
+      <span id="status" class="status" role="status" aria-live="polite"></span>
+      <button id="save-btn" class="btn" type="button">保存</button>
     </div>
-  </main>
-  <script>// Prompt 设置页脚本（与 skill/scheduler 同构的桥接框架，操作走 sidecar.*）。
+  </section>
+  <script>
+(() => {
+  const editor = document.getElementById("prompt-editor");
+  const saveBtn = document.getElementById("save-btn");
+  const statusEl = document.getElementById("status");
+  const stars = window.stars;
 
-const HOST_TIMEOUT_MS = 60000;
-let hostChannel = null;
-let hostReadyResolve = null;
-const hostReady = new Promise((resolve) => { hostReadyResolve = resolve; });
-let requestSequence = 0;
+  let loaded = false;
+  let dirty = false;
+  let saving = false;
+  let disposed = false;
+  let statusTimer = null;
+  const events = new AbortController();
 
-function applyHostContext(context) {
-  if (hostChannel && context.channel !== hostChannel) return;
-  hostChannel = context.channel;
-  const root = document.documentElement;
-  root.dataset.theme = context.theme === "dark" ? "dark" : "light";
-  Object.entries(context.tokens || {}).forEach(([name, value]) => {
-    if (typeof value === "string" && value) root.style.setProperty(`--host-${name}`, value);
-  });
-  if (typeof context.fontFamily === "string" && context.fontFamily) {
-    root.style.setProperty("--host-font-family", context.fontFamily);
+  function clearStatusTimer() {
+    if (statusTimer !== null) {
+      window.clearTimeout(statusTimer);
+      statusTimer = null;
+    }
   }
-  hostReadyResolve?.();
-  hostReadyResolve = null;
-}
 
-window.addEventListener("message", (event) => {
-  if (event.source !== window.parent || !event.data) return;
-  if (event.data.type === "tiangong_host_context" && typeof event.data.channel === "string") {
-    applyHostContext(event.data);
+  function reportSize() {
+    if (stars && typeof stars.reportSize === "function") {
+      stars.reportSize();
+    }
   }
-});
-window.parent.postMessage({ type: "plugin_host_ready" }, "*");
 
-async function callHost(method, payload = "") {
-  if (!hostChannel) await hostReady;
-  return new Promise((resolve, reject) => {
-    const id = `prompt-${Date.now()}-${++requestSequence}`;
-    const channel = hostChannel;
-    const timeout = window.setTimeout(() => {
-      window.removeEventListener("message", handler);
-      reject(new Error("插件请求超时"));
-    }, HOST_TIMEOUT_MS);
-    const handler = (event) => {
-      if (event.source !== window.parent || !event.data || event.data.id !== id || event.data.channel !== channel) return;
-      window.clearTimeout(timeout);
-      window.removeEventListener("message", handler);
-      if (event.data.error) reject(new Error(String(event.data.error)));
-      else resolve(event.data.result ?? "");
-    };
-    window.addEventListener("message", handler);
-    window.parent.postMessage({ type: "plugin_call", channel, id, method, payload }, "*");
-  });
-}
-
-// ── DOM ──
-
-const editor = document.getElementById("prompt-editor");
-const saveBtn = document.getElementById("save-btn");
-const statusEl = document.getElementById("status");
-
-function setStatus(message, type) {
-  statusEl.textContent = message;
-  statusEl.className = `status${type ? ` ${type}` : ""}`;
-}
-
-// ── 加载 ──
-
-async function loadPrompt() {
-  try {
-    const raw = await callHost("sidecar.get_prompt", "{}");
-    const data = raw ? JSON.parse(raw) : {};
-    editor.value = data.content || "";
-  } catch (error) {
-    setStatus(`加载失败：${error.message || error}`, "error");
+  function setStatus(message, type = "") {
+    statusEl.textContent = message;
+    statusEl.className = `status${type ? ` ${type}` : ""}`;
+    reportSize();
   }
-}
 
-// ── 保存 ──
-
-async function savePrompt() {
-  saveBtn.disabled = true;
-  setStatus("保存中...", "");
-  try {
-    await callHost("sidecar.set_prompt", JSON.stringify({ content: editor.value }));
-    setStatus("已保存", "success");
-    setTimeout(() => setStatus("", ""), 3000);
-  } catch (error) {
-    setStatus(`保存失败：${error.message || error}`, "error");
-  } finally {
-    saveBtn.disabled = false;
+  function syncControls() {
+    saveBtn.disabled = saving || (!loaded && !dirty) || !stars;
   }
-}
 
-saveBtn.addEventListener("click", savePrompt);
-loadPrompt();
+  function formatError(error) {
+    return (error && error.message) ? error.message : String(error);
+  }
+
+  async function loadPrompt() {
+    if (!stars) {
+      setStatus("繁星宿主桥接未就绪", "error");
+      syncControls();
+      return;
+    }
+    setStatus("加载中...");
+    syncControls();
+    try {
+      const data = await stars.call("sidecar.get_prompt", {});
+      if (disposed) return;
+      if (!dirty) {
+        editor.value = data && typeof data.content === "string" ? data.content : "";
+      }
+      loaded = true;
+      setStatus("");
+    } catch (error) {
+      if (disposed) return;
+      setStatus(`加载失败：${formatError(error)}`, "error");
+    } finally {
+      if (!disposed) syncControls();
+    }
+  }
+
+  async function savePrompt() {
+    if (saving || (!loaded && !dirty) || !stars) return;
+    saving = true;
+    clearStatusTimer();
+    setStatus("保存中...");
+    syncControls();
+    try {
+      await stars.call("sidecar.set_prompt", { content: editor.value });
+      if (disposed) return;
+      loaded = true;
+      dirty = false;
+      setStatus("已保存", "success");
+      statusTimer = window.setTimeout(() => {
+        statusTimer = null;
+        if (!disposed) setStatus("");
+      }, 3000);
+    } catch (error) {
+      if (disposed) return;
+      setStatus(`保存失败：${formatError(error)}`, "error");
+    } finally {
+      if (!disposed) {
+        saving = false;
+        syncControls();
+      }
+    }
+  }
+
+  editor.addEventListener("input", () => {
+    dirty = true;
+    if (statusEl.classList.contains("success")) {
+      clearStatusTimer();
+      setStatus("");
+    }
+    syncControls();
+  }, { signal: events.signal });
+
+  editor.addEventListener("mouseup", reportSize, { signal: events.signal });
+
+  saveBtn.addEventListener("click", () => {
+    void savePrompt();
+  }, { signal: events.signal });
+
+  document.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      void savePrompt();
+    }
+  }, { signal: events.signal });
+
+  window.addEventListener("pagehide", () => {
+    disposed = true;
+    clearStatusTimer();
+    events.abort();
+  }, { once: true });
+
+  syncControls();
+  void loadPrompt();
+})();
   </script>
 </body>
 </html>

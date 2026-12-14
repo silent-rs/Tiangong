@@ -361,7 +361,7 @@ export function AgentSettings({ onSaveStatusChange }: { onSaveStatusChange: (sta
   };
 
   return (
-    <div className="p-4 flex flex-col flex-1 min-h-0 overflow-hidden">
+    <div data-settings-agent className="p-4 flex flex-col flex-1 min-h-0 overflow-y-auto">
       {/* 固定区域：审核模式 + 工作区 */}
       <div className="shrink-0 space-y-5 pb-4">
         <div className="space-y-2">
