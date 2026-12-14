@@ -6932,44 +6932,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openlark"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c110653515dc651670d685eece052a353403d1d829d633d25b6a3d9c0662c29"
-dependencies = [
- "chrono",
- "openlark-auth",
- "openlark-client",
- "openlark-communication",
- "openlark-core",
- "serde",
- "serde_json",
- "serde_repr",
-]
-
-[[package]]
-name = "openlark-auth"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22936e7b96f63cd79f074a0a70fe895844af749e3ac81be8e6c8d1fcaeaf837f"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "hex",
- "openlark-core",
- "rand 0.8.7",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "urlencoding",
- "uuid",
-]
-
-[[package]]
 name = "openlark-client"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6978,8 +6940,6 @@ dependencies = [
  "futures-util",
  "lark-websocket-protobuf",
  "log",
- "openlark-auth",
- "openlark-communication",
  "openlark-core",
  "prost 0.13.5",
  "reqwest 0.13.4",
@@ -6990,18 +6950,6 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "openlark-communication"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "482a8847e822359c7d340bf8e4b3d372066b4a26affb1bb741d405beaa53ba45"
-dependencies = [
- "openlark-core",
- "serde",
- "serde_json",
- "tracing",
 ]
 
 [[package]]
@@ -10631,7 +10579,6 @@ dependencies = [
  "open",
  "psl",
  "reqwest 0.13.4",
- "rmcp",
  "rustls",
  "rustls-native-certs",
  "scru128",
@@ -10911,7 +10858,6 @@ name = "tiangong-plugin-analyze-attachment-protocol"
 version = "0.2.2"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -10950,7 +10896,6 @@ dependencies = [
  "futures-util",
  "hex",
  "md-5 0.10.6",
- "openlark",
  "openlark-client",
  "qrcode",
  "rand 0.8.7",
@@ -10975,7 +10920,6 @@ name = "tiangong-plugin-coding-protocol"
 version = "0.3.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11003,7 +10947,6 @@ name = "tiangong-plugin-command-protocol"
 version = "0.2.2"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11063,7 +11006,6 @@ name = "tiangong-plugin-fetch-protocol"
 version = "0.2.1"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11123,7 +11065,6 @@ name = "tiangong-plugin-generate-image-openai-protocol"
 version = "0.2.15"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11153,7 +11094,6 @@ name = "tiangong-plugin-index-protocol"
 version = "0.3.2"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11213,7 +11153,6 @@ name = "tiangong-plugin-memory-protocol"
 version = "0.2.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11257,7 +11196,6 @@ name = "tiangong-plugin-prompt-protocol"
 version = "0.3.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11319,7 +11257,6 @@ name = "tiangong-plugin-scheduler-protocol"
 version = "0.2.9"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11414,7 +11351,6 @@ name = "tiangong-plugin-skill-protocol"
 version = "0.2.9"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -11621,11 +11557,9 @@ dependencies = [
  "anyhow",
  "chrono",
  "cron 0.17.0",
- "scru128",
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
 ]
 
 [[package]]

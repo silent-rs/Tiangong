@@ -83,37 +83,22 @@ tiangong-entry = { path = "crates/tiangong-entry" }
 tiangong-llm = { path = "crates/tiangong-llm" }
 tiangong-media-archive = { path = "crates/tiangong-media-archive" }
 tiangong-memory = { path = "plugins/tiangong-plugin-memory/core" }
-tiangong-plugin-memory-sidecar = { path = "plugins/tiangong-plugin-memory/sidecar" }
 tiangong-plugin-memory-protocol = { path = "plugins/tiangong-plugin-memory/protocol" }
 tiangong-plugin-coding-protocol = { path = "plugins/tiangong-plugin-coding/protocol" }
-tiangong-plugin-coding-sidecar = { path = "plugins/tiangong-plugin-coding/sidecar" }
 tiangong-plugin-computer-use-protocol = { path = "plugins/tiangong-plugin-computer-use/protocol" }
-tiangong-plugin-computer-use-sidecar = { path = "plugins/tiangong-plugin-computer-use/sidecar" }
 tiangong-plugin-command-protocol = { path = "plugins/tiangong-plugin-command/protocol" }
-tiangong-plugin-command-sidecar = { path = "plugins/tiangong-plugin-command/sidecar" }
 tiangong-plugin-fetch-protocol = { path = "plugins/tiangong-plugin-fetch/protocol" }
-tiangong-plugin-fetch-sidecar = { path = "plugins/tiangong-plugin-fetch/sidecar" }
 tiangong-plugin-fs-protocol = { path = "plugins/tiangong-plugin-fs/protocol" }
-tiangong-plugin-fs-sidecar = { path = "plugins/tiangong-plugin-fs/sidecar" }
 tiangong-plugin-index-protocol = { path = "plugins/tiangong-plugin-index/protocol" }
-tiangong-plugin-index-sidecar = { path = "plugins/tiangong-plugin-index/sidecar" }
 tiangong-plugin-generate-image-openai-protocol = { path = "plugins/tiangong-plugin-generate-image-openai/protocol" }
-tiangong-plugin-generate-image-openai-sidecar = { path = "plugins/tiangong-plugin-generate-image-openai/sidecar" }
 tiangong-plugin-volcengine-protocol = { path = "plugins/tiangong-plugin-volcengine/protocol" }
-tiangong-plugin-volcengine-sidecar = { path = "plugins/tiangong-plugin-volcengine/sidecar" }
 tiangong-plugin-screenshot-input-protocol = { path = "plugins/screenshot-input/protocol" }
-tiangong-plugin-screenshot-input-sidecar = { path = "plugins/screenshot-input/sidecar" }
 tiangong-plugin-scheduler-protocol = { path = "plugins/tiangong-plugin-scheduler/protocol" }
-tiangong-plugin-scheduler-sidecar = { path = "plugins/tiangong-plugin-scheduler/sidecar" }
 tiangong-plugin-subagent-protocol = { path = "plugins/tiangong-plugin-subagent/protocol" }
-tiangong-plugin-subagent-sidecar = { path = "plugins/tiangong-plugin-subagent/sidecar" }
 tiangong-plugin-analyze-attachment-protocol = { path = "plugins/tiangong-plugin-analyze-attachment/protocol" }
-tiangong-plugin-analyze-attachment-sidecar = { path = "plugins/tiangong-plugin-analyze-attachment/sidecar" }
 tiangong-plugin-skill-protocol = { path = "plugins/tiangong-plugin-skill/protocol" }
-tiangong-plugin-skill-sidecar = { path = "plugins/tiangong-plugin-skill/sidecar" }
 tiangong-plugin-mcp-protocol = { path = "plugins/tiangong-plugin-mcp/protocol" }
 tiangong-plugin-prompt-protocol = { path = "plugins/tiangong-plugin-prompt/protocol" }
-tiangong-plugin-prompt-sidecar = { path = "plugins/tiangong-plugin-prompt/sidecar" }
 tiangong-plugin-runtime = { path = "crates/plugin/tiangong-plugin-runtime" }
 central-state = { path = "crates/central/central-state" }
 central-plugin = { path = "crates/central/central-plugin" }
@@ -159,9 +144,7 @@ image = { version = "0.25", default-features = false }
 jsonschema = { version = "0.50", default-features = false }
 libc = "0.2"
 minisign-verify = "0.2"
-sysinfo = "0.39"
 lancedb = "0.37"
-notify = "8"
 qrcode = "0.14"
 ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false }
