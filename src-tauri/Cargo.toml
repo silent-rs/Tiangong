@@ -36,7 +36,6 @@ serde_json = { workspace = true }
 async-openai = { workspace = true, features = ["byot", "chat-completion", "model"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "io-util", "sync", "signal", "net"] }
 tracing = { workspace = true }
-rmcp = { workspace = true, default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 futures-util = { workspace = true }
 # 浏览器配置页：读取请求体（与 silent 同版本）
 http-body-util = { workspace = true }

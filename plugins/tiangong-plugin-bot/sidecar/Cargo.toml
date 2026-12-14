@@ -23,9 +23,8 @@ chrono = { workspace = true, features = ["clock", "std"] }
 scru128 = { workspace = true }
 fs2 = { workspace = true }
 # 飞书 IM 长连接 SDK（只用 websocket 收事件；发送走 HTTP API）
-openlark = { version = "0.18", default-features = false, features = ["auth", "communication", "websocket"] }
 openlark-client = { version = "0.18", default-features = false, features = ["websocket"] }
-# openlark 内部使用 reqwest 0.12；本 crate 的 HTTP 调用统一走 workspace 的 reqwest 0.13
+# openlark-client 内部使用 reqwest 0.12；本 crate 的 HTTP 调用统一走 workspace 的 reqwest 0.13
 reqwest = { workspace = true, features = ["json", "multipart", "rustls", "form", "query"] }
 # 飞书图片 data URI 编解码
 base64 = { workspace = true }

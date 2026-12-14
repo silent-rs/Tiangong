@@ -11,4 +11,3 @@ business-protocol = 1
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
