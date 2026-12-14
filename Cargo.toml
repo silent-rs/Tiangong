@@ -68,7 +68,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.18.3"
+version = "0.18.4"
 
 [workspace.dependencies]
 tiangong-anthropic = { path = "crates/tiangong-anthropic" }
