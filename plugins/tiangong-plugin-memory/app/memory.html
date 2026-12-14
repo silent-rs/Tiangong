@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="stars-ui" content="1">
   <title>记忆</title>
   <style>:root {
   color-scheme: light;
@@ -22,6 +23,8 @@
   --amber: hsl(var(--host-status-warning, 38 92% 50%));
   --amber-soft: color-mix(in srgb, var(--amber) 14%, var(--surface));
   --danger: hsl(var(--host-destructive, 0 84% 60%));
+  --danger-foreground: #ffffff;
+  --danger-hover: color-mix(in srgb, var(--danger) 86%, #000000);
   --danger-soft: color-mix(in srgb, var(--danger) 12%, var(--surface));
   --status-success-color: hsl(var(--host-status-success, 142 71% 45%));
   --status-warning-color: hsl(var(--host-status-warning, 38 92% 50%));
@@ -336,6 +339,7 @@ input[type="range"] {
 
 .primary-button,
 .secondary-button,
+.danger-button,
 .small-button,
 .icon-button {
   display: inline-flex;
@@ -355,6 +359,17 @@ input[type="range"] {
 
 .primary-button:hover:not(:disabled) {
   background: var(--primary-hover);
+}
+
+.danger-button {
+  padding: 7px 14px;
+  border: 1px solid var(--danger);
+  background: var(--danger);
+  color: var(--danger-foreground);
+}
+
+.danger-button:hover:not(:disabled) {
+  background: var(--danger-hover);
 }
 
 .secondary-button,
@@ -1151,6 +1166,32 @@ input[type="range"] {
   border-bottom: 1px solid var(--border);
 }
 
+.confirm-panel {
+  width: min(440px, 100%);
+}
+
+.confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.confirm-detail {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.confirm-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+}
+
 .recall-form {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -1705,6 +1746,26 @@ input[type="range"] {
     </div>
   </div>
 
+  <!-- 通用页内确认框（繁星沙箱 iframe 不含 allow-modals，window.confirm 会被浏览器静默拦截） -->
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="modal-panel confirm-panel">
+      <div class="modal-heading">
+        <h2 id="confirm-title">确认操作</h2>
+        <button id="confirm-close" class="icon-button" type="button" title="关闭" aria-label="关闭">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="confirm-body">
+        <p id="confirm-message"></p>
+        <p id="confirm-detail" class="confirm-detail hidden"></p>
+      </div>
+      <div class="confirm-footer">
+        <button id="confirm-cancel" class="secondary-button" type="button">取消</button>
+        <button id="confirm-ok" class="danger-button" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-region" class="toast-region" aria-live="polite"></div>
   <script>(() => {
   'use strict';
@@ -1713,7 +1774,8 @@ input[type="range"] {
   const GRAPH_INITIAL_LIMIT = 240;
   const GRAPH_LIMIT_STEP = 120;
   const GRAPH_MAX_LIMIT = 500;
-  const HOST_TIMEOUT_MS = 45000;
+  // 与 sidecar request_timeout_ms（60s）对齐并预留 IPC 余量。
+  const HOST_TIMEOUT_MS = 65000;
   const LLM_REMOTE = '__remote__';
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -1789,18 +1851,16 @@ input[type="range"] {
     loadVersion: 0,
   };
 
-  let requestSequence = 0;
+  const lifecycleController = new AbortController();
+  let disposed = false;
   let searchTimer = null;
   let configSaveTimer = null;
   let configRevision = 0;
   let configPending = false;
   let configSaveQueue = Promise.resolve();
-  let hostChannel = null;
-  let hostReadyResolve;
   let lastModalFocus = null;
-  const hostReady = new Promise((resolve) => {
-    hostReadyResolve = resolve;
-  });
+  let confirmResolver = null;
+  let lastConfirmFocus = null;
 
   const byId = (id) => document.getElementById(id);
 
@@ -1833,40 +1893,15 @@ input[type="range"] {
     return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
   }
 
-  function applyHostContext(context) {
-    if (hostChannel && context.channel !== hostChannel) return;
-    hostChannel = context.channel;
-    const root = document.documentElement;
-    root.dataset.theme = context.theme === 'dark' ? 'dark' : 'light';
-    Object.entries(context.tokens || {}).forEach(([name, value]) => {
-      if (typeof value === 'string' && value) {
-        root.style.setProperty(`--host-${name}`, value);
-      }
-    });
-    if (typeof context.fontFamily === 'string' && context.fontFamily) {
-      root.style.setProperty('--host-font-family', context.fontFamily);
-    }
-    hostReadyResolve?.();
-    hostReadyResolve = null;
-  }
-
-  window.addEventListener('message', (event) => {
-    if (event.source !== window.parent || !event.data) return;
-    if (event.data.type === 'tiangong_host_context' && typeof event.data.channel === 'string') {
-      applyHostContext(event.data);
-    }
-  });
   // 独立配置页（tiangong-memory-sidecar --config）：没有宿主 iframe，改走本机 HTTP。
   // 仅当页面是顶层窗口（未嵌入宿主 iframe）且服务端注入了标记时才生效，
-  // 避免宿主内误入独立模式。
+  // 避免宿主内误入独立模式。繁星内嵌模式下主题与 --host-* 变量由繁星探针自动同步。
   const standalone = window.top === window.self ? (window.__MEMORY_STANDALONE__ || null) : null;
   if (standalone) {
     document.documentElement.classList.add('standalone');
     const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-    applyHostContext({ channel: 'standalone', theme: prefersDark ? 'dark' : 'light', tokens: {} });
+    document.documentElement.dataset.theme = prefersDark ? 'dark' : 'light';
     mountStandaloneClose();
-  } else {
-    window.parent.postMessage({ type: 'plugin_host_ready' }, '*');
   }
 
   // "完成并关闭"只在独立配置页创建；天工内嵌页面中不存在该元素。
@@ -1876,7 +1911,7 @@ input[type="range"] {
     button.className = 'primary-button';
     button.type = 'button';
     button.textContent = '完成并关闭';
-    button.addEventListener('click', closeStandalone);
+    button.addEventListener('click', closeStandalone, { signal: lifecycleController.signal });
     document.querySelector('.topbar')?.appendChild(button);
   }
 
@@ -1895,7 +1930,7 @@ input[type="range"] {
     return data;
   }
 
-  // 天工内嵌（v2 无 WASM 桥接）：宿主方法经宿主桥 sidecar.* 直达插件 sidecar。
+  // 天工内嵌（繁星 Stars 沙箱）：宿主方法经 window.stars.callRaw('sidecar.*', ...) 直达插件 sidecar。
   // 独立配置页（standalone）仍走本机 HTTP /view/<method>，方法名保持不变。
   const SIDECAR_METHODS = {
     bootstrap: 'sidecar.ui.memory.config.get',
@@ -1905,33 +1940,22 @@ input[type="range"] {
     consolidation_status: 'sidecar.ui.memory.consolidation.status',
     consolidation_stop: 'sidecar.ui.memory.consolidation.stop',
   };
+  function getStarsBridge() {
+    if (
+      !window.stars
+      || (typeof window.stars.callRaw !== 'function' && typeof window.stars.call !== 'function')
+    ) {
+      throw new Error('未检测到繁星（Stars）桥接环境');
+    }
+    return window.stars;
+  }
   async function callHostBridge(bridgeMethod, payload = '{}') {
-    if (!hostChannel) await hostReady;
-    return new Promise((resolve, reject) => {
-      const id = `memory-${Date.now()}-${++requestSequence}`;
-      const channel = hostChannel;
-      const timeout = window.setTimeout(() => {
-        window.removeEventListener('message', handler);
-        reject(new Error('插件请求超时'));
-      }, HOST_TIMEOUT_MS);
-      const handler = (event) => {
-        if (
-          event.source !== window.parent
-          || !event.data
-          || event.data.id !== id
-          || event.data.channel !== channel
-        ) return;
-        window.clearTimeout(timeout);
-        window.removeEventListener('message', handler);
-        if (event.data.error) {
-          reject(new Error(String(event.data.error)));
-        } else {
-          resolve(event.data.result ?? '');
-        }
-      };
-      window.addEventListener('message', handler);
-      window.parent.postMessage({ type: 'plugin_call', channel, id, method: bridgeMethod, payload }, '*');
-    });
+    const bridge = getStarsBridge();
+    if (typeof bridge.callRaw === 'function') {
+      return bridge.callRaw(bridgeMethod, payload, { timeoutMs: HOST_TIMEOUT_MS });
+    }
+    const result = await bridge.call(bridgeMethod, payload, { timeoutMs: HOST_TIMEOUT_MS });
+    return result == null ? '' : (typeof result === 'string' ? result : JSON.stringify(result));
   }
   async function callHost(method, payload = '') {
     if (standalone) {
@@ -1956,12 +1980,28 @@ input[type="range"] {
   }
 
   function setRuntimeStatus(text, isError = false) {
+    if (disposed) return;
     const target = byId('runtime-status');
     target.textContent = text;
     target.classList.toggle('error', isError);
   }
 
   function showToast(message, type = 'success') {
+    if (disposed) return;
+    const notifyType = type === 'error'
+      ? 'error'
+      : type === 'warning'
+        ? 'warning'
+        : type === 'info'
+          ? 'info'
+          : 'success';
+    if (!standalone && window.stars && typeof window.stars.execute === 'function') {
+      void window.stars.execute('host.notify', {
+        type: notifyType,
+        title: message,
+      }).catch(() => {});
+      return;
+    }
     const toast = document.createElement('div');
     toast.className = `toast ${type === 'error' ? 'error' : ''}`;
     toast.textContent = message;
@@ -1994,6 +2034,7 @@ input[type="range"] {
   async function loadBootstrap() {
     try {
       const raw = await callHost('bootstrap', '');
+      if (disposed) return;
       const bootstrap = raw ? JSON.parse(raw) : {};
       state.config = normalizeConfig(bootstrap.config);
       state.models = Array.isArray(bootstrap.models) ? bootstrap.models : [];
@@ -2005,6 +2046,7 @@ input[type="range"] {
       byId('config-status').textContent = '';
       setConfigControlsDisabled(false);
     } catch (error) {
+      if (disposed) return;
       setRuntimeStatus('配置读取失败', true);
       showToast(`配置读取失败：${errorText(error)}`, 'error');
     }
@@ -2054,7 +2096,7 @@ input[type="range"] {
         // 旧版 sidecar 没有 count_relations，失败时回退到当前页关联数。
         memoryRequest({ method: 'count_relations' }).catch(() => null),
       ]);
-      if (loadVersion !== state.loadVersion) {
+      if (disposed || loadVersion !== state.loadVersion) {
         return null;
       }
 
@@ -2071,7 +2113,7 @@ input[type="range"] {
 
       if (state.nodes.length > 0) {
         state.relations = await loadRelationsForNodes(state.nodes);
-        if (loadVersion !== state.loadVersion) return null;
+        if (disposed || loadVersion !== state.loadVersion) return null;
       } else {
         state.relations = [];
       }
@@ -2080,14 +2122,14 @@ input[type="range"] {
       renderData();
       return true;
     } catch (error) {
-      if (loadVersion === state.loadVersion) {
+      if (!disposed && loadVersion === state.loadVersion) {
         setRuntimeStatus('连接失败', true);
         showToast(`无法加载记忆：${errorText(error)}`, 'error');
       }
-      if (loadVersion !== state.loadVersion) return null;
+      if (disposed || loadVersion !== state.loadVersion) return null;
       return false;
     } finally {
-      if (loadVersion === state.loadVersion) {
+      if (!disposed && loadVersion === state.loadVersion) {
         setPreviewLoading(false);
       }
     }
@@ -2902,6 +2944,8 @@ input[type="range"] {
   // 选择了内置来源且模型尚未就绪时，定期刷新下载/加载进度（只更新状态文字，不动表单）。
   function scheduleLocalModelPoll() {
     window.clearTimeout(localModelPollTimer);
+    localModelPollTimer = null;
+    if (disposed) return;
     const tier = state.config.local_tier || 'mid';
     const pending = ['embedding', 'rerank'].some((kind) => {
       if (state.config[kind]?.source !== 'builtin') return false;
@@ -2911,8 +2955,10 @@ input[type="range"] {
     });
     if (!pending) return;
     localModelPollTimer = window.setTimeout(async () => {
+      if (disposed) return;
       try {
         const raw = await callHost('bootstrap', '');
+        if (disposed) return;
         const bootstrap = raw ? JSON.parse(raw) : {};
         if (Array.isArray(bootstrap.local_models)) state.localModels = bootstrap.local_models;
         renderComponentMeta();
@@ -2969,21 +3015,18 @@ input[type="range"] {
     window.clearTimeout(configSaveTimer);
     configSaveTimer = null;
     const config = currentConfig();
-    if (durable && hostChannel && !standalone && !validateConfig(config)) {
-      const id = `memory-flush-${Date.now()}-${++requestSequence}`;
-      window.parent.postMessage({
-        type: 'plugin_call',
-        channel: hostChannel,
-        id,
-        method: 'save_config',
-        payload: JSON.stringify(config),
-      }, '*');
-      afterConfigSaved(config);
-      configRevision += 1;
-      configPending = false;
-      return;
+    if (durable && !standalone && !validateConfig(config)) {
+      if (window.stars && (typeof window.stars.callRaw === 'function' || typeof window.stars.call === 'function')) {
+        void callHost('save_config', JSON.stringify(config)).catch(() => {});
+        afterConfigSaved(config);
+        configRevision += 1;
+        configPending = false;
+        return;
+      }
     }
-    void saveConfig(null, true);
+    if (!disposed) {
+      void saveConfig(null, true);
+    }
   }
 
   async function saveConfig(event, automatic = false) {
@@ -3026,6 +3069,7 @@ input[type="range"] {
 
     try {
       await configSaveQueue;
+      if (disposed) return;
       if (revision === configRevision) {
         status.textContent = '已保存并生效';
         status.classList.remove('error');
@@ -3033,6 +3077,7 @@ input[type="range"] {
         status.textContent = '等待保存';
       }
     } catch (error) {
+      if (disposed) return;
       status.textContent = '保存失败，正在重试';
       status.classList.add('error');
       if (revision === configRevision) {
@@ -3040,7 +3085,7 @@ input[type="range"] {
       }
       showToast(`保存失败：${errorText(error)}`, 'error');
     } finally {
-      if (revision === configRevision) {
+      if (!disposed && revision === configRevision) {
         button.disabled = false;
         button.textContent = '保存配置';
       }
@@ -3059,9 +3104,46 @@ input[type="range"] {
     lastModalFocus = null;
   }
 
+  function activeModalElement() {
+    const confirmModal = byId('confirm-modal');
+    if (confirmModal && !confirmModal.classList.contains('hidden')) return confirmModal;
+    const recallModal = byId('recall-modal');
+    if (recallModal && !recallModal.classList.contains('hidden')) return recallModal;
+    return null;
+  }
+
+  function openConfirmModal({ title, message, detail = '', confirmLabel = '确认' }) {
+    if (disposed) return Promise.resolve(false);
+    if (confirmResolver) closeConfirmModal(false, { restoreFocus: false });
+    lastConfirmFocus = document.activeElement;
+    byId('confirm-title').textContent = title;
+    byId('confirm-message').textContent = message;
+    const detailEl = byId('confirm-detail');
+    detailEl.textContent = detail;
+    detailEl.classList.toggle('hidden', !detail);
+    byId('confirm-ok').textContent = confirmLabel;
+    byId('confirm-modal').classList.remove('hidden');
+    byId('confirm-cancel').focus();
+    return new Promise((resolve) => {
+      confirmResolver = resolve;
+    });
+  }
+
+  function closeConfirmModal(confirmed, { restoreFocus = true } = {}) {
+    const resolve = confirmResolver;
+    confirmResolver = null;
+    byId('confirm-modal')?.classList.add('hidden');
+    if (restoreFocus && lastConfirmFocus?.isConnected) {
+      lastConfirmFocus.focus?.();
+    }
+    lastConfirmFocus = null;
+    resolve?.(Boolean(confirmed));
+  }
+
   function trapModalFocus(event) {
-    if (event.key !== 'Tab' || byId('recall-modal').classList.contains('hidden')) return;
-    const focusable = [...byId('recall-modal').querySelectorAll(
+    const modal = activeModalElement();
+    if (event.key !== 'Tab' || !modal) return;
+    const focusable = [...modal.querySelectorAll(
       'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
     )];
     if (!focusable.length) return;
@@ -3152,19 +3234,22 @@ input[type="range"] {
   function scheduleConsolidationPoll(status) {
     window.clearTimeout(consolidationTimer);
     consolidationTimer = null;
-    if (consolidationActive(status)) {
+    if (!disposed && consolidationActive(status)) {
       consolidationTimer = window.setTimeout(refreshConsolidation, 1000);
     }
   }
 
   async function refreshConsolidation() {
+    if (disposed) return;
     try {
       const status = await consolidationCall('consolidation_status');
+      if (disposed) return;
       renderConsolidation(status);
       scheduleConsolidationPoll(status);
     } catch (error) {
       window.clearTimeout(consolidationTimer);
       consolidationTimer = null;
+      if (disposed) return;
       byId('consolidate-hint').textContent = `无法获取整理状态：${errorText(error)}（插件可能需要更新）`;
       byId('consolidate-hint').classList.add('error');
     }
@@ -3257,8 +3342,17 @@ input[type="range"] {
     log.textContent = lines.join('\n');
     if (stick) log.scrollTop = log.scrollHeight;
 
-    // 运行结束：刷新统计与列表（记忆数、关联数会变化）。
-    if (consolidationWasRunning && !active && !status.dry_run) loadData();
+    // 运行结束：刷新统计与列表（记忆数、关联数会变化），并弹出宿主提醒。
+    if (consolidationWasRunning && !active) {
+      if (!status.dry_run) loadData();
+      if (state === 'failed') {
+        showToast(`深度整理失败：${status.error || '请查看执行日志'}`, 'error');
+      } else if (state === 'stopped') {
+        showToast('深度整理已停止', 'info');
+      } else if (state === 'completed') {
+        showToast(status.dry_run ? '深度整理试运行已完成' : '深度整理已完成');
+      }
+    }
     consolidationWasRunning = active;
   }
 
@@ -3271,8 +3365,14 @@ input[type="range"] {
       return;
     }
     const dryRun = byId('consolidate-dry-run').checked;
-    if (!dryRun && !window.confirm('正式整理会物理删除被合并或判定为低质量的记忆（快照保存在执行记录中）。确定开始？')) {
-      return;
+    if (!dryRun) {
+      const confirmed = await openConfirmModal({
+        title: '确认开始正式整理',
+        message: '正式整理会物理删除被合并或判定为低质量的记忆，确定开始吗？',
+        detail: '删除前的完整快照会自动写入执行记录。',
+        confirmLabel: '开始正式整理',
+      });
+      if (!confirmed || disposed) return;
     }
     const threshold = Number(byId('consolidate-threshold').value);
     const concurrency = Number(byId('consolidate-concurrency').value);
@@ -3545,7 +3645,7 @@ input[type="range"] {
     });
     document.addEventListener('pointerdown', (event) => {
       if (!event.target.closest('#relation-target-combobox')) renderRelationTargets(false);
-    });
+    }, { signal: lifecycleController.signal });
     byId('relation-list').addEventListener('click', (event) => {
       const button = event.target.closest('.relation-delete');
       const item = button?.closest('.relation-item');
@@ -3573,24 +3673,51 @@ input[type="range"] {
     byId('embedding-probe').addEventListener('click', () => probeRemote('embedding'));
     byId('rerank-probe').addEventListener('click', () => probeRemote('rerank'));
 
-    byId('recall-open').addEventListener('click', openRecall);
-    byId('recall-close').addEventListener('click', closeRecall);
-    byId('recall-form').addEventListener('submit', runRecall);
+    byId('recall-open').addEventListener('click', openRecall, { signal: lifecycleController.signal });
+    byId('recall-close').addEventListener('click', closeRecall, { signal: lifecycleController.signal });
+    byId('recall-form').addEventListener('submit', runRecall, { signal: lifecycleController.signal });
     byId('recall-modal').addEventListener('click', (event) => {
       if (event.target.id === 'recall-modal') {
         closeRecall();
       }
-    });
-    window.addEventListener('pagehide', () => flushConfigSave(true));
+    }, { signal: lifecycleController.signal });
+    byId('confirm-close').addEventListener('click', () => closeConfirmModal(false), { signal: lifecycleController.signal });
+    byId('confirm-cancel').addEventListener('click', () => closeConfirmModal(false), { signal: lifecycleController.signal });
+    byId('confirm-ok').addEventListener('click', () => closeConfirmModal(true), { signal: lifecycleController.signal });
+    byId('confirm-modal').addEventListener('click', (event) => {
+      if (event.target.id === 'confirm-modal') {
+        closeConfirmModal(false);
+      }
+    }, { signal: lifecycleController.signal });
+    window.addEventListener('pagehide', () => {
+      flushConfigSave(true);
+      disposed = true;
+      window.clearTimeout(searchTimer);
+      window.clearTimeout(configSaveTimer);
+      window.clearTimeout(localModelPollTimer);
+      window.clearTimeout(consolidationTimer);
+      searchTimer = null;
+      configSaveTimer = null;
+      localModelPollTimer = null;
+      consolidationTimer = null;
+      closeConfirmModal(false, { restoreFocus: false });
+      lifecycleController.abort();
+    }, { once: true });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') flushConfigSave(true);
-    });
+    }, { signal: lifecycleController.signal });
     window.addEventListener('keydown', (event) => {
       trapModalFocus(event);
-      if (event.key === 'Escape' && !byId('recall-modal').classList.contains('hidden')) {
-        closeRecall();
+      if (event.key === 'Escape') {
+        if (!byId('confirm-modal').classList.contains('hidden')) {
+          event.preventDefault();
+          closeConfirmModal(false);
+        } else if (!byId('recall-modal').classList.contains('hidden')) {
+          event.preventDefault();
+          closeRecall();
+        }
       }
-    });
+    }, { signal: lifecycleController.signal });
   }
 
   // 独立配置页"完成并关闭"：先落盘未保存的配置，再通知服务退出。
