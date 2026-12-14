@@ -1,3 +1,4 @@
+import { listMatrixApps } from '@/plugin-host/matrixVisibility';
 import { useEffect, useState } from 'react';
 import { Puzzle } from 'lucide-react';
 import { DynamicIcon, iconNames, type IconName } from 'lucide-react/dynamic';
@@ -87,17 +88,19 @@ export function ExtensionMatrix({
   // 挂载时拉取；插件安装/卸载/启停后广播刷新（App 目录随插件上下线）。
   useEffect(() => {
     let active = true;
-    const load = () => {
-      api.listExtensionApps()
+    let revision = 0;
+    const load = (refresh = false) => {
+      const current = ++revision;
+      listMatrixApps(refresh)
         .then((entries) => {
-          if (active) setApps(entries);
+          if (active && current === revision) setApps(entries);
         })
         .catch(() => {
-          if (active) setApps([]);
+          if (active && current === revision) setApps([]);
         });
     };
     load();
-    const unlisten = api.onPluginsChanged(() => load());
+    const unlisten = api.onPluginsChanged(() => load(true));
     return () => {
       active = false;
       void unlisten.then((fn) => fn());
