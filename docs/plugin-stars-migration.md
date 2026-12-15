@@ -24,7 +24,7 @@
 同开两个会话，切换后确认动作、消息和异步结果仍归属原会话。
 
 - [x] `coding` · `session.input-status` — 状态随会话切换（同批已接入 `session.message-action` 与 `extension.tab` 繁星视图，见提交 `85c7fa6e`）。
-- [ ] `computer-use` · `session.input-action` — 验证恢复窗口动作。
+- [x] `computer-use` · `session.input-action` — 接入繁星原位 Shadow 视图，收起隐藏态外层 `[data-stars-slot-host="computer-use"]` 占位容器，将阻塞式 `window.alert` 替换为 `host.notify` 原生 Toast，补齐状态代际防乱序、防连击与会话切换/停用完整清理。
 - [ ] `fs` · `session.message-item` — 文件工具视图对应正确的工具调用。
 - [ ] `interaction` · `session.interaction` — 验证提交、取消和超时只结算一次；宿主权限提示仍在保护区内。
 - [ ] `bot` · `settings.plugin-page` — 核对各平台配置与登录状态。
