@@ -25,7 +25,7 @@
 
 - [x] `coding` · `session.input-status` — 状态随会话切换（同批已接入 `session.message-action` 与 `extension.tab` 繁星视图，见提交 `85c7fa6e`）。
 - [x] `computer-use` · `session.input-action` — 接入繁星原位 Shadow 视图，收起隐藏态外层 `[data-stars-slot-host="computer-use"]` 占位容器，将阻塞式 `window.alert` 替换为 `host.notify` 原生 Toast，补齐状态代际防乱序、防连击与会话切换/停用完整清理。
-- [ ] `fs` · `session.message-item` — 文件工具视图对应正确的工具调用。
+- [x] `fs` · `session.message-item` — 接入繁星原位 Shadow 视图，适配 `hostContext.data.message` 上下文读取与 `registerCleanup` 退订清理，验证多工具调用隔离、运行中到完成态增量更新、深浅主题配色与双会话切换无串话。
 - [ ] `interaction` · `session.interaction` — 验证提交、取消和超时只结算一次；宿主权限提示仍在保护区内。
 - [ ] `bot` · `settings.plugin-page` — 核对各平台配置与登录状态。
 - [ ] `bot` · `session.message-item` — 核对 IM 消息来源与内容。
