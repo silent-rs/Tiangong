@@ -11062,14 +11062,14 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-generate-image-openai-protocol"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tiangong-plugin-generate-image-openai-sidecar"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",

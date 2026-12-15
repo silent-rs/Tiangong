@@ -16,7 +16,7 @@
 - [x] `index` · `settings.plugin-page` — 接入繁星原位全铺满 iframe 视图与长耗时 `timeoutMs` 调用支持，补充删除二次确认与 `host.notify` 宿主消息提醒，验证索引状态刷新、重建计数与删除清理。
 - [x] `memory` · `settings.plugin-page` — 接入繁星原位全铺满 iframe 视图，移除手写 `postMessage` 样板并复用 `timeoutMs` 与 `host.notify` 提醒，替换沙箱阻塞的 `window.confirm` 为页内确认框，验证记忆列表加载、编辑保存、配置热保存与深度整理。
 - [x] `skill` · `settings.plugin-page` — 接入繁星原位全铺满 iframe 视图，移除手写 `postMessage` 与旧遮罩样板并改用 `window.stars.call`（65s 超时）与 `host.notify` 提醒，补齐模态框提交锁定、环境变量读取失败保护与名校验，验证技能列表、启停切换、说明编辑与删除清理。
-- [ ] `generate-image-openai` · `settings.plugin-page` — 检查生图配置保存与敏感字段展示。
+- [x] `generate-image-openai` · `settings.plugin-page` — 接入繁星原位全铺满 iframe 视图并改用 `window.stars.call`（65s 超时）与 `host.notify` 提醒；sidecar `get_config` 改为脱敏视图（移除内部 `resolved` 缓存与明文 `api_key` 回传，仅返回 `has_api_key`），`set_config` 留空保留原密钥，前端补齐保存锁定、显隐切换与卸载清理。
 - [x] `mcp` · `settings.plugin-page` — 接入繁星原位全铺满 iframe 视图，移除手写 `postMessage` 与旧遮罩样板并改用 `window.stars.call`（65s 超时）与 `host.notify` 提醒；修复 `parseKeyValue` 按逗号拆分破坏含逗号环境变量/Header 的问题，补齐单服探测与启停并发锁、模态框提交锁定与 `pagehide` 卸载清理。
 
 ## 第二批：会话与消息

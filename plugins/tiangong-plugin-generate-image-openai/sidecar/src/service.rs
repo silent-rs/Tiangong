@@ -11,9 +11,9 @@ use tiangong_llm::{ModelCapability, ModelsConfig, ProviderProtocol};
 use tiangong_plugin_generate_image_openai_protocol::{
     Ack, ChatgptAccountInfo, ConfigBootstrap, ConfigSelection, Empty, GENERATE_OPERATION,
     GET_CONFIG_OPERATION, GenerateRequest, GenerateResponse, GeneratedImage,
-    IMAGE_PROTOCOL_VERSION, ImageApiProtocol, ImageGenConfig, MENTION_CANDIDATES_OPERATION,
-    ModelInfo, ModelSource, PLUGIN_ID, PLUGIN_VERSION, RECONFIGURE_OPERATION, ResolvedEndpoint,
-    SET_CONFIG_OPERATION, TOOL_GENERATE_IMAGE,
+    IMAGE_PROTOCOL_VERSION, ImageApiProtocol, ImageGenConfig, ImageGenConfigView,
+    MENTION_CANDIDATES_OPERATION, ModelInfo, ModelSource, PLUGIN_ID, PLUGIN_VERSION,
+    RECONFIGURE_OPERATION, ResolvedEndpoint, SET_CONFIG_OPERATION, TOOL_GENERATE_IMAGE,
 };
 use tiangong_plugin_sidecar::protocol::{
     ErrorCode, HANDSHAKE_OPERATION, HandshakeResponse, PROTOCOL_VERSION, Request, Response,
@@ -96,6 +96,8 @@ async fn dispatch_operation(operation: &str, payload: Value) -> Result<Value> {
         SET_CONFIG_OPERATION => {
             let selection: ConfigSelection =
                 serde_json::from_value(payload).context("解析配置选择失败")?;
+            let existing = config::load_or_default();
+            let selection = merge_preserved_manual_secret(selection, &existing);
             // 保存时立即解析端点并缓存，运行时不再依赖 models.json。
             let resolved = resolve_selection_endpoint(&selection)?;
             config::save_selection(&selection, resolved)?;
@@ -512,7 +514,21 @@ fn build_chat_request(
     }))
 }
 
-/// 构造设置页 bootstrap：当前配置 + 全局可选模型列表。
+/// UI 提交 `manual_endpoint.api_key` 为空时保留磁盘已保存的原密钥，
+/// 避免脱敏回传后用户修改其他字段或切换模型来源时意外清空密钥。
+fn merge_preserved_manual_secret(
+    mut selection: ConfigSelection,
+    existing: &ImageGenConfig,
+) -> ConfigSelection {
+    if selection.manual_endpoint.api_key.trim().is_empty()
+        && !existing.manual_endpoint.api_key.trim().is_empty()
+    {
+        selection.manual_endpoint.api_key = existing.manual_endpoint.api_key.clone();
+    }
+    selection
+}
+
+/// 构造设置页 bootstrap：当前脱敏配置 + 全局可选模型列表。
 fn build_bootstrap() -> Result<ConfigBootstrap> {
     let config = config::load_or_default();
     let models = tiangong_plugin_sidecar::model::list_models_for_capability(ModelCapability::Chat)?;
@@ -526,7 +542,7 @@ fn build_bootstrap() -> Result<ConfigBootstrap> {
         })
         .collect();
     Ok(ConfigBootstrap {
-        config,
+        config: ImageGenConfigView::from(&config),
         models: model_infos,
         chatgpt: chatgpt_account_info(),
     })
@@ -731,7 +747,7 @@ mod tests {
         .await
         .expect("set_config(global=codex) 应成功");
 
-        // 3) get_config 回显
+        // 3) get_config 回显（不含 resolved 明文缓存）
         let bootstrap2 = dispatch_operation(GET_CONFIG_OPERATION, serde_json::json!({}))
             .await
             .expect("get_config 二次应成功");
@@ -740,6 +756,161 @@ mod tests {
             Some("gpt-chatgpt"),
             "配置应回显: {bootstrap2}"
         );
+        assert!(
+            bootstrap2["config"].get("resolved").is_none(),
+            "bootstrap 不得泄露内部 resolved 缓存: {bootstrap2}"
+        );
+        assert_eq!(
+            bootstrap2["config"]["manual_endpoint"]["has_api_key"],
+            false
+        );
+
+        // 4) global 选择含 API Key 的 openai 模型：resolved 不下发给 UI
+        dispatch_operation(
+            SET_CONFIG_OPERATION,
+            serde_json::json!({"source": "global", "global_model_key": "gpt-api"}),
+        )
+        .await
+        .expect("set_config(global=openai) 应成功");
+        let bootstrap3 = dispatch_operation(GET_CONFIG_OPERATION, serde_json::json!({}))
+            .await
+            .expect("get_config 三次应成功");
+        assert!(
+            !bootstrap3.to_string().contains("sk-test"),
+            "global 模式的 models.json 明文密钥不得泄露给 UI: {bootstrap3}"
+        );
+
+        // 5) manual 模式保存密钥后：bootstrap 仅返回 has_api_key=true 不回传明文；
+        //    后续留空 api_key 保存应保留原密钥，输入新密钥应覆盖。
+        dispatch_operation(
+            SET_CONFIG_OPERATION,
+            serde_json::json!({
+                "source": "manual",
+                "manual_endpoint": {
+                    "protocol": "responses",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-manual-secret-1",
+                    "model": "gpt-5.4"
+                },
+                "extra_prompt": "高清细节"
+            }),
+        )
+        .await
+        .expect("set_config(manual) 首次保存应成功");
+
+        let bootstrap4 = dispatch_operation(GET_CONFIG_OPERATION, serde_json::json!({}))
+            .await
+            .expect("get_config 四次应成功");
+        assert_eq!(bootstrap4["config"]["source"], "manual");
+        assert_eq!(bootstrap4["config"]["manual_endpoint"]["has_api_key"], true);
+        assert!(
+            bootstrap4["config"]["manual_endpoint"]
+                .get("api_key")
+                .is_none()
+        );
+        assert!(
+            !bootstrap4.to_string().contains("sk-manual-secret-1"),
+            "manual 模式明文密钥不得回传给 UI: {bootstrap4}"
+        );
+
+        // 仅修改 extra_prompt、留空 api_key：保留原密钥且解析成功。
+        dispatch_operation(
+            SET_CONFIG_OPERATION,
+            serde_json::json!({
+                "source": "manual",
+                "manual_endpoint": {
+                    "protocol": "chat_completions",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "",
+                    "model": "gpt-5.4-mini"
+                },
+                "extra_prompt": "极简风格"
+            }),
+        )
+        .await
+        .expect("留空 api_key 保存应保留原密钥");
+        let persisted = config::load().expect("读取持久化配置");
+        assert_eq!(persisted.manual_endpoint.api_key, "sk-manual-secret-1");
+        assert_eq!(persisted.resolved.api_key, "sk-manual-secret-1");
+        assert_eq!(persisted.resolved.model, "gpt-5.4-mini");
+        assert_eq!(persisted.extra_prompt.as_deref(), Some("极简风格"));
+
+        // 输入新密钥：覆盖原密钥。
+        dispatch_operation(
+            SET_CONFIG_OPERATION,
+            serde_json::json!({
+                "source": "manual",
+                "manual_endpoint": {
+                    "protocol": "responses",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-manual-secret-2",
+                    "model": "gpt-5.4"
+                }
+            }),
+        )
+        .await
+        .expect("覆盖新密钥应成功");
+        let persisted2 = config::load().expect("读取覆盖后配置");
+        assert_eq!(persisted2.manual_endpoint.api_key, "sk-manual-secret-2");
+        assert_eq!(persisted2.resolved.api_key, "sk-manual-secret-2");
+    }
+
+    #[test]
+    fn config_view_redacts_secrets_and_preserves_manual_key_on_empty_submit() {
+        let existing = ImageGenConfig {
+            source: ModelSource::Manual,
+            global_model_key: Some("gpt-api".to_string()),
+            chatgpt_model: Some("gpt-5.5".to_string()),
+            manual_endpoint: tiangong_plugin_generate_image_openai_protocol::ManualEndpoint {
+                base_url: "https://example.com/v1".to_string(),
+                api_key: "sk-keep-me".to_string(),
+                model: "gpt-5.4".to_string(),
+                protocol: ImageApiProtocol::Responses,
+            },
+            resolved: ResolvedEndpoint {
+                base_url: "https://example.com/v1".to_string(),
+                api_key: "sk-keep-me".to_string(),
+                model: "gpt-5.4".to_string(),
+                protocol: ImageApiProtocol::Responses,
+            },
+            extra_prompt: Some("natural light".to_string()),
+        };
+
+        let view = ImageGenConfigView::from(&existing);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("sk-keep-me"));
+        assert!(!serialized.contains("\"resolved\""));
+        assert!(view.manual_endpoint.has_api_key);
+
+        let merged_empty = merge_preserved_manual_secret(
+            ConfigSelection {
+                source: ModelSource::Manual,
+                manual_endpoint: tiangong_plugin_generate_image_openai_protocol::ManualEndpoint {
+                    base_url: "https://example.com/v1".to_string(),
+                    api_key: "   ".to_string(),
+                    model: "gpt-5.4".to_string(),
+                    protocol: ImageApiProtocol::Responses,
+                },
+                ..Default::default()
+            },
+            &existing,
+        );
+        assert_eq!(merged_empty.manual_endpoint.api_key, "sk-keep-me");
+
+        let merged_override = merge_preserved_manual_secret(
+            ConfigSelection {
+                source: ModelSource::Manual,
+                manual_endpoint: tiangong_plugin_generate_image_openai_protocol::ManualEndpoint {
+                    base_url: "https://example.com/v1".to_string(),
+                    api_key: "sk-new-key".to_string(),
+                    model: "gpt-5.4".to_string(),
+                    protocol: ImageApiProtocol::Responses,
+                },
+                ..Default::default()
+            },
+            &existing,
+        );
+        assert_eq!(merged_override.manual_endpoint.api_key, "sk-new-key");
     }
     #[test]
     fn chatgpt_selection_resolves_without_secret() {
