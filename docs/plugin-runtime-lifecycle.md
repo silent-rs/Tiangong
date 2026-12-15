@@ -178,14 +178,15 @@ system prompt。纯 prompt 的自制插件同样出现在清单里（prompt 字�
 
 ### 指纹与上下文交接的口径
 
-`registry::enabled_plugin_fingerprint` 只计入**会进入模型请求前缀**的
-插件：local 发布者不计入（能力经固定工具 + 清单提供）；纯 UI 插件
-不计入，判据是「确定无逻辑层」的**充分条件**——manifest 无 wasm
-制品、无 sidecar、无 TS tools/prompt 声明（四者皆空才排除，与发布者
-无关）。注意 WASM 插件的工具声明在组件内（`tool-specs` 接缝），
-manifest 的 tools/prompt 恒为空，**不能**据此判其无能力——否则官方
-WASM 插件升级将漏出交接。因此自制插件的装卸/升级**不触发上下文
-交接**——开发场景反复迭代不再压缩会话。
+`registry::enabled_plugin_fingerprint` 只计入**实际向模型供应 tools 或
+prompt（进入模型请求前缀）**的插件：local 发布者不计入（能力经固定工具
++ 清单提供）；tools 与 prompt 供应均为空的插件不计入——即使插件自带
+sidecar（如截屏输入 `screenshot-input`、工作区文件浏览器
+`workspace-files`），只要既不声明静态 `tools`、也不声明动态工具能力
+（`sidecar` + `capabilities.tools` 或已验证 `tool:*` / 非空动态工具
+快照）、也不声明 `prompt` 段落，就不进入 Core、对模型请求前缀零影响，
+装卸与升级自动跳过上下文交接（不再触发自动压缩会话）；动态工具插件
+（如 `mcp`）与静态/动态 `prompt` 插件（如 `prompt`、`skill`）照常计入。
 
 交接执行时机：插件变化点只打标（`mark_all_sessions`），压缩统一在该
 会话**下一条消息的投递路径**执行（`ensure_before_deliver`）——Agent

@@ -86,24 +86,64 @@ pub fn local_plugin_inventory() -> serde_json::Value {
 const LIST_NOTE: &str =
     "本条为截至当前的清单，早前清单作废；如需确认可用 list_local_plugins 重新查询";
 
+/// 判断插件是否向模型供应 tools 或 prompt（进入模型请求前缀）。
+///
+/// 不供应静态 tools、不供应动态 sidecar tools（`sidecar` + `capabilities.tools`、
+/// 已验证 `tool:*` 或非空 `dynamic_tool_specs`）、也不供应 prompt 段落的插件
+/// （如截屏输入、工作区文件浏览器等纯 UI / 辅助型插件）不会进入 Core，
+/// 更新/启停/装卸均不得触发自动压缩会话。
+fn supplies_model_prefix(loaded: &LoadedPlugin) -> bool {
+    let has_static_tools = loaded
+        .manifest
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty());
+    let has_dynamic_tools = (loaded.manifest.sidecar.is_some()
+        && loaded
+            .manifest
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.tools))
+        || loaded
+            .verified_sidecar
+            .as_deref()
+            .is_some_and(|capabilities| capabilities.iter().any(|c| c == "tool:*"))
+        || loaded
+            .dynamic_tool_specs
+            .as_ref()
+            .is_some_and(|specs| !specs.is_empty());
+    let has_prompt = loaded
+        .manifest
+        .prompt
+        .as_ref()
+        .is_some_and(|prompts| !prompts.is_empty())
+        || loaded
+            .prompt_sections
+            .as_ref()
+            .is_some_and(|sections| !sections.is_empty());
+    has_static_tools || has_dynamic_tools || has_prompt
+}
+
 /// 当前会**进入模型请求前缀**的插件集合能力指纹（id@version 的稳定摘要）。
 ///
 /// 插件的装卸、升级、启停全部经本注册表，因此「插件是否发生变化」由
 /// runtime 自己回答最准确——调用方无需了解启用判定、版本字段回落顺序
 /// 或摘要算法，只比较两次取值是否相同即可。
 ///
-/// 指纹输入是插件的**声明态**，且只计入影响模型请求前缀的插件：
+/// 指纹只计入**实际向模型供应 tools 或 prompt** 的启用插件（见
+/// [`supplies_model_prefix`]）：
 ///
 /// - **本机自制插件（local 发布者）不计入**：其工具与 prompt 经固定工具
 ///   `call_local_plugin` + 对话内清单提供（见 `local_plugin_inventory`），
 ///   装卸迭代不改变 tools 声明与 system prompt 段落，不该触发上下文交接；
-/// - **纯 UI 插件不计入**：判据是「确定无逻辑层」的充分条件——manifest
-///   无 sidecar、无 TS tools/prompt 声明（三者皆空才排除）。宁可多计
-///   （纯 UI 之外的形态一律计入）也不漏报，与下方锁中毒策略一致。
+/// - **tools 与 prompt 供应均为空的插件不计入**：即使插件自带 sidecar
+///   （如截屏输入、工作区文件浏览器），只要既不声明静态/动态工具也不声明
+///   prompt 段落，就不进入 Core、对模型请求前缀零影响，更新/启停/装卸均
+///   不改变指纹、不触发自动压缩会话。
 ///
 /// 键排序去重后参与摘要——加载顺序与运行期抖动（如 sidecar 临时掉线）
-/// 不构成能力变化；反之插件升级即使工具名不变也会改变指纹，因为历史里
-/// 按旧版本产生的调用与新版本行为可能已不一致。
+/// 不构成能力变化；反之供应 tools/prompt 的插件升级即使工具名不变也会改变
+/// 指纹，因为历史里按旧版本产生的调用与新版本行为可能已不一致。
 ///
 /// 凭据与运行参数不参与：前者绝不落盘，后者不属于插件能力。
 pub fn enabled_plugin_fingerprint() -> String {
@@ -120,20 +160,7 @@ pub fn enabled_plugin_fingerprint() -> String {
                     .signed_release
                     .as_ref()
                     .is_some_and(|release| release.publisher == crate::trust::LOCAL_PUBLISHER)
-                && (loaded.manifest.sidecar.is_some()
-                    || loaded
-                        .manifest
-                        .tools
-                        .as_ref()
-                        .is_some_and(|tools| !tools.is_empty())
-                    || loaded
-                        .manifest
-                        .prompt
-                        .as_ref()
-                        .is_some_and(|prompts| !prompts.is_empty())
-                    // 装载时组装的动态 prompt 段落（清单位于 capabilities，
-                    // 上面的静态字段看不到）。
-                    || loaded.prompt_sections.is_some())
+                && supplies_model_prefix(loaded)
         })
         .map(|(id, loaded)| {
             let version = loaded.manifest.version.clone();
