@@ -491,7 +491,7 @@ fn 指纹只计入进入模型前缀的插件() {
     );
 
     // sidecar 形态插件：即便 manifest 无静态 tools/prompt（工具名单运行时
-    // 经握手提供），声明 sidecar 即逻辑层，必须计入指纹。
+    // 经握手提供），默认计入指纹；显式声明 context_handoff: false 时排除。
     let sidecar_dir = root.path().join("plugins").join("sidecar-fp");
     std::fs::create_dir_all(&sidecar_dir).unwrap();
     std::fs::write(
@@ -513,6 +513,45 @@ fn 指纹只计入进入模型前缀的插件() {
         base,
         "卸载 sidecar 插件后指纹复原"
     );
+
+    // 显式声明 context_handoff: false（如截屏输入）：即使带 sidecar，
+    // 安装、升级、启停、卸载均不改变指纹、不触发自动压缩会话。
+    let no_handoff_dir = root.path().join("plugins").join("sidecar-no-handoff");
+    std::fs::create_dir_all(no_handoff_dir.join("sidecar")).unwrap();
+    std::fs::write(no_handoff_dir.join("sidecar/main.mjs"), "// helper").unwrap();
+    let no_handoff_manifest = |version: &str| {
+        format!(
+            r#"{{"schema_version":2,"id":"sidecar-no-handoff","version":"{version}","context_handoff":false,"permissions":["sidecar.invoke"],"sidecar":{{"runtime":"node","entry":"sidecar/main.mjs"}}}}"#
+        )
+    };
+    std::fs::write(
+        no_handoff_dir.join("plugin.json"),
+        no_handoff_manifest("0.3.3"),
+    )
+    .unwrap();
+    preload_installed_plugins(root.path());
+    assert_eq!(
+        enabled_plugin_fingerprint(),
+        base,
+        "context_handoff=false 插件安装不得触发上下文交接"
+    );
+    std::fs::write(
+        no_handoff_dir.join("plugin.json"),
+        no_handoff_manifest("0.4.0"),
+    )
+    .unwrap();
+    tiangong_plugin_runtime::registry::reload_plugin(root.path(), "sidecar-no-handoff").unwrap();
+    assert_eq!(
+        enabled_plugin_fingerprint(),
+        base,
+        "context_handoff=false 插件升级不得触发上下文交接"
+    );
+    tiangong_plugin_runtime::registry::set_plugin_enabled(root.path(), "sidecar-no-handoff", false)
+        .unwrap();
+    assert_eq!(enabled_plugin_fingerprint(), base);
+    tiangong_plugin_runtime::registry::uninstall_plugin(root.path(), "sidecar-no-handoff", false)
+        .unwrap();
+    assert_eq!(enabled_plugin_fingerprint(), base);
 
     // 对照：未签名工具插件的装卸仍如实改变指纹。
     tiangong_plugin_runtime::registry::uninstall_plugin(root.path(), "unsigned-fp-a", false)

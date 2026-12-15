@@ -392,6 +392,7 @@ fn refresh_verified_sidecar_clears_only_runtime_error() {
         entrypoints: None,
         model_requirements: None,
         storage_access: false,
+        context_handoff: true,
         capabilities: None,
         ui: None,
         tools: None,

@@ -94,6 +94,9 @@ const LIST_NOTE: &str =
 ///
 /// 指纹输入是插件的**声明态**，且只计入影响模型请求前缀的插件：
 ///
+/// - **显式声明 `context_handoff: false` 的插件不计入**：对对话完全无影响
+///   的插件（如截屏输入、工作区文件浏览器）通过清单字段过滤，装卸/升级/
+///   启停不触发自动压缩会话；
 /// - **本机自制插件（local 发布者）不计入**：其工具与 prompt 经固定工具
 ///   `call_local_plugin` + 对话内清单提供（见 `local_plugin_inventory`），
 ///   装卸迭代不改变 tools 声明与 system prompt 段落，不该触发上下文交接；
@@ -116,6 +119,7 @@ pub fn enabled_plugin_fingerprint() -> String {
         .iter()
         .filter(|(_, loaded)| {
             loaded.enabled
+                && loaded.manifest.context_handoff
                 && !loaded
                     .signed_release
                     .as_ref()

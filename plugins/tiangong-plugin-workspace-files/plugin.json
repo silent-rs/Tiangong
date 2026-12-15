@@ -2,6 +2,7 @@
   "schema_version": 2,
   "id": "workspace-files",
   "version": "0.1.3",
+  "context_handoff": false,
   "entrypoints": [
     "desktop"
   ],
