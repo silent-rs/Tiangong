@@ -52,6 +52,83 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * 兼容繁星 Shadow 上下文（`context.data.session.id` / `context.scopeId`）
+ * 与旧版扁平上下文（`context.session.id`）读取当前会话 ID。
+ */
+export function readHostSessionId(context: unknown): string | null {
+  if (!isRecord(context)) return null;
+  const nestedData = isRecord(context.data) ? context.data : null;
+  const session = (nestedData && isRecord(nestedData.session) ? nestedData.session : null)
+    ?? (isRecord(context.session) ? context.session : null);
+  if (session && typeof session.id === 'string' && session.id.trim()) {
+    return session.id.trim();
+  }
+  if (typeof context.scopeId === 'string' && context.scopeId.trim()) {
+    return context.scopeId.trim();
+  }
+  return null;
+}
+
+export function isAlreadyClosedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /已闭合|不存在|已关闭/.test(message);
+}
+
+export interface SettlementGuard {
+  /** 是否已被受理（进行中或已终态结算），用于阻止重复提交/取消/超时或迟到重放。 */
+  isLocked(invocationId: string): boolean;
+  /** 原子占用单次结算权；若已有结算进行中或已终态完成则返回 false。 */
+  tryBegin(invocationId: string): boolean;
+  /** 结算成功：进入终态，后续任何路径均不得再次结算。 */
+  markSettled(invocationId: string): void;
+  /** 收到宿主权威 `tool.closed`：进入终态并释放进行中状态。 */
+  markClosed(invocationId: string): void;
+  /**
+   * 结算失败时释放进行中占用。
+   * 返回 `true` 表示可回退 pending 重试；返回 `false` 表示已终态（超时/已闭合/已关闭），不得回退。
+   */
+  handleFailure(invocationId: string, options?: { terminal?: boolean; error?: unknown }): boolean;
+  /** 卸载清理。 */
+  clear(): void;
+}
+
+export function createSettlementGuard(): SettlementGuard {
+  const inFlight = new Set<string>();
+  const settled = new Set<string>();
+
+  return {
+    isLocked(invocationId: string) {
+      return settled.has(invocationId) || inFlight.has(invocationId);
+    },
+    tryBegin(invocationId: string) {
+      if (settled.has(invocationId) || inFlight.has(invocationId)) return false;
+      inFlight.add(invocationId);
+      return true;
+    },
+    markSettled(invocationId: string) {
+      inFlight.delete(invocationId);
+      settled.add(invocationId);
+    },
+    markClosed(invocationId: string) {
+      inFlight.delete(invocationId);
+      settled.add(invocationId);
+    },
+    handleFailure(invocationId: string, options = {}) {
+      inFlight.delete(invocationId);
+      if (options.terminal || settled.has(invocationId) || isAlreadyClosedError(options.error)) {
+        settled.add(invocationId);
+        return false;
+      }
+      return true;
+    },
+    clear() {
+      inFlight.clear();
+      settled.clear();
+    },
+  };
+}
+
 function optionalText(value: unknown, fallback = ''): string {
   if (typeof value !== 'string') return fallback;
   return value.trim() || fallback;

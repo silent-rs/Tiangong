@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   createTiangongBridge,
   createToolProvider,
@@ -10,13 +10,21 @@ import {
 } from '@tiangong/plugin-sdk';
 import {
   approvalOpinion,
+  createSettlementGuard,
   isRecord,
   parseInvocation,
   payloadResult,
+  readHostSessionId,
   userClosedFeedback,
   type InteractionKind,
   type InteractionRequest,
 } from './interaction';
+
+interface StarsHostBridge extends HostBridge {
+  execute?: (commandId: string, args?: unknown) => Promise<unknown>;
+}
+
+const CENTRAL_SESSION_ID = 'central-hub';
 
 interface Props {
   initialHostContext?: HostContext;
@@ -32,23 +40,43 @@ const props = withDefaults(defineProps<Props>(), {
 
 const requests = ref<InteractionRequest[]>([]);
 const currentSessionId = ref<string | null>(null);
+const centralMode = ref(false);
 const nowMs = ref(Date.now());
 const connectionError = ref('');
 const rootElement = ref<HTMLElement | null>(null);
+const dockStyle = ref<Record<string, string>>({});
 
-let bridge: HostBridge | null = null;
+let bridge: StarsHostBridge | null = null;
 let provider: ReturnType<typeof createToolProvider> | null = null;
 let stopRequested: (() => void) | null = null;
 let stopClosed: (() => void) | null = null;
+let stopSessionMeta: (() => void) | null = null;
+let stopWorkbench: (() => void) | null = null;
 let stopHostContext: (() => void) | null = null;
 let countdownTimer: ReturnType<typeof setInterval> | null = null;
+let composerResizeObserver: ResizeObserver | null = null;
+let bodyMutationObserver: MutationObserver | null = null;
+let observedComposer: HTMLElement | null = null;
+let dockTrackingActive = false;
+let lastBlockedState = false;
+let disposed = false;
+const settlement = createSettlementGuard();
+const closeRemovalTimers = new Map<string, number>();
+
+const isCentral = computed(
+  () => centralMode.value || currentSessionId.value === CENTRAL_SESSION_ID,
+);
 
 const request = computed(() => {
-  const matches = requests.value.filter((item) => item.sessionId === currentSessionId.value);
-  return matches.find((item) => item.status === 'pending' || item.status === 'submitting')
-    ?? matches[0]
+  const candidates = isCentral.value
+    ? requests.value
+    : requests.value.filter((item) => item.sessionId === currentSessionId.value);
+  return candidates.find((item) => item.status === 'pending' || item.status === 'submitting')
+    ?? candidates[0]
     ?? null;
 });
+
+const visible = computed(() => Boolean(request.value || connectionError.value));
 
 const remainingMs = computed(() => request.value
   ? Math.max(0, request.value.deadlineMs - nowMs.value)
@@ -85,8 +113,15 @@ function replaceRequest(invocationId: string, update: Partial<InteractionRequest
     : item);
 }
 
+function updateIfSubmitting(invocationId: string, status: ToolClosed['status']) {
+  const current = requests.value.find((candidate) => candidate.invocationId === invocationId);
+  if (current?.status === 'submitting') {
+    replaceRequest(invocationId, { status, error: '' });
+  }
+}
+
 async function resolveInvalid(invocation: ToolInvocation, message: string) {
-  if (!provider) return;
+  if (!provider || disposed || !settlement.tryBegin(invocation.invocation_id)) return;
   const kind = isRecord(invocation.arguments)
     && typeof invocation.arguments.kind === 'string'
     && ['approval', 'confirm', 'choice', 'multi_choice', 'input', 'form'].includes(invocation.arguments.kind)
@@ -103,13 +138,17 @@ async function resolveInvalid(invocation: ToolInvocation, message: string) {
         false,
       ),
     });
+    settlement.markSettled(invocation.invocation_id);
   } catch (error) {
-    connectionError.value = `提交无效参数结果失败：${String(error)}`;
+    const canRetry = settlement.handleFailure(invocation.invocation_id, { terminal: true, error });
+    if (!disposed && !canRetry) {
+      connectionError.value = `提交无效参数结果失败：${String(error)}`;
+    }
   }
 }
 
 async function expire(item: InteractionRequest) {
-  if (!provider || item.status !== 'pending') return;
+  if (!provider || disposed || item.status !== 'pending' || !settlement.tryBegin(item.invocationId)) return;
   replaceRequest(item.invocationId, { status: 'submitting', error: '' });
   const message = '用户未在规定时间内回应本次征询';
   try {
@@ -124,14 +163,22 @@ async function expire(item: InteractionRequest) {
         false,
       ),
     });
+    settlement.markSettled(item.invocationId);
+    if (!disposed) updateIfSubmitting(item.invocationId, 'expired');
   } catch (error) {
-    replaceRequest(item.invocationId, { status: 'expired', error: String(error) });
+    settlement.handleFailure(item.invocationId, { terminal: true, error });
+    if (!disposed) {
+      const current = requests.value.find((candidate) => candidate.invocationId === item.invocationId);
+      if (current?.status === 'submitting') {
+        replaceRequest(item.invocationId, { status: 'expired', error: String(error) });
+      }
+    }
   }
 }
 
 async function cancelRequest() {
   const item = request.value;
-  if (!provider || !item || item.status !== 'pending') return;
+  if (!provider || disposed || !item || item.status !== 'pending' || !settlement.tryBegin(item.invocationId)) return;
   replaceRequest(item.invocationId, { status: 'submitting', error: '' });
   const feedback = userClosedFeedback();
   try {
@@ -146,21 +193,29 @@ async function cancelRequest() {
         false,
       ),
     });
+    settlement.markSettled(item.invocationId);
+    if (!disposed) updateIfSubmitting(item.invocationId, 'cancelled');
   } catch (error) {
+    const overdue = Date.now() >= item.deadlineMs;
+    const canRetry = settlement.handleFailure(item.invocationId, { terminal: overdue, error });
+    if (disposed) return;
+    const current = requests.value.find((candidate) => candidate.invocationId === item.invocationId);
+    if (!current || current.status !== 'submitting') return;
     replaceRequest(item.invocationId, {
-      status: Date.now() >= item.deadlineMs ? 'expired' : 'pending',
-      error: String(error),
+      status: canRetry ? 'pending' : (overdue ? 'expired' : 'cancelled'),
+      error: canRetry || overdue ? String(error) : '',
     });
   }
 }
 
 async function answer(result: unknown) {
   const item = request.value;
-  if (!provider || !item || item.status !== 'pending') return;
+  if (!provider || disposed || !item || item.status !== 'pending') return;
   if (Date.now() >= item.deadlineMs) {
     await expire(item);
     return;
   }
+  if (!settlement.tryBegin(item.invocationId)) return;
   replaceRequest(item.invocationId, { status: 'submitting', error: '' });
   try {
     await provider.resolve({
@@ -173,10 +228,17 @@ async function answer(result: unknown) {
         true,
       ),
     });
+    settlement.markSettled(item.invocationId);
+    if (!disposed) updateIfSubmitting(item.invocationId, 'answered');
   } catch (error) {
+    const overdue = Date.now() >= item.deadlineMs;
+    const canRetry = settlement.handleFailure(item.invocationId, { terminal: overdue, error });
+    if (disposed) return;
+    const current = requests.value.find((candidate) => candidate.invocationId === item.invocationId);
+    if (!current || current.status !== 'submitting') return;
     replaceRequest(item.invocationId, {
-      status: Date.now() >= item.deadlineMs ? 'expired' : 'pending',
-      error: String(error),
+      status: canRetry ? 'pending' : (overdue ? 'expired' : 'answered'),
+      error: canRetry || overdue ? String(error) : '',
     });
   }
 }
@@ -218,6 +280,7 @@ function resolveKindResult() {
 }
 
 function onRequested(invocation: ToolInvocation) {
+  if (disposed || settlement.isLocked(invocation.invocation_id)) return;
   if (requests.value.some((item) => item.invocationId === invocation.invocation_id)) return;
   try {
     const parsed = parseInvocation(invocation);
@@ -230,13 +293,89 @@ function onRequested(invocation: ToolInvocation) {
 }
 
 function onClosed(closed: ToolClosed) {
+  if (disposed) return;
+  settlement.markClosed(closed.invocation_id);
   const item = requests.value.find((candidate) => candidate.invocationId === closed.invocation_id);
   if (!item) return;
   replaceRequest(closed.invocation_id, { status: closed.status, error: '' });
-  window.setTimeout(() => {
+  const existing = closeRemovalTimers.get(closed.invocation_id);
+  if (existing !== undefined) window.clearTimeout(existing);
+  const timer = window.setTimeout(() => {
+    closeRemovalTimers.delete(closed.invocation_id);
+    if (disposed) return;
     requests.value = requests.value.filter((candidate) => candidate.invocationId !== closed.invocation_id);
   }, 1600);
+  closeRemovalTimers.set(closed.invocation_id, timer);
 }
+
+function syncComposerBlocked(blocked: boolean) {
+  if (lastBlockedState === blocked) return;
+  lastBlockedState = blocked;
+  const exec = bridge?.execute;
+  if (typeof exec === 'function') {
+    void exec('host.composer.setBlocked', { blocked }).catch(() => {});
+  }
+}
+
+function measureComposerDock() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const composer = document.querySelector<HTMLElement>('[data-chat-composer]');
+  if (composer !== observedComposer) {
+    composerResizeObserver?.disconnect();
+    observedComposer = composer;
+    if (composer && typeof ResizeObserver === 'function') {
+      composerResizeObserver = new ResizeObserver(measureComposerDock);
+      composerResizeObserver.observe(composer);
+    }
+  }
+  if (!composer) {
+    dockStyle.value = { left: '0px', right: '0px', bottom: '0px', minHeight: '160px' };
+    return;
+  }
+  const rect = composer.getBoundingClientRect();
+  if (rect.width <= 0) {
+    dockStyle.value = { left: '0px', right: '0px', bottom: '0px', minHeight: '160px' };
+    return;
+  }
+  const bottomOffset = Math.max(0, Math.round(window.innerHeight - rect.bottom));
+  const minHeight = Math.max(160, Math.round(rect.height));
+  dockStyle.value = {
+    left: `${Math.round(rect.left)}px`,
+    width: `${Math.round(rect.width)}px`,
+    bottom: `${bottomOffset}px`,
+    minHeight: `${minHeight}px`,
+  };
+}
+
+function startDockTracking() {
+  if (!props.shadowContainer || dockTrackingActive || typeof document === 'undefined') return;
+  dockTrackingActive = true;
+  measureComposerDock();
+  window.addEventListener('resize', measureComposerDock, { passive: true });
+  const body = document.querySelector('[data-central-body]') ?? document.body;
+  if (body && typeof MutationObserver === 'function') {
+    bodyMutationObserver = new MutationObserver(measureComposerDock);
+    bodyMutationObserver.observe(body, { childList: true, subtree: true });
+  }
+}
+
+function stopDockTracking() {
+  if (!dockTrackingActive) return;
+  dockTrackingActive = false;
+  window.removeEventListener('resize', measureComposerDock);
+  composerResizeObserver?.disconnect();
+  composerResizeObserver = null;
+  observedComposer = null;
+  bodyMutationObserver?.disconnect();
+  bodyMutationObserver = null;
+}
+
+watch(visible, (nextVisible) => {
+  if (disposed) return;
+  syncComposerBlocked(nextVisible);
+  if (nextVisible) startDockTracking();
+  else stopDockTracking();
+}, { immediate: true });
 
 function applyHostContext(data: unknown) {
   if (!isRecord(data)) return;
@@ -259,52 +398,108 @@ function applyHostContext(data: unknown) {
   if (!props.shadowContainer && (data.theme === 'light' || data.theme === 'dark')) {
     document.documentElement.style.colorScheme = data.theme;
   }
-  const session = isRecord(data.session) ? data.session : null;
-  currentSessionId.value = session && typeof session.id === 'string' ? session.id : null;
-}
-
-function onHostMessage(event: MessageEvent) {
-  const data = event.data as Record<string, unknown> | null;
-  if (data?.type === 'tiangong_host_context') applyHostContext(data);
+  const fallbackSession = readHostSessionId(data);
+  if (fallbackSession) currentSessionId.value = fallbackSession;
 }
 
 onMounted(async () => {
+  disposed = false;
   if (props.initialHostContext) applyHostContext(props.initialHostContext);
   if (props.subscribeHostContext) {
     stopHostContext = props.subscribeHostContext(applyHostContext);
-  } else {
-    window.addEventListener('message', onHostMessage);
   }
   countdownTimer = window.setInterval(() => {
+    if (disposed) return;
     nowMs.value = Date.now();
     for (const item of requests.value) {
       if (item.status === 'pending' && nowMs.value >= item.deadlineMs) void expire(item);
     }
   }, 250);
   try {
-    bridge = await createTiangongBridge();
+    const resolvedBridge = await createTiangongBridge() as StarsHostBridge;
+    if (disposed) return;
+    bridge = resolvedBridge;
     provider = createToolProvider(bridge);
     stopRequested = provider.onRequested(onRequested);
     stopClosed = provider.onClosed(onClosed);
+    stopSessionMeta = bridge.on('state.session.meta', (raw) => {
+      if (disposed) return;
+      try {
+        const parsed = JSON.parse(raw) as { sessionId?: string | null };
+        currentSessionId.value = typeof parsed.sessionId === 'string' && parsed.sessionId
+          ? parsed.sessionId
+          : null;
+      } catch {
+        // ignore malformed state snapshot
+      }
+    });
+    stopWorkbench = bridge.on('state.workbench', (raw) => {
+      if (disposed) return;
+      try {
+        const parsed = JSON.parse(raw) as { centralMode?: boolean };
+        centralMode.value = Boolean(parsed.centralMode);
+      } catch {
+        // ignore malformed workbench snapshot
+      }
+    });
+    if (visible.value) {
+      lastBlockedState = false;
+      syncComposerBlocked(true);
+    }
   } catch (error) {
-    connectionError.value = `桥接连线失败：${String(error)}`;
+    if (!disposed) {
+      connectionError.value = `桥接连线失败：${String(error)}`;
+    }
   }
 });
 
 onUnmounted(() => {
+  disposed = true;
+  stopDockTracking();
+  syncComposerBlocked(false);
   stopRequested?.();
+  stopRequested = null;
   stopClosed?.();
+  stopClosed = null;
+  stopSessionMeta?.();
+  stopSessionMeta = null;
+  stopWorkbench?.();
+  stopWorkbench = null;
   stopHostContext?.();
-  if (countdownTimer) window.clearInterval(countdownTimer);
-  window.removeEventListener('message', onHostMessage);
+  stopHostContext = null;
+  if (countdownTimer) {
+    window.clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+  for (const timer of closeRemovalTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  closeRemovalTimers.clear();
+  settlement.clear();
   bridge = null;
   provider = null;
 });
 </script>
 
 <template>
-  <div ref="rootElement" class="wrap">
-    <section v-if="request">
+  <div
+    v-if="visible"
+    :class="shadowContainer ? 'interaction-dock' : 'interaction-standalone'"
+    :style="shadowContainer ? dockStyle : undefined"
+    role="dialog"
+    aria-modal="true"
+    aria-label="用户交互"
+  >
+    <div :class="shadowContainer ? 'interaction-frame' : 'interaction-standalone-inner'">
+      <div :class="shadowContainer ? 'interaction-card' : 'interaction-standalone-inner'">
+        <div ref="rootElement" class="wrap">
+          <section
+            v-if="request"
+            :data-invocation-id="request.invocationId"
+      :data-session-id="request.sessionId"
+      :data-kind="request.kind"
+      :data-status="request.status"
+    >
       <div class="heading">
         <div class="heading-copy">
           <h3>{{ request.title }}</h3>
@@ -455,10 +650,52 @@ onUnmounted(() => {
       </div>
     </section>
     <div v-else-if="connectionError" class="error">{{ connectionError }}</div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.interaction-dock {
+  position: fixed;
+  z-index: 45;
+  box-sizing: border-box;
+  max-height: min(520px, calc(100vh - 5rem));
+  overflow: hidden;
+  background: hsl(var(--background, 0 0% 100%));
+}
+
+.interaction-frame {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 48rem;
+  min-height: 0;
+  max-height: inherit;
+  margin: 0 auto;
+  padding: 12px 16px;
+}
+
+.interaction-card {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 136px;
+  max-height: min(496px, calc(100vh - 6.5rem));
+  overflow: hidden;
+  border: 1px solid hsl(var(--border, 214.3 31.8% 91.4%));
+  border-radius: var(--radius, 0.5rem);
+  background: hsl(var(--card, 0 0% 100%));
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+}
+
+.interaction-standalone,
+.interaction-standalone-inner {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  max-height: inherit;
+}
+
 .wrap {
   --ui-background: hsl(var(--background, 0 0% 100%));
   --ui-foreground: hsl(var(--foreground, 222.2 47.4% 11.2%));
@@ -477,7 +714,7 @@ onUnmounted(() => {
   box-sizing: border-box;
   width: 100%;
   height: 100%;
-  max-height: inherit;
+  max-height: min(496px, calc(100vh - 6.5rem));
   min-height: 0;
   padding: 14px 16px;
   overflow: hidden;

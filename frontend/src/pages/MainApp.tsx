@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useSyncExternalStore } from 'react';
 import { useStore } from '@/store/useStore';
 import {
   api,
@@ -28,6 +28,7 @@ import {
 } from '@/components/TabsContainer';
 import { ExtensionMatrix } from '@/components/ExtensionMatrix';
 import { InteractionPluginHost } from '@/components/InteractionPluginHost';
+import { isStarsComposerBlocked, subscribeStarsComposerBlocked } from '@/plugin-host/tiangongStars';
 import { InputOverlayPluginHost } from '@/components/InputOverlayPluginHost';
 import { useToast } from '@/components/Toast';
 import { ensureDesktopNotificationPermission } from '@/utils/desktopNotification';
@@ -128,6 +129,12 @@ export function MainApp() {
   }, [centralActive]);
   const [workspacePanelMounted, setWorkspacePanelMounted] = useState(false);
   const [interactionVisible, setInteractionVisible] = useState(false);
+  const starsComposerBlocked = useSyncExternalStore(
+    subscribeStarsComposerBlocked,
+    isStarsComposerBlocked,
+    () => false,
+  );
+  const effectiveInteractionVisible = interactionVisible || starsComposerBlocked;
   const [inputOverlayVisible, setInputOverlayVisible] = useState(false);
   const [inputOverlayHint, setInputOverlayHint] = useState<string | null>(null);
   const handleInputOverlayVisibility = useCallback((visible: boolean, hint: string | null) => {
@@ -820,12 +827,12 @@ export function MainApp() {
                   <LazyMessageList />
                 </div>
                 <LazyMessageInput
-                  interactionVisible={interactionVisible}
+                  interactionVisible={effectiveInteractionVisible}
                   inputOverlayVisible={inputOverlayVisible}
                   inputOverlayHint={inputOverlayHint}
                   inputOverlay={(
                     <InputOverlayPluginHost
-                      suppressed={interactionVisible}
+                      suppressed={effectiveInteractionVisible}
                       onVisibilityChange={handleInputOverlayVisibility}
                     />
                   )}

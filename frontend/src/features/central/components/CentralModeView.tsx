@@ -17,9 +17,10 @@ import { CentralCardsBar } from '@/features/central/components/CentralCardsBar';
 import { CentralWorkStatusBar } from '@/features/central/components/CentralWorkStatusBar';
 import { CENTRAL_DEFAULT_GREETING } from '@/features/central/components/centralGreeting';
 import { CENTRAL_TRANSITION_PARAMS } from '@/features/central/components/centralTransitionParams';
-import { useCallback, useState } from 'react';
+import { useCallback, useState, useSyncExternalStore } from 'react';
 import { useStore } from '@/store/useStore';
 import { InteractionPluginHost } from '@/components/InteractionPluginHost';
+import { isStarsComposerBlocked, subscribeStarsComposerBlocked } from '@/plugin-host/tiangongStars';
 import { InputOverlayPluginHost } from '@/components/InputOverlayPluginHost';
 
 /** 中枢空对话问候（§4.2 无上下文版本）。 */
@@ -50,6 +51,12 @@ export function CentralModeView() {
   // 只剩消息流一行文本，无输入区/选项，对话卡死）：interactionVisible
   // 联动禁用输入；征询宿主绝对定位于输入框上方（inputHeight 实测）。
   const [interactionVisible, setInteractionVisible] = useState(false);
+  const starsComposerBlocked = useSyncExternalStore(
+    subscribeStarsComposerBlocked,
+    isStarsComposerBlocked,
+    () => false,
+  );
+  const effectiveInteractionVisible = interactionVisible || starsComposerBlocked;
   const [inputOverlayVisible, setInputOverlayVisible] = useState(false);
   const [inputOverlayHint, setInputOverlayHint] = useState<string | null>(null);
   const [messageInputHeight, setMessageInputHeight] = useState(0);
@@ -87,12 +94,12 @@ export function CentralModeView() {
           centralMode 下隐藏 workspace 目录区与 git 拓展槽）。 */}
       <LazyMessageInput
         centralMode
-        interactionVisible={interactionVisible}
+        interactionVisible={effectiveInteractionVisible}
         inputOverlayVisible={inputOverlayVisible}
         inputOverlayHint={inputOverlayHint}
         inputOverlay={(
           <InputOverlayPluginHost
-            suppressed={interactionVisible}
+            suppressed={effectiveInteractionVisible}
             onVisibilityChange={handleInputOverlayVisibility}
           />
         )}

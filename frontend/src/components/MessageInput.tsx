@@ -1161,7 +1161,7 @@ export function MessageInput({
   }, [onHeightChange]);
 
   return (
-    <div ref={containerRef} className="relative isolate border-t bg-background px-4 py-2.5">
+    <div ref={containerRef} data-chat-composer className="relative isolate border-t bg-background px-4 py-2.5">
       <div
         ref={interactionContentRef}
         aria-hidden={interactionVisible}

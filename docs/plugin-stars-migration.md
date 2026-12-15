@@ -26,7 +26,7 @@
 - [x] `coding` · `session.input-status` — 状态随会话切换（同批已接入 `session.message-action` 与 `extension.tab` 繁星视图，见提交 `85c7fa6e`）。
 - [x] `computer-use` · `session.input-action` — 接入繁星原位 Shadow 视图，收起隐藏态外层 `[data-stars-slot-host="computer-use"]` 占位容器，将阻塞式 `window.alert` 替换为 `host.notify` 原生 Toast，补齐状态代际防乱序、防连击与会话切换/停用完整清理。
 - [x] `fs` · `session.message-item` — 接入繁星原位 Shadow 视图，适配 `hostContext.data.message` 上下文读取与 `registerCleanup` 退订清理，验证多工具调用隔离、运行中到完成态增量更新、深浅主题配色与双会话切换无串话。
-- [ ] `interaction` · `session.interaction` — 验证提交、取消和超时只结算一次；宿主权限提示仍在保护区内。
+- [x] `interaction` · `global.command`（原 `session.interaction`）— 完全切换至繁星无埋点模式（统一经 `global.command` 由 `TiangongStarsRoot` 直挂 `workbench.body`，不定制额外 Slot；经 `state.session.meta` / `state.workbench` 订阅会话与中枢切换、`host.composer.setBlocked` 联动输入区锁定，远程模式按交互能力过滤放行）；切会话与切中枢均不卸载视图、保留输入草稿，经单次结算守卫保证提交、取消和超时只结算一次，宿主权限提示（`alertdialog` / `data-star-protected`）仍在保护区内。
 - [ ] `bot` · `settings.plugin-page` — 核对各平台配置与登录状态。
 - [ ] `bot` · `session.message-item` — 核对 IM 消息来源与内容。
 - [ ] `scheduler` · `settings.plugin-page` — 验证定时任务编辑与启停。

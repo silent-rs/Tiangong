@@ -1,5 +1,5 @@
 import type { BridgeAdapter, BridgeCallContext, StarsEngine, StateSubscriptionHandle } from 'stars-ui';
-import { isDesktopHost } from '@/api/host';
+import { isDesktopHost, isWebHost } from '@/api/host';
 import { api } from '@/api/tauri';
 import { selectCurrentInputCacheKey as currentId, useStore, type AppState } from '@/store/useStore';
 import { liveTpsTracker } from '@/utils/tps';
@@ -84,7 +84,8 @@ export function createTiangongHostState(pluginIdOf: (owner: string) => string) {
   let disposed = false;
 
   const subscribeState: NonNullable<BridgeAdapter['subscribeState']> = async (ctx, channel, handler, initial, hub) => {
-    if (disposed || !isDesktopHost() || !hub.hasDomain(channel)) {
+    const requiresDesktop = channel === 'state.workspace' || channel === 'state.workspace.status';
+    if (disposed || isWebHost() || (requiresDesktop && !isDesktopHost()) || !hub.hasDomain(channel)) {
       throw new Error(`当前宿主不支持状态域 ${channel}`);
     }
     let visible = initial;

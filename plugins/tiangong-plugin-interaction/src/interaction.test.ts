@@ -4,8 +4,11 @@ import type { ToolInvocation } from '@tiangong/plugin-sdk';
 import {
   USER_TIMEOUT_MS,
   approvalOpinion,
+  createSettlementGuard,
+  isAlreadyClosedError,
   parseInvocation,
   payloadResult,
+  readHostSessionId,
   userClosedFeedback,
 } from './interaction';
 
@@ -92,5 +95,67 @@ describe('interaction 业务边界', () => {
         { key: 'name', label: '重复名称', type: 'string' },
       ],
     }))).toThrow('fields 包含重复 key：name');
+  });
+
+  it('兼容繁星 context.data.session、旧版 context.session 与 scopeId 读取当前会话', () => {
+    expect(readHostSessionId({
+      anchor: 'slot.interaction.interaction.v1',
+      scopeId: 'scope-fallback',
+      data: { session: { id: 'session-stars' } },
+    })).toBe('session-stars');
+
+    expect(readHostSessionId({
+      type: 'tiangong_host_context',
+      session: { id: 'session-legacy' },
+    })).toBe('session-legacy');
+
+    expect(readHostSessionId({
+      anchor: 'slot.interaction.interaction.v1',
+      scopeId: 'session-scope-only',
+      data: {},
+    })).toBe('session-scope-only');
+
+    expect(readHostSessionId({ data: { session: { id: '   ' } } })).toBeNull();
+    expect(readHostSessionId(null)).toBeNull();
+  });
+
+  it('单次结算守卫保证提交、取消、超时与迟到重放各自只结算一次', () => {
+    const guard = createSettlementGuard();
+
+    // 进行中阻塞并发重复结算（连击提交、提交并发取消/超时）
+    expect(guard.tryBegin('inv-1')).toBe(true);
+    expect(guard.isLocked('inv-1')).toBe(true);
+    expect(guard.tryBegin('inv-1')).toBe(false);
+
+    // 成功结算后保持终态，即便 tool.closed 尚未到达也不可再次结算
+    guard.markSettled('inv-1');
+    expect(guard.isLocked('inv-1')).toBe(true);
+    expect(guard.tryBegin('inv-1')).toBe(false);
+
+    // 瞬时错误（未超时、未闭合）允许释放并重试
+    expect(guard.tryBegin('inv-2')).toBe(true);
+    expect(guard.handleFailure('inv-2', { error: new Error('network hiccup') })).toBe(true);
+    expect(guard.isLocked('inv-2')).toBe(false);
+    expect(guard.tryBegin('inv-2')).toBe(true);
+
+    // 请求在途期间收到宿主权威 tool.closed 后，即便原请求失败也绝不回退或二次结算
+    guard.markClosed('inv-2');
+    expect(guard.handleFailure('inv-2', { error: new Error('network hiccup') })).toBe(false);
+    expect(guard.isLocked('inv-2')).toBe(true);
+    expect(guard.tryBegin('inv-2')).toBe(false);
+
+    // 后端返回已闭合错误或标记 terminal（超时）时进入终态
+    expect(guard.tryBegin('inv-3')).toBe(true);
+    expect(isAlreadyClosedError(new Error('TS 工具调用不存在或已闭合'))).toBe(true);
+    expect(guard.handleFailure('inv-3', { error: new Error('TS 工具调用不存在或已闭合') })).toBe(false);
+    expect(guard.tryBegin('inv-3')).toBe(false);
+
+    expect(guard.tryBegin('inv-4')).toBe(true);
+    expect(guard.handleFailure('inv-4', { terminal: true, error: new Error('timeout') })).toBe(false);
+    expect(guard.tryBegin('inv-4')).toBe(false);
+
+    // 卸载清理后释放状态
+    guard.clear();
+    expect(guard.isLocked('inv-1')).toBe(false);
   });
 });
