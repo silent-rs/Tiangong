@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="stars-ui" content="1" />
   <title>Skills</title>
   <style>/* Skill 设置页样式（与 scheduler/memory/index 同一套宿主 token 体系）。 */
 
@@ -20,6 +21,7 @@
   --primary-hover: color-mix(in srgb, var(--primary) 88%, var(--text));
   --accent: hsl(var(--host-accent, 210 20% 96%));
   --accent-foreground: hsl(var(--host-accent-foreground, 222 47% 11%));
+  --success: hsl(var(--host-status-success, 142 71% 45%));
   --danger: hsl(var(--host-destructive, 0 84% 60%));
   --danger-soft: color-mix(in srgb, var(--danger) 10%, var(--surface));
   --shadow: 0 10px 28px color-mix(in srgb, var(--text) 12%, transparent);
@@ -264,8 +266,8 @@ input:disabled {
 }
 
 .badge-enabled {
-  background: color-mix(in srgb, hsl(142 71% 45%) 14%, var(--surface));
-  color: hsl(142 71% 35%);
+  background: color-mix(in srgb, var(--success) 14%, var(--surface));
+  color: var(--success);
 }
 
 .badge-disabled {
@@ -551,14 +553,14 @@ input:disabled {
   </main>
 
   <!-- 详情/编辑模态框 -->
-  <div id="detail-modal" class="modal-overlay" hidden>
+  <div id="detail-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title">
     <div class="modal modal-large">
       <div class="modal-header">
         <h2 id="detail-title">Skill 详情</h2>
         <div class="modal-header-actions">
           <button id="detail-edit-btn" class="btn btn-outline btn-sm" type="button" hidden>编辑说明</button>
           <button id="detail-reveal-btn" class="btn btn-outline btn-sm" type="button" hidden>打开目录</button>
-          <button class="icon-btn" type="button" data-close="detail-modal" aria-label="关闭">
+          <button id="detail-close-btn" class="icon-btn" type="button" data-close="detail-modal" aria-label="关闭">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -582,11 +584,11 @@ input:disabled {
   </div>
 
   <!-- 环境变量编辑模态框 -->
-  <div id="env-modal" class="modal-overlay" hidden>
+  <div id="env-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="env-title">
     <div class="modal">
       <div class="modal-header">
         <h2 id="env-title">编辑环境变量</h2>
-        <button class="icon-btn" type="button" data-close="env-modal" aria-label="关闭">
+        <button id="env-close-btn" class="icon-btn" type="button" data-close="env-modal" aria-label="关闭">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -596,18 +598,18 @@ input:disabled {
         <p id="env-status" class="page-status" role="status" hidden></p>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline" type="button" data-close="env-modal">取消</button>
+        <button id="env-cancel-btn" class="btn btn-outline" type="button" data-close="env-modal">取消</button>
         <button id="env-save-btn" class="btn btn-primary" type="button">保存</button>
       </div>
     </div>
   </div>
 
-  <!-- 删除确认模态框（插件页运行在未开放 allow-modals 的沙箱 iframe 中，window.confirm 会被静默拦截） -->
-  <div id="remove-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="remove-title">
+  <!-- 删除确认模态框（繁星沙箱 iframe 不含 allow-modals，window.confirm 会被浏览器静默拦截） -->
+  <div id="remove-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="remove-title" aria-describedby="remove-message">
     <div class="modal">
       <div class="modal-header">
         <h2 id="remove-title">删除 Skill</h2>
-        <button class="icon-btn" type="button" data-close="remove-modal" aria-label="关闭">
+        <button id="remove-close-btn" class="icon-btn" type="button" data-close="remove-modal" aria-label="关闭">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -616,545 +618,809 @@ input:disabled {
         <p id="remove-status" class="page-status error" role="status" hidden></p>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline" type="button" data-close="remove-modal">取消</button>
+        <button id="remove-cancel-btn" class="btn btn-outline" type="button" data-close="remove-modal">取消</button>
         <button id="remove-confirm-btn" class="btn btn-danger" type="button">删除</button>
       </div>
     </div>
   </div>
-  <script>// Skill 设置页脚本（与 scheduler/memory/index 同构的桥接框架）。
+  <script>(() => {
+  "use strict";
 
-const HOST_TIMEOUT_MS = 60000;
-let hostChannel = null;
-let hostReadyResolve = null;
-const hostReady = new Promise((resolve) => {
-  hostReadyResolve = resolve;
-});
-let requestSequence = 0;
+  // Skill 设置页脚本（繁星 Stars iframe 沙箱）：
+  // 主题与 --host-* 变量由繁星探针自动同步，所有 sidecar 请求走 window.stars.call，
+  // 关键操作结果通过宿主命令 host.notify 触发天工原生 Toast 提醒。
 
-function applyHostContext(context) {
-  if (hostChannel && context.channel !== hostChannel) return;
-  hostChannel = context.channel;
-  const root = document.documentElement;
-  root.dataset.theme = context.theme === "dark" ? "dark" : "light";
-  Object.entries(context.tokens || {}).forEach(([name, value]) => {
-    if (typeof value === "string" && value) {
-      root.style.setProperty(`--host-${name}`, value);
+  // 与 sidecar request_timeout_ms（60s）对齐并预留 IPC 余量。
+  const SIDECAR_TIMEOUT_MS = 65000;
+  const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+  const lifecycleController = new AbortController();
+  const { signal } = lifecycleController;
+
+  // ── 生命周期与状态 ──
+
+  let disposed = false;
+  let initialLoaded = false;
+  let loadGeneration = 0;
+  let detailRequestGen = 0;
+  let envRequestGen = 0;
+  let refreshing = false;
+  let statusTimer = null;
+
+  let skills = [];
+  const togglingIds = new Set();
+
+  let detailSkillId = null;
+  let detailSkillLabel = "";
+  let detailOriginalReadme = "";
+  let detailTriggerBtn = null;
+  let savingDetail = false;
+
+  let editingEnvId = null;
+  let editingEnvLabel = "";
+  let envTriggerBtn = null;
+  let savingEnv = false;
+
+  let removingSkillId = null;
+  let removingSkillLabel = "";
+  let removeTriggerBtn = null;
+  let removing = false;
+
+  // ── DOM ──
+
+  const loadingState = document.getElementById("loading-state");
+  const skillContent = document.getElementById("skill-content");
+  const skillCountNum = document.getElementById("skill-count-num");
+  const emptyState = document.getElementById("empty-state");
+  const listEl = document.getElementById("list");
+  const statusEl = document.getElementById("status");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const refreshIcon = document.getElementById("refresh-icon");
+
+  const detailModal = document.getElementById("detail-modal");
+  const detailTitle = document.getElementById("detail-title");
+  const detailBadges = document.getElementById("detail-badges");
+  const detailDesc = document.getElementById("detail-desc");
+  const detailReadme = document.getElementById("detail-readme");
+  const detailEditor = document.getElementById("detail-editor");
+  const detailTextarea = document.getElementById("detail-textarea");
+  const detailEditStatus = document.getElementById("detail-edit-status");
+  const detailFooter = document.getElementById("detail-footer");
+  const detailEditBtn = document.getElementById("detail-edit-btn");
+  const detailRevealBtn = document.getElementById("detail-reveal-btn");
+  const detailCloseBtn = document.getElementById("detail-close-btn");
+  const detailCancelBtn = document.getElementById("detail-cancel-btn");
+  const detailSaveBtn = document.getElementById("detail-save-btn");
+
+  const envModal = document.getElementById("env-modal");
+  const envTitle = document.getElementById("env-title");
+  const envRowsEl = document.getElementById("env-rows");
+  const envAddBtn = document.getElementById("env-add-btn");
+  const envStatusEl = document.getElementById("env-status");
+  const envCloseBtn = document.getElementById("env-close-btn");
+  const envCancelBtn = document.getElementById("env-cancel-btn");
+  const envSaveBtn = document.getElementById("env-save-btn");
+
+  const removeModal = document.getElementById("remove-modal");
+  const removeMessage = document.getElementById("remove-message");
+  const removeStatusEl = document.getElementById("remove-status");
+  const removeCloseBtn = document.getElementById("remove-close-btn");
+  const removeCancelBtn = document.getElementById("remove-cancel-btn");
+  const removeConfirmBtn = document.getElementById("remove-confirm-btn");
+
+  // ── 繁星桥接 ──
+
+  function getStarsBridge() {
+    if (!window.stars || typeof window.stars.call !== "function") {
+      throw new Error("未检测到繁星（Stars）桥接环境");
     }
-  });
-  if (typeof context.fontFamily === "string" && context.fontFamily) {
-    root.style.setProperty("--host-font-family", context.fontFamily);
+    return window.stars;
   }
-  hostReadyResolve?.();
-  hostReadyResolve = null;
-}
 
-window.addEventListener("message", (event) => {
-  if (event.source !== window.parent || !event.data) return;
-  if (event.data.type === "tiangong_host_context" && typeof event.data.channel === "string") {
-    applyHostContext(event.data);
+  function callSidecar(operation, payload = {}) {
+    return getStarsBridge().call(`sidecar.${operation}`, payload, {
+      timeoutMs: SIDECAR_TIMEOUT_MS,
+    });
   }
-});
-window.parent.postMessage({ type: "plugin_host_ready" }, "*");
 
-async function callHost(method, payload = "") {
-  if (!hostChannel) await hostReady;
-  return new Promise((resolve, reject) => {
-    const id = `skill-${Date.now()}-${++requestSequence}`;
-    const channel = hostChannel;
-    const timeout = window.setTimeout(() => {
-      window.removeEventListener("message", handler);
-      reject(new Error("插件请求超时"));
-    }, HOST_TIMEOUT_MS);
-    const handler = (event) => {
-      if (
-        event.source !== window.parent ||
-        !event.data ||
-        event.data.id !== id ||
-        event.data.channel !== channel
-      )
-        return;
-      window.clearTimeout(timeout);
-      window.removeEventListener("message", handler);
-      if (event.data.error) {
-        reject(new Error(String(event.data.error)));
-      } else {
-        resolve(event.data.result ?? "");
+  function notifyHost(type, title, message) {
+    if (disposed) return;
+    const bridge = window.stars;
+    if (!bridge || typeof bridge.execute !== "function") return;
+    const args = message ? { type, title, message } : { type, title };
+    void bridge.execute("host.notify", args).catch(() => {});
+  }
+
+  function formatSkillLabel(skillOrId) {
+    if (skillOrId && typeof skillOrId === "object") {
+      const id = skillOrId.id || "";
+      const name = skillOrId.name || "";
+      return name && name !== id ? `${name}（${id}）` : name || id;
+    }
+    const id = String(skillOrId || "");
+    const skill = skills.find((item) => item.id === id);
+    return skill ? formatSkillLabel(skill) : id;
+  }
+
+  function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error || "未知错误");
+  }
+
+  // ── 加载与渲染列表 ──
+
+  async function loadSkills({ keepStatus = false } = {}) {
+    const gen = ++loadGeneration;
+    if (!initialLoaded) {
+      loadingState.hidden = false;
+      skillContent.hidden = true;
+    }
+    if (!keepStatus) {
+      hideStatus();
+    }
+    try {
+      const res = await callSidecar("list_skills", {});
+      if (disposed || gen !== loadGeneration) return false;
+      const data = res && typeof res === "object" ? res : {};
+      skills = Array.isArray(data.skills) ? data.skills : [];
+      initialLoaded = true;
+      renderList();
+      return true;
+    } catch (error) {
+      if (disposed || gen !== loadGeneration) return false;
+      initialLoaded = true;
+      renderList();
+      showStatus(`加载 Skills 失败：${errorMessage(error)}`, true);
+      return false;
+    } finally {
+      if (!disposed && gen === loadGeneration) {
+        loadingState.hidden = true;
+        skillContent.hidden = false;
       }
-    };
-    window.addEventListener("message", handler);
-    window.parent.postMessage({ type: "plugin_call", channel, id, method, payload }, "*");
-  });
-}
-
-function setHostMask(visible) {
-  if (!hostChannel) return;
-  window.parent.postMessage(
-    {
-      type: "plugin_host_mask",
-      channel: hostChannel,
-      visible,
-      ...(visible ? { color: "rgba(0, 0, 0, 0.5)" } : {}),
-    },
-    "*",
-  );
-}
-
-function syncHostMask() {
-  const anyOpen = ["detail-modal", "env-modal", "remove-modal"].some(
-    (id) => !document.getElementById(id).hidden,
-  );
-  setHostMask(anyOpen);
-}
-
-// ── 状态 ──
-
-let skills = [];
-let editingEnvId = null;
-
-// ── DOM ──
-
-const loadingState = document.getElementById("loading-state");
-const skillContent = document.getElementById("skill-content");
-const emptyState = document.getElementById("empty-state");
-const listEl = document.getElementById("list");
-const statusEl = document.getElementById("status");
-const refreshBtn = document.getElementById("refresh-btn");
-const refreshIcon = document.getElementById("refresh-icon");
-
-// ── 加载列表 ──
-
-async function loadSkills() {
-  loadingState.hidden = false;
-  skillContent.hidden = true;
-  try {
-    const raw = await callHost("sidecar.list_skills", "{}");
-    const data = raw ? JSON.parse(raw) : { skills: [] };
-    skills = Array.isArray(data.skills) ? data.skills : [];
-    renderList();
-  } catch (error) {
-    showStatus(`加载 Skills 失败：${error.message || error}`, true);
-  } finally {
-    loadingState.hidden = true;
-    skillContent.hidden = false;
-  }
-}
-
-function renderList() {
-  document.getElementById("skill-count-num").textContent = skills.length;
-  listEl.innerHTML = "";
-  if (skills.length === 0) {
-    emptyState.hidden = false;
-    listEl.hidden = true;
-    return;
-  }
-  emptyState.hidden = true;
-  listEl.hidden = false;
-  for (const skill of skills) {
-    listEl.appendChild(renderRow(skill));
-  }
-}
-
-function renderRow(skill) {
-  const row = document.createElement("div");
-  row.className = "skill-row";
-
-  const info = document.createElement("div");
-  info.className = "skill-info";
-
-  const nameRow = document.createElement("div");
-  nameRow.className = "skill-name";
-
-  const name = document.createElement("span");
-  name.textContent = skill.name || skill.id;
-  nameRow.appendChild(name);
-
-  const enabledBadge = document.createElement("span");
-  enabledBadge.className = `badge ${skill.enabled ? "badge-enabled" : "badge-disabled"}`;
-  enabledBadge.textContent = skill.enabled ? "已启用" : "已禁用";
-  nameRow.appendChild(enabledBadge);
-
-  if (skill.version) {
-    const versionBadge = document.createElement("span");
-    versionBadge.className = "badge";
-    versionBadge.textContent = `v${skill.version}`;
-    nameRow.appendChild(versionBadge);
-  }
-
-  info.appendChild(nameRow);
-
-  if (skill.description) {
-    const desc = document.createElement("div");
-    desc.className = "skill-description";
-    desc.textContent = skill.description;
-    info.appendChild(desc);
-  }
-
-  row.appendChild(info);
-
-  // 操作按钮区
-  const actions = document.createElement("div");
-  actions.className = "skill-actions";
-
-  // 详情按钮
-  const detailBtn = document.createElement("button");
-  detailBtn.className = "icon-btn";
-  detailBtn.title = "查看详情";
-  detailBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
-  detailBtn.addEventListener("click", () => showDetail(skill.id));
-  actions.appendChild(detailBtn);
-
-  // env 编辑按钮
-  const envBtn = document.createElement("button");
-  envBtn.className = "icon-btn";
-  envBtn.title = "编辑环境变量";
-  envBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`;
-  envBtn.addEventListener("click", () => showEnvEditor(skill.id));
-  actions.appendChild(envBtn);
-
-  // 打开目录按钮
-  const revealBtn = document.createElement("button");
-  revealBtn.className = "icon-btn";
-  revealBtn.title = "在文件管理器中打开";
-  revealBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
-  revealBtn.addEventListener("click", () => revealDir(skill.id));
-  actions.appendChild(revealBtn);
-
-  // 开关
-  const switchBtn = document.createElement("button");
-  switchBtn.className = "switch";
-  switchBtn.dataset.on = String(skill.enabled);
-  switchBtn.title = skill.enabled ? "禁用" : "启用";
-  switchBtn.setAttribute("role", "switch");
-  switchBtn.setAttribute("aria-checked", String(skill.enabled));
-  switchBtn.addEventListener("click", () => toggleEnabled(skill.id, !skill.enabled));
-  actions.appendChild(switchBtn);
-
-  // 删除按钮
-  const removeBtn = document.createElement("button");
-  removeBtn.className = "icon-btn danger";
-  removeBtn.title = "删除";
-  removeBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>`;
-  removeBtn.addEventListener("click", () => removeSkill(skill.id));
-  actions.appendChild(removeBtn);
-
-  row.appendChild(actions);
-  return row;
-}
-
-// ── 操作 ──
-
-async function toggleEnabled(id, enabled) {
-  try {
-    await callHost("sidecar.set_skill_enabled", JSON.stringify({ id, enabled }));
-    await loadSkills();
-  } catch (error) {
-    showStatus(`操作失败：${error.message || error}`, true);
-  }
-}
-
-// 待删除的 skill id（删除确认模态框打开期间有效）。
-let removingSkillId = null;
-
-/// 打开删除确认框。插件页运行在 sandbox="allow-scripts" 的 iframe 中，
-/// window.confirm 会被宿主静默拦截并返回 false，因此改用页内模态框确认。
-function removeSkill(id) {
-  if (!id) {
-    showStatus("删除失败：skill id 为空", true);
-    return;
-  }
-  removingSkillId = id;
-  const skill = skills.find((item) => item.id === id);
-  const label = skill && skill.name && skill.name !== id ? `${skill.name}（${id}）` : id;
-  document.getElementById("remove-message").textContent =
-    `确定删除 Skill「${label}」？该 Skill 目录将被删除，此操作不可恢复。`;
-  document.getElementById("remove-status").hidden = true;
-  document.getElementById("remove-confirm-btn").disabled = false;
-  openModal("remove-modal");
-}
-
-async function confirmRemoveSkill() {
-  const id = removingSkillId;
-  if (!id) return;
-  const confirmBtn = document.getElementById("remove-confirm-btn");
-  confirmBtn.disabled = true;
-  try {
-    const raw = await callHost("sidecar.remove_skill", JSON.stringify({ id }));
-    const data = raw ? JSON.parse(raw) : {};
-    // 孤儿 MCP 清理由 host 入口层处理（wasm 仅返回 orphan 列表）。
-    removingSkillId = null;
-    closeModal("remove-modal");
-    await loadSkills();
-    showStatus(data.message || `已删除：${id}`, false);
-  } catch (error) {
-    const status = document.getElementById("remove-status");
-    status.textContent = `删除失败：${error.message || error}`;
-    status.hidden = false;
-  } finally {
-    confirmBtn.disabled = false;
-  }
-}
-
-async function refreshSkills() {
-  refreshBtn.disabled = true;
-  refreshIcon.classList.add("spinning");
-  try {
-    const raw = await callHost("sidecar.refresh_skills", "{}");
-    const data = raw ? JSON.parse(raw) : {};
-    await loadSkills();
-    showStatus(data.message || "已刷新", false);
-  } catch (error) {
-    showStatus(`刷新失败：${error.message || error}`, true);
-  } finally {
-    refreshBtn.disabled = false;
-    refreshIcon.classList.remove("spinning");
-  }
-}
-
-// ── 详情模态框 ──
-
-// 详情/编辑模态框状态
-let detailSkillId = null;
-let detailEditing = false;
-
-async function showDetail(id) {
-  try {
-    const raw = await callHost("sidecar.skill_detail", JSON.stringify({ id }));
-    const data = raw ? JSON.parse(raw) : {};
-    const detail = data.detail || {};
-
-    detailSkillId = id;
-    detailEditing = false;
-
-    document.getElementById("detail-title").textContent = detail.name || id;
-
-    const badges = document.getElementById("detail-badges");
-    badges.innerHTML = "";
-    const addBadge = (text, cls = "") => {
-      const b = document.createElement("span");
-      b.className = `badge ${cls}`;
-      b.textContent = text;
-      badges.appendChild(b);
-    };
-    addBadge(detail.id);
-    addBadge(detail.enabled ? "已启用" : "已禁用", detail.enabled ? "badge-enabled" : "badge-disabled");
-    if (detail.version) addBadge(`v${detail.version}`);
-    if (detail.entry) addBadge(detail.entry);
-
-    document.getElementById("detail-desc").textContent = detail.description || "";
-    document.getElementById("detail-readme").textContent = detail.readme || "（无说明）";
-    document.getElementById("detail-textarea").value = detail.readme || "";
-
-    // 重置为查看模式
-    setDetailEditMode(false);
-    // 显示编辑说明 + 打开目录按钮
-    document.getElementById("detail-edit-btn").hidden = false;
-    document.getElementById("detail-reveal-btn").hidden = false;
-    hideDetailEditStatus();
-
-    openModal("detail-modal");
-  } catch (error) {
-    showStatus(`读取详情失败：${error.message || error}`, true);
-  }
-}
-
-/// 切换详情模态框的查看/编辑模式。
-function setDetailEditMode(editing) {
-  detailEditing = editing;
-  document.getElementById("detail-readme").hidden = editing;
-  document.getElementById("detail-editor").hidden = !editing;
-  document.getElementById("detail-footer").hidden = !editing;
-  document.getElementById("detail-edit-btn").hidden = editing;
-  document.getElementById("detail-reveal-btn").hidden = editing;
-  syncHostMask();
-}
-
-async function saveSkillMd() {
-  if (!detailSkillId) return;
-  const content = document.getElementById("detail-textarea").value;
-  const saveBtn = document.getElementById("detail-save-btn");
-  saveBtn.disabled = true;
-  try {
-    await callHost("sidecar.update_skill_md", JSON.stringify({ id: detailSkillId, content }));
-    // 保存成功后回到查看模式并刷新 readme 展示
-    document.getElementById("detail-readme").textContent = content || "（无说明）";
-    setDetailEditMode(false);
-    await loadSkills();
-  } catch (error) {
-    const status = document.getElementById("detail-edit-status");
-    status.textContent = `保存失败：${error.message || error}`;
-    status.className = "page-status error";
-    status.hidden = false;
-  } finally {
-    saveBtn.disabled = false;
-  }
-}
-
-function hideDetailEditStatus() {
-  document.getElementById("detail-edit-status").hidden = true;
-}
-
-/// 在系统文件管理器中打开 skill 目录（经 sidecar reveal 操作）。
-async function revealDir(id) {
-  if (!id) {
-    showStatus("打开目录失败：skill id 为空", true);
-    return;
-  }
-  try {
-    await callHost("sidecar.reveal_skill_dir", JSON.stringify({ id }));
-  } catch (error) {
-    showStatus(`打开目录失败：${error.message || error}`, true);
-  }
-}
-
-// ── env 编辑模态框 ──
-
-async function showEnvEditor(id) {
-  editingEnvId = id;
-  document.getElementById("env-title").textContent = `编辑环境变量：${id}`;
-  const rowsEl = document.getElementById("env-rows");
-  rowsEl.innerHTML = "";
-  hideStatus();
-
-  try {
-    const raw = await callHost("sidecar.get_skill_env", JSON.stringify({ id }));
-    const data = raw ? JSON.parse(raw) : {};
-    const env = data.env || {};
-    for (const [key, value] of Object.entries(env)) {
-      addEnvRow(key, value);
     }
-  } catch {
-    // 读取失败则空表。
-  }
-  if (rowsEl.children.length === 0) {
-    addEnvRow("", "");
   }
 
-  openModal("env-modal");
-}
+  function renderList() {
+    if (disposed) return;
+    skillCountNum.textContent = String(skills.length);
+    listEl.innerHTML = "";
+    if (skills.length === 0) {
+      emptyState.hidden = false;
+      listEl.hidden = true;
+      return;
+    }
+    emptyState.hidden = true;
+    listEl.hidden = false;
+    for (const skill of skills) {
+      listEl.appendChild(renderRow(skill));
+    }
+  }
 
-function addEnvRow(key = "", value = "") {
-  const rowsEl = document.getElementById("env-rows");
-  const row = document.createElement("div");
-  row.className = "env-row";
+  function renderRow(skill) {
+    const row = document.createElement("div");
+    row.className = "skill-row";
+    row.dataset.skillId = skill.id;
 
-  const keyInput = document.createElement("input");
-  keyInput.className = "env-key";
-  keyInput.type = "text";
-  keyInput.value = key;
-  keyInput.placeholder = "KEY";
+    const info = document.createElement("div");
+    info.className = "skill-info";
 
-  const valueInput = document.createElement("input");
-  valueInput.type = "text";
-  valueInput.value = value;
-  valueInput.placeholder = "VALUE";
+    const nameRow = document.createElement("div");
+    nameRow.className = "skill-name";
 
-  const removeBtn = document.createElement("button");
-  removeBtn.className = "icon-btn danger";
-  removeBtn.type = "button";
-  removeBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
-  removeBtn.addEventListener("click", () => {
-    row.remove();
-  });
+    const name = document.createElement("span");
+    name.textContent = skill.name || skill.id;
+    nameRow.appendChild(name);
 
-  row.appendChild(keyInput);
-  row.appendChild(valueInput);
-  row.appendChild(removeBtn);
-  rowsEl.appendChild(row);
-}
+    const enabledBadge = document.createElement("span");
+    enabledBadge.className = `badge ${skill.enabled ? "badge-enabled" : "badge-disabled"}`;
+    enabledBadge.textContent = skill.enabled ? "已启用" : "已禁用";
+    nameRow.appendChild(enabledBadge);
 
-async function saveEnv() {
-  if (!editingEnvId) return;
-  const env = {};
-  const rows = document.querySelectorAll("#env-rows .env-row");
-  for (const row of rows) {
-    const key = row.querySelector(".env-key").value.trim();
-    const value = row.querySelector('input[type="text"]:not(.env-key)').value;
-    if (key) {
+    if (skill.version) {
+      const versionBadge = document.createElement("span");
+      versionBadge.className = "badge";
+      versionBadge.textContent = `v${skill.version}`;
+      nameRow.appendChild(versionBadge);
+    }
+
+    info.appendChild(nameRow);
+
+    if (skill.description) {
+      const desc = document.createElement("div");
+      desc.className = "skill-description";
+      desc.textContent = skill.description;
+      info.appendChild(desc);
+    }
+
+    row.appendChild(info);
+
+    const label = skill.name || skill.id;
+
+    // 操作按钮区
+    const actions = document.createElement("div");
+    actions.className = "skill-actions";
+
+    // 详情按钮
+    const detailBtn = document.createElement("button");
+    detailBtn.type = "button";
+    detailBtn.className = "icon-btn";
+    detailBtn.title = "查看详情";
+    detailBtn.setAttribute("aria-label", `查看详情：${label}`);
+    detailBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
+    detailBtn.addEventListener("click", () => void showDetail(skill.id, detailBtn), { signal });
+    actions.appendChild(detailBtn);
+
+    // env 编辑按钮
+    const envBtn = document.createElement("button");
+    envBtn.type = "button";
+    envBtn.className = "icon-btn";
+    envBtn.title = "编辑环境变量";
+    envBtn.setAttribute("aria-label", `编辑环境变量：${label}`);
+    envBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`;
+    envBtn.addEventListener("click", () => void showEnvEditor(skill.id, envBtn), { signal });
+    actions.appendChild(envBtn);
+
+    // 打开目录按钮
+    const revealBtn = document.createElement("button");
+    revealBtn.type = "button";
+    revealBtn.className = "icon-btn";
+    revealBtn.title = "在文件管理器中打开";
+    revealBtn.setAttribute("aria-label", `打开目录：${label}`);
+    revealBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
+    revealBtn.addEventListener("click", () => void revealDir(skill.id), { signal });
+    actions.appendChild(revealBtn);
+
+    // 启停开关
+    const switchBtn = document.createElement("button");
+    switchBtn.type = "button";
+    switchBtn.className = "switch";
+    switchBtn.dataset.on = String(Boolean(skill.enabled));
+    switchBtn.title = skill.enabled ? "禁用" : "启用";
+    switchBtn.setAttribute("role", "switch");
+    switchBtn.setAttribute("aria-checked", String(Boolean(skill.enabled)));
+    switchBtn.setAttribute("aria-label", `${skill.enabled ? "禁用" : "启用"} ${label}`);
+    switchBtn.disabled = togglingIds.has(skill.id);
+    switchBtn.addEventListener("click", () => void toggleEnabled(skill, switchBtn), { signal });
+    actions.appendChild(switchBtn);
+
+    // 删除按钮
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "icon-btn danger";
+    removeBtn.title = "删除";
+    removeBtn.setAttribute("aria-label", `删除：${label}`);
+    removeBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>`;
+    removeBtn.addEventListener("click", () => removeSkill(skill.id, removeBtn), { signal });
+    actions.appendChild(removeBtn);
+
+    row.appendChild(actions);
+    return row;
+  }
+
+  // ── 列表操作 ──
+
+  async function toggleEnabled(skill, switchBtn) {
+    if (disposed || !skill?.id || togglingIds.has(skill.id)) return;
+    const id = skill.id;
+    const nextEnabled = !skill.enabled;
+    const label = formatSkillLabel(skill);
+
+    togglingIds.add(id);
+    switchBtn.disabled = true;
+    try {
+      await callSidecar("set_skill_enabled", { id, enabled: nextEnabled });
+      if (disposed) return;
+      const actionTitle = nextEnabled ? "Skill 已启用" : "Skill 已禁用";
+      notifyHost("success", actionTitle, label);
+      const refreshed = await loadSkills({ keepStatus: true });
+      if (disposed) return;
+      if (refreshed) {
+        showStatus(`${actionTitle}：${label}`, false);
+      }
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorMessage(error);
+      showStatus(`操作失败：${errMsg}`, true);
+      notifyHost("error", "切换 Skill 状态失败", errMsg);
+    } finally {
+      togglingIds.delete(id);
+      if (!disposed) {
+        for (const row of listEl.querySelectorAll(".skill-row")) {
+          if (row.dataset.skillId === id) {
+            const btn = row.querySelector(".switch");
+            if (btn) btn.disabled = false;
+          }
+        }
+      }
+    }
+  }
+
+  function setRemoveModalBusy(busy) {
+    removing = busy;
+    removeConfirmBtn.disabled = busy;
+    removeCancelBtn.disabled = busy;
+    removeCloseBtn.disabled = busy;
+    removeConfirmBtn.textContent = busy ? "删除中..." : "删除";
+  }
+
+  function removeSkill(id, triggerBtn) {
+    if (disposed || removing) return;
+    if (!id) {
+      showStatus("删除失败：skill id 为空", true);
+      return;
+    }
+    removingSkillId = id;
+    removingSkillLabel = formatSkillLabel(id);
+    removeTriggerBtn = triggerBtn || null;
+    removeMessage.textContent = `确定删除 Skill「${removingSkillLabel}」？该 Skill 目录将被删除，此操作不可恢复。`;
+    removeStatusEl.textContent = "";
+    removeStatusEl.hidden = true;
+    setRemoveModalBusy(false);
+    openModal("remove-modal");
+    removeCancelBtn.focus();
+  }
+
+  async function confirmRemoveSkill() {
+    if (disposed || removing || !removingSkillId) return;
+    const id = removingSkillId;
+    const label = removingSkillLabel || formatSkillLabel(id);
+    removeStatusEl.textContent = "";
+    removeStatusEl.hidden = true;
+    setRemoveModalBusy(true);
+    try {
+      const res = await callSidecar("remove_skill", { id });
+      if (disposed) return;
+      const data = res && typeof res === "object" ? res : {};
+      setRemoveModalBusy(false);
+      closeModal("remove-modal", { restoreFocus: false });
+      notifyHost("success", "Skill 已删除", label);
+      const refreshed = await loadSkills({ keepStatus: true });
+      if (disposed) return;
+      if (refreshed) {
+        showStatus(data.message || `已删除：${label}`, false);
+      }
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorMessage(error);
+      setRemoveModalBusy(false);
+      removeStatusEl.textContent = `删除失败：${errMsg}`;
+      removeStatusEl.hidden = false;
+      notifyHost("error", "删除 Skill 失败", errMsg);
+    }
+  }
+
+  async function refreshSkills() {
+    if (disposed || refreshing) return;
+    refreshing = true;
+    refreshBtn.disabled = true;
+    refreshIcon.classList.add("spinning");
+    try {
+      const res = await callSidecar("refresh_skills", {});
+      if (disposed) return;
+      const data = res && typeof res === "object" ? res : {};
+      const message = typeof data.message === "string" && data.message ? data.message : "已刷新";
+      const refreshed = await loadSkills({ keepStatus: true });
+      if (disposed) return;
+      notifyHost("success", "Skills 已刷新", message);
+      if (refreshed) {
+        showStatus(message, false);
+      }
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorMessage(error);
+      showStatus(`刷新失败：${errMsg}`, true);
+      notifyHost("error", "刷新 Skills 失败", errMsg);
+    } finally {
+      refreshing = false;
+      if (!disposed) {
+        refreshBtn.disabled = false;
+        refreshIcon.classList.remove("spinning");
+      }
+    }
+  }
+
+  // ── 详情/编辑模态框 ──
+
+  function setDetailModalBusy(busy) {
+    savingDetail = busy;
+    detailSaveBtn.disabled = busy;
+    detailCancelBtn.disabled = busy;
+    detailCloseBtn.disabled = busy;
+    detailTextarea.disabled = busy;
+    detailSaveBtn.textContent = busy ? "保存中..." : "保存";
+  }
+
+  function hideDetailEditStatus() {
+    detailEditStatus.textContent = "";
+    detailEditStatus.hidden = true;
+  }
+
+  function setDetailEditMode(editing) {
+    if (savingDetail) return;
+    detailReadme.hidden = editing;
+    detailEditor.hidden = !editing;
+    detailFooter.hidden = !editing;
+    detailEditBtn.hidden = editing;
+    detailRevealBtn.hidden = editing;
+    if (!editing) {
+      detailTextarea.value = detailOriginalReadme;
+      hideDetailEditStatus();
+    } else {
+      detailTextarea.focus();
+    }
+  }
+
+  async function showDetail(id, triggerBtn) {
+    if (disposed || !id) return;
+    const reqGen = ++detailRequestGen;
+    try {
+      const res = await callSidecar("skill_detail", { id });
+      if (disposed || reqGen !== detailRequestGen) return;
+      const data = res && typeof res === "object" ? res : {};
+      const detail = data.detail && typeof data.detail === "object" ? data.detail : {};
+
+      detailSkillId = detail.id || id;
+      detailSkillLabel = formatSkillLabel({ id: detailSkillId, name: detail.name });
+      detailOriginalReadme = typeof detail.readme === "string" ? detail.readme : "";
+      detailTriggerBtn = triggerBtn || null;
+
+      detailTitle.textContent = detail.name || detailSkillId;
+
+      detailBadges.innerHTML = "";
+      const addBadge = (text, cls = "") => {
+        const badge = document.createElement("span");
+        badge.className = cls ? `badge ${cls}` : "badge";
+        badge.textContent = text;
+        detailBadges.appendChild(badge);
+      };
+      addBadge(detailSkillId);
+      addBadge(
+        detail.enabled ? "已启用" : "已禁用",
+        detail.enabled ? "badge-enabled" : "badge-disabled",
+      );
+      if (detail.version) addBadge(`v${detail.version}`);
+      if (detail.entry) addBadge(detail.entry);
+
+      detailDesc.textContent = detail.description || "";
+      detailReadme.textContent = detailOriginalReadme || "（无说明）";
+      detailTextarea.value = detailOriginalReadme;
+
+      setDetailModalBusy(false);
+      setDetailEditMode(false);
+      openModal("detail-modal");
+    } catch (error) {
+      if (disposed || reqGen !== detailRequestGen) return;
+      const errMsg = errorMessage(error);
+      showStatus(`读取详情失败：${errMsg}`, true);
+      notifyHost("error", "读取 Skill 详情失败", errMsg);
+    }
+  }
+
+  async function saveSkillMd() {
+    if (disposed || savingDetail || !detailSkillId) return;
+    const id = detailSkillId;
+    const label = detailSkillLabel || formatSkillLabel(id);
+    const content = detailTextarea.value;
+
+    hideDetailEditStatus();
+    setDetailModalBusy(true);
+    try {
+      await callSidecar("update_skill_md", { id, content });
+      if (disposed) return;
+      detailOriginalReadme = content;
+      detailReadme.textContent = content || "（无说明）";
+      setDetailModalBusy(false);
+      setDetailEditMode(false);
+      notifyHost("success", "Skill 说明已保存", label);
+      const refreshed = await loadSkills({ keepStatus: true });
+      if (disposed) return;
+      if (refreshed) {
+        showStatus(`已保存 Skill 说明：${label}`, false);
+      }
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorMessage(error);
+      setDetailModalBusy(false);
+      detailEditStatus.textContent = `保存失败：${errMsg}`;
+      detailEditStatus.className = "page-status error";
+      detailEditStatus.hidden = false;
+      notifyHost("error", "保存 Skill 说明失败", errMsg);
+    }
+  }
+
+  /// 在系统文件管理器中打开 skill 目录（经 sidecar reveal 操作）。
+  async function revealDir(id) {
+    if (disposed) return;
+    if (!id) {
+      showStatus("打开目录失败：skill id 为空", true);
+      return;
+    }
+    try {
+      await callSidecar("reveal_skill_dir", { id });
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorMessage(error);
+      showStatus(`打开目录失败：${errMsg}`, true);
+      notifyHost("error", "打开目录失败", errMsg);
+    }
+  }
+
+  // ── 环境变量编辑模态框 ──
+
+  function setEnvModalBusy(busy) {
+    savingEnv = busy;
+    envSaveBtn.disabled = busy;
+    envCancelBtn.disabled = busy;
+    envCloseBtn.disabled = busy;
+    envAddBtn.disabled = busy;
+    for (const control of envRowsEl.querySelectorAll("input, button")) {
+      control.disabled = busy;
+    }
+    envSaveBtn.textContent = busy ? "保存中..." : "保存";
+  }
+
+  function hideEnvStatus() {
+    envStatusEl.textContent = "";
+    envStatusEl.hidden = true;
+  }
+
+  async function showEnvEditor(id, triggerBtn) {
+    if (disposed || !id) return;
+    const reqGen = ++envRequestGen;
+    try {
+      const res = await callSidecar("get_skill_env", { id });
+      if (disposed || reqGen !== envRequestGen) return;
+      const data = res && typeof res === "object" ? res : {};
+      const env = data.env && typeof data.env === "object" ? data.env : {};
+
+      editingEnvId = id;
+      editingEnvLabel = formatSkillLabel(id);
+      envTriggerBtn = triggerBtn || null;
+      envTitle.textContent = `编辑环境变量：${editingEnvLabel}`;
+      envRowsEl.innerHTML = "";
+      hideEnvStatus();
+      setEnvModalBusy(false);
+
+      for (const [key, value] of Object.entries(env)) {
+        addEnvRow(key, value == null ? "" : String(value));
+      }
+      if (envRowsEl.children.length === 0) {
+        addEnvRow("", "");
+      }
+
+      openModal("env-modal");
+    } catch (error) {
+      if (disposed || reqGen !== envRequestGen) return;
+      const errMsg = errorMessage(error);
+      showStatus(`读取环境变量失败：${errMsg}`, true);
+      notifyHost("error", "读取环境变量失败", errMsg);
+    }
+  }
+
+  function addEnvRow(key = "", value = "") {
+    if (disposed || savingEnv) return;
+    const row = document.createElement("div");
+    row.className = "env-row";
+
+    const keyInput = document.createElement("input");
+    keyInput.className = "env-key";
+    keyInput.type = "text";
+    keyInput.value = key;
+    keyInput.placeholder = "KEY";
+    keyInput.setAttribute("aria-label", "环境变量名");
+
+    const valueInput = document.createElement("input");
+    valueInput.className = "env-value";
+    valueInput.type = "text";
+    valueInput.value = value;
+    valueInput.placeholder = "VALUE";
+    valueInput.setAttribute("aria-label", "环境变量值");
+
+    const removeBtn = document.createElement("button");
+    removeBtn.className = "icon-btn danger";
+    removeBtn.type = "button";
+    removeBtn.title = "移除变量";
+    removeBtn.setAttribute("aria-label", "移除变量");
+    removeBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+    removeBtn.addEventListener(
+      "click",
+      () => {
+        if (!savingEnv) row.remove();
+      },
+      { signal },
+    );
+
+    row.appendChild(keyInput);
+    row.appendChild(valueInput);
+    row.appendChild(removeBtn);
+    envRowsEl.appendChild(row);
+  }
+
+  async function saveEnv() {
+    if (disposed || savingEnv || !editingEnvId) return;
+    const id = editingEnvId;
+    const label = editingEnvLabel || formatSkillLabel(id);
+    const env = {};
+    const rows = envRowsEl.querySelectorAll(".env-row");
+    for (const row of rows) {
+      const key = row.querySelector(".env-key").value.trim();
+      const value = row.querySelector(".env-value").value;
+      if (!key) continue;
+      if (!ENV_KEY_PATTERN.test(key)) {
+        envStatusEl.textContent = `无效环境变量名「${key}」：仅支持字母、数字和下划线，且不能以数字开头`;
+        envStatusEl.className = "page-status error";
+        envStatusEl.hidden = false;
+        return;
+      }
+      if (/[\r\n]/.test(value)) {
+        envStatusEl.textContent = `环境变量「${key}」的值不能包含换行符`;
+        envStatusEl.className = "page-status error";
+        envStatusEl.hidden = false;
+        return;
+      }
       env[key] = value;
     }
-  }
 
-  const saveBtn = document.getElementById("env-save-btn");
-  saveBtn.disabled = true;
-  try {
-    await callHost("sidecar.set_skill_env", JSON.stringify({ id: editingEnvId, env }));
-    closeModal("env-modal");
-    showStatus("环境变量已保存", false);
-  } catch (error) {
-    const envStatus = document.getElementById("env-status");
-    envStatus.textContent = `保存失败：${error.message || error}`;
-    envStatus.className = "page-status error";
-    envStatus.hidden = false;
-  } finally {
-    saveBtn.disabled = false;
-  }
-}
-
-// ── 模态框控制 ──
-
-function openModal(id) {
-  document.getElementById(id).hidden = false;
-  syncHostMask();
-}
-
-function closeModal(id) {
-  document.getElementById(id).hidden = true;
-  syncHostMask();
-}
-
-// ── 状态提示 ──
-
-function showStatus(message, isError) {
-  statusEl.textContent = message;
-  statusEl.className = `page-status${isError ? " error" : " success"}`;
-  statusEl.hidden = !message;
-  if (!isError) {
-    setTimeout(() => {
-      statusEl.hidden = true;
-    }, 3000);
-  }
-}
-
-function hideStatus() {
-  statusEl.hidden = true;
-}
-
-// ── 事件绑定 ──
-
-refreshBtn.addEventListener("click", refreshSkills);
-document.getElementById("env-add-btn").addEventListener("click", () => addEnvRow());
-document.getElementById("env-save-btn").addEventListener("click", saveEnv);
-document.getElementById("detail-edit-btn").addEventListener("click", () => setDetailEditMode(true));
-document.getElementById("detail-reveal-btn").addEventListener("click", () => {
-  if (detailSkillId) revealDir(detailSkillId);
-});
-document.getElementById("detail-save-btn").addEventListener("click", saveSkillMd);
-document.getElementById("detail-cancel-btn").addEventListener("click", () => setDetailEditMode(false));
-document.getElementById("remove-confirm-btn").addEventListener("click", confirmRemoveSkill);
-
-// 所有 data-close 元素关闭对应模态框。
-document.querySelectorAll("[data-close]").forEach((el) => {
-  el.addEventListener("click", () => closeModal(el.dataset.close));
-});
-
-// 点击遮罩关闭。
-document.querySelectorAll(".modal-overlay").forEach((overlay) => {
-  overlay.addEventListener("click", (event) => {
-    if (event.target === overlay) {
-      closeModal(overlay.id);
+    hideEnvStatus();
+    setEnvModalBusy(true);
+    try {
+      await callSidecar("set_skill_env", { id, env });
+      if (disposed) return;
+      setEnvModalBusy(false);
+      closeModal("env-modal");
+      showStatus(`环境变量已保存：${label}`, false);
+      notifyHost("success", "环境变量已保存", label);
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorMessage(error);
+      setEnvModalBusy(false);
+      envStatusEl.textContent = `保存失败：${errMsg}`;
+      envStatusEl.className = "page-status error";
+      envStatusEl.hidden = false;
+      notifyHost("error", "保存环境变量失败", errMsg);
     }
-  });
-});
-
-// ESC 关闭。
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    document.querySelectorAll(".modal-overlay:not([hidden])").forEach((m) => closeModal(m.id));
   }
-});
 
-// 初始加载。
-loadSkills();
+  // ── 模态框控制 ──
+
+  function isModalBusy(id) {
+    if (id === "detail-modal") return savingDetail;
+    if (id === "env-modal") return savingEnv;
+    if (id === "remove-modal") return removing;
+    return false;
+  }
+
+  function openModal(id) {
+    if (disposed) return;
+    const modal = document.getElementById(id);
+    if (modal) modal.hidden = false;
+  }
+
+  function closeModal(id, { restoreFocus = true } = {}) {
+    if (isModalBusy(id)) return;
+    const modal = document.getElementById(id);
+    if (modal) modal.hidden = true;
+
+    let trigger = null;
+    if (id === "detail-modal") {
+      trigger = detailTriggerBtn;
+      detailTriggerBtn = null;
+      detailSkillId = null;
+      detailSkillLabel = "";
+      detailOriginalReadme = "";
+      hideDetailEditStatus();
+    } else if (id === "env-modal") {
+      trigger = envTriggerBtn;
+      envTriggerBtn = null;
+      editingEnvId = null;
+      editingEnvLabel = "";
+      hideEnvStatus();
+    } else if (id === "remove-modal") {
+      trigger = removeTriggerBtn;
+      removeTriggerBtn = null;
+      removingSkillId = null;
+      removingSkillLabel = "";
+      removeStatusEl.textContent = "";
+      removeStatusEl.hidden = true;
+    }
+
+    if (restoreFocus && !disposed && trigger && trigger.isConnected) {
+      trigger.focus();
+    }
+  }
+
+  // ── 状态提示 ──
+
+  function clearStatusTimer() {
+    if (statusTimer !== null) {
+      window.clearTimeout(statusTimer);
+      statusTimer = null;
+    }
+  }
+
+  function showStatus(message, isError) {
+    if (disposed) return;
+    clearStatusTimer();
+    statusEl.textContent = message;
+    statusEl.className = `page-status${isError ? " error" : " success"}`;
+    statusEl.hidden = !message;
+    if (message && !isError) {
+      statusTimer = window.setTimeout(() => {
+        statusTimer = null;
+        if (!disposed) statusEl.hidden = true;
+      }, 3000);
+    }
+  }
+
+  function hideStatus() {
+    clearStatusTimer();
+    statusEl.textContent = "";
+    statusEl.hidden = true;
+  }
+
+  // ── 事件绑定与卸载清理 ──
+
+  refreshBtn.addEventListener("click", () => void refreshSkills(), { signal });
+  envAddBtn.addEventListener("click", () => addEnvRow(), { signal });
+  envSaveBtn.addEventListener("click", () => void saveEnv(), { signal });
+  detailEditBtn.addEventListener("click", () => setDetailEditMode(true), { signal });
+  detailRevealBtn.addEventListener(
+    "click",
+    () => {
+      if (detailSkillId) void revealDir(detailSkillId);
+    },
+    { signal },
+  );
+  detailSaveBtn.addEventListener("click", () => void saveSkillMd(), { signal });
+  detailCancelBtn.addEventListener("click", () => setDetailEditMode(false), { signal });
+  removeConfirmBtn.addEventListener("click", () => void confirmRemoveSkill(), { signal });
+
+  document.querySelectorAll("[data-close]").forEach((el) => {
+    el.addEventListener(
+      "click",
+      () => {
+        if (el.dataset.close) closeModal(el.dataset.close);
+      },
+      { signal },
+    );
+  });
+
+  document.querySelectorAll(".modal-overlay").forEach((overlay) => {
+    overlay.addEventListener(
+      "click",
+      (event) => {
+        if (event.target === overlay) {
+          closeModal(overlay.id);
+        }
+      },
+      { signal },
+    );
+  });
+
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Escape") return;
+      const openModals = document.querySelectorAll(".modal-overlay:not([hidden])");
+      if (openModals.length === 0) return;
+      event.preventDefault();
+      openModals.forEach((modal) => closeModal(modal.id));
+    },
+    { signal },
+  );
+
+  window.addEventListener(
+    "pagehide",
+    () => {
+      disposed = true;
+      clearStatusTimer();
+      lifecycleController.abort();
+    },
+    { once: true },
+  );
+
+  // 初始加载。
+  void loadSkills();
+})();
 </script>
 </body>
 </html>
