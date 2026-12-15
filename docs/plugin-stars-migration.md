@@ -36,7 +36,7 @@
 
 验证标签切换、弹出和停靠。对声明 `instance_resources` 的应用，用业务 `app.instance_id` 归属资源，不能把视图重挂当作业务实例关闭。
 
-- [ ] `workspace-files` · `extension.tab` — 切换工作区后文件树不串目录。
+- [x] `workspace-files` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">`（无外部目标，仍渲染在拓展区标签内），上下文改为经 `data.session` / `data.app` 读取并兼容旧容器顶层字段；切工作区时清空文件树、展开集合与预览，只按新根目录重新加载，切会话不串目录。
 - [ ] `plugin-creator` · `extension.tab` — 检查构建状态与日志订阅。
 - [ ] `subagent` · `extension.tab` — 核对智能体列表和选中项。
 - [ ] `subagent` · `session.message-item` — 消息与对应智能体匹配。

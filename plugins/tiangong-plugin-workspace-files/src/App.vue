@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import type { HostContext } from '@tiangong/plugin-sdk';
 import { FilesApi, type DirEntry, type FileContent } from './api';
+import {
+  readHostContext,
+  workspaceChanged,
+  workspaceLabel,
+  type WorkspaceFilesHostContext,
+} from './host-context';
 
 interface Props {
-  initialHostContext?: HostContext;
-  subscribeHostContext?: (handler: (context: HostContext) => void) => () => void;
+  /** 繁星 Shadow 注入的 AnchorContext 或旧容器的 tiangong_host_context。 */
+  initialHostContext?: unknown;
+  /** 会话/工作区变化订阅；返回取消函数。 */
+  subscribeHostContext?: (handler: (context: unknown) => void) => () => void;
 }
 const props = defineProps<Props>();
 
@@ -27,7 +34,8 @@ interface ContextMenuState {
   target: DirEntry | null;
 }
 
-const workspace = ref(props.initialHostContext?.session?.workspace ?? '');
+const hostContext = ref<WorkspaceFilesHostContext>(readHostContext(props.initialHostContext));
+const workspace = ref(hostContext.value.workspace);
 const children = ref<Record<string, DirEntry[]>>({});
 const truncatedDirs = ref<Set<string>>(new Set());
 const expanded = ref<Set<string>>(new Set());
@@ -396,12 +404,18 @@ function resetForWorkspace(next: string) {
   if (next) void loadDir('');
 }
 
-function applyContext(context: HostContext) {
-  const next = context.session?.workspace ?? '';
-  if (next === workspace.value) return;
-  // 工作区切换时未保存内容无法写回旧工作区之外，提示后丢弃
+/**
+ * 应用宿主上下文：只有工作区根变化才重建文件树。
+ * 会话 ID、实例编号和主题变化不影响已展开目录与预览内容；工作区切换时未保存
+ * 内容无法写回旧工作区之外，提示后丢弃。
+ */
+function applyContext(raw: unknown) {
+  const next = readHostContext(raw);
+  const previous = hostContext.value;
+  hostContext.value = next;
+  if (!workspaceChanged(previous, next)) return;
   if (dirty.value) flash('工作区已切换，未保存的修改已丢弃');
-  resetForWorkspace(next);
+  resetForWorkspace(next.workspace);
 }
 
 watch(dialog, (state) => {
@@ -409,6 +423,8 @@ watch(dialog, (state) => {
 });
 
 onMounted(() => {
+  // 订阅会立即回投一次当前上下文；applyContext 只在工作区根变化时重建文件树，
+  // 因此首屏加载只由下面的 loadDir 触发一次。
   stopContext = props.subscribeHostContext?.(applyContext) ?? null;
   if (workspace.value) void loadDir('');
   window.addEventListener('pointerdown', onGlobalPointerDown, true);
@@ -428,7 +444,7 @@ onUnmounted(() => {
     <aside class="sidebar">
       <header class="sidebar-header">
         <div class="workspace" :title="workspace">
-          {{ workspace ? workspace.split('/').filter(Boolean).pop() : '无工作区' }}
+          {{ workspaceLabel(workspace) }}
         </div>
         <div class="actions">
           <button title="刷新" :disabled="!workspace" @click="refreshTree">刷新</button>
