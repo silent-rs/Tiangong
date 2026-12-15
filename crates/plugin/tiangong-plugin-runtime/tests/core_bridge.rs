@@ -490,66 +490,103 @@ fn 指纹只计入进入模型前缀的插件() {
         "纯 UI 插件不得触发上下文交接"
     );
 
-    // sidecar 形态插件：即便 manifest 无静态 tools/prompt（工具名单运行时
-    // 经握手提供），默认计入指纹；显式声明 context_handoff: false 时排除。
-    let sidecar_dir = root.path().join("plugins").join("sidecar-fp");
-    std::fs::create_dir_all(&sidecar_dir).unwrap();
+    // 不供应 tools 与 prompt 的辅助型 sidecar 插件（如截屏输入、工作区文件浏览器）：
+    // 安装、升级、停用、卸载均不得改变指纹、不得触发自动压缩会话。
+    let ui_sidecar_dir = root.path().join("plugins").join("sidecar-ui-helper");
+    std::fs::create_dir_all(ui_sidecar_dir.join("sidecar")).unwrap();
+    std::fs::write(ui_sidecar_dir.join("sidecar/main.mjs"), "// helper").unwrap();
+    let ui_sidecar_manifest = |version: &str| {
+        format!(
+            r#"{{"schema_version":2,"id":"sidecar-ui-helper","version":"{version}","entrypoints":["desktop"],"permissions":["bridge.call","session.write","sidecar.invoke"],"sidecar":{{"runtime":"node","entry":"sidecar/main.mjs"}}}}"#
+        )
+    };
     std::fs::write(
-        sidecar_dir.join("plugin.json"),
-        r#"{"id":"sidecar-fp","version":"0.1.0","permissions":["sidecar.invoke"],"sidecar":{"runtime":"node","entry":"sidecar/main.mjs"}}"#,
+        ui_sidecar_dir.join("plugin.json"),
+        ui_sidecar_manifest("0.3.3"),
     )
     .unwrap();
+    preload_installed_plugins(root.path());
+    assert_eq!(
+        enabled_plugin_fingerprint(),
+        base,
+        "tools 与 prompt 供应均为空的 sidecar 插件安装不得触发上下文交接"
+    );
+    std::fs::write(
+        ui_sidecar_dir.join("plugin.json"),
+        ui_sidecar_manifest("0.4.0"),
+    )
+    .unwrap();
+    tiangong_plugin_runtime::registry::reload_plugin(root.path(), "sidecar-ui-helper").unwrap();
+    assert_eq!(
+        enabled_plugin_fingerprint(),
+        base,
+        "tools 与 prompt 供应均为空的 sidecar 插件升级不得触发上下文交接"
+    );
+    tiangong_plugin_runtime::registry::set_plugin_enabled(root.path(), "sidecar-ui-helper", false)
+        .unwrap();
+    assert_eq!(enabled_plugin_fingerprint(), base);
+    // 升级后若新增了工具供应，必须立刻计入指纹。
+    tiangong_plugin_runtime::registry::set_plugin_enabled(root.path(), "sidecar-ui-helper", true)
+        .unwrap();
+    std::fs::write(
+        ui_sidecar_dir.join("plugin.json"),
+        r#"{"schema_version":2,"id":"sidecar-ui-helper","version":"0.5.0","entrypoints":["desktop"],"permissions":["sidecar.invoke","tool.provide"],"capabilities":{"tools":true},"tools":[{"name":"capture_now","description":"截屏工具","input_schema":{"type":"object"}}],"sidecar":{"runtime":"node","entry":"sidecar/main.mjs"}}"#,
+    )
+    .unwrap();
+    tiangong_plugin_runtime::registry::reload_plugin(root.path(), "sidecar-ui-helper").unwrap();
+    assert_ne!(
+        enabled_plugin_fingerprint(),
+        base,
+        "插件升级新增工具供应后必须改变指纹"
+    );
+    tiangong_plugin_runtime::registry::uninstall_plugin(root.path(), "sidecar-ui-helper", false)
+        .unwrap();
+    assert_eq!(enabled_plugin_fingerprint(), base);
+
+    // 动态工具 sidecar 插件（如 MCP：无静态 tools 数组，但声明 sidecar +
+    // capabilities.tools）：工具运行时经握手/tool_specs 注入模型前缀，必须计入指纹。
+    let sidecar_dir = root.path().join("plugins").join("sidecar-fp");
     std::fs::create_dir_all(sidecar_dir.join("sidecar")).unwrap();
     std::fs::write(sidecar_dir.join("sidecar/main.mjs"), "// empty").unwrap();
+    std::fs::write(
+        sidecar_dir.join("plugin.json"),
+        r#"{"id":"sidecar-fp","version":"0.1.0","permissions":["sidecar.invoke","tool.provide"],"capabilities":{"tools":true},"sidecar":{"runtime":"node","entry":"sidecar/main.mjs"}}"#,
+    )
+    .unwrap();
     preload_installed_plugins(root.path());
     assert_ne!(
         enabled_plugin_fingerprint(),
         base,
-        "sidecar 插件（逻辑层声明）必须计入指纹"
+        "动态工具 sidecar 插件必须计入指纹"
     );
     tiangong_plugin_runtime::registry::uninstall_plugin(root.path(), "sidecar-fp", false).unwrap();
     assert_eq!(
         enabled_plugin_fingerprint(),
         base,
-        "卸载 sidecar 插件后指纹复原"
+        "卸载动态工具 sidecar 插件后指纹复原"
     );
 
-    // 显式声明 context_handoff: false（如截屏输入）：即使带 sidecar，
-    // 安装、升级、启停、卸载均不改变指纹、不触发自动压缩会话。
-    let no_handoff_dir = root.path().join("plugins").join("sidecar-no-handoff");
-    std::fs::create_dir_all(no_handoff_dir.join("sidecar")).unwrap();
-    std::fs::write(no_handoff_dir.join("sidecar/main.mjs"), "// helper").unwrap();
-    let no_handoff_manifest = |version: &str| {
-        format!(
-            r#"{{"schema_version":2,"id":"sidecar-no-handoff","version":"{version}","context_handoff":false,"permissions":["sidecar.invoke"],"sidecar":{{"runtime":"node","entry":"sidecar/main.mjs"}}}}"#
-        )
-    };
+    // 动态 prompt sidecar 插件（如 prompt 插件：无 tools，但声明 sidecar prompt 条目）：
+    // 进入 system prompt，必须计入指纹。
+    let prompt_sidecar_dir = root.path().join("plugins").join("sidecar-prompt-fp");
+    std::fs::create_dir_all(prompt_sidecar_dir.join("sidecar")).unwrap();
+    std::fs::write(prompt_sidecar_dir.join("sidecar/main.mjs"), "// prompt").unwrap();
     std::fs::write(
-        no_handoff_dir.join("plugin.json"),
-        no_handoff_manifest("0.3.3"),
+        prompt_sidecar_dir.join("plugin.json"),
+        r#"{"schema_version":2,"id":"sidecar-prompt-fp","version":"0.3.0","permissions":["sidecar.invoke"],"sidecar":{"runtime":"node","entry":"sidecar/main.mjs"},"prompt":[{"type":"sidecar"}]}"#,
     )
     .unwrap();
     preload_installed_plugins(root.path());
-    assert_eq!(
+    assert_ne!(
         enabled_plugin_fingerprint(),
         base,
-        "context_handoff=false 插件安装不得触发上下文交接"
+        "声明 sidecar prompt 的插件必须计入指纹"
     );
-    std::fs::write(
-        no_handoff_dir.join("plugin.json"),
-        no_handoff_manifest("0.4.0"),
-    )
-    .unwrap();
-    tiangong_plugin_runtime::registry::reload_plugin(root.path(), "sidecar-no-handoff").unwrap();
-    assert_eq!(
-        enabled_plugin_fingerprint(),
-        base,
-        "context_handoff=false 插件升级不得触发上下文交接"
-    );
-    tiangong_plugin_runtime::registry::set_plugin_enabled(root.path(), "sidecar-no-handoff", false)
+    tiangong_plugin_runtime::registry::uninstall_plugin(root.path(), "sidecar-prompt-fp", false)
         .unwrap();
     assert_eq!(enabled_plugin_fingerprint(), base);
-    tiangong_plugin_runtime::registry::uninstall_plugin(root.path(), "sidecar-no-handoff", false)
+
+    tiangong_plugin_runtime::registry::uninstall_plugin(root.path(), "unsigned-fp-ui", false)
         .unwrap();
     assert_eq!(enabled_plugin_fingerprint(), base);
 

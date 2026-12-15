@@ -245,7 +245,6 @@ mod tests {
             entrypoints: None,
             model_requirements: None,
             storage_access: false,
-            context_handoff: true,
             capabilities: None,
             ui: None,
             tools: None,

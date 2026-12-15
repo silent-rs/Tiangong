@@ -84,15 +84,6 @@ pub struct PluginManifest {
     /// 插件是否需要访问天工存储根目录（~/.tiangong）。
     #[serde(default)]
     pub storage_access: bool,
-    /// 插件变更（装卸/升级/启停）是否触发会话上下文交接（自动压缩会话）。
-    ///
-    /// 缺省为 `true`；对对话完全无影响的插件（如截屏输入）显式声明为
-    /// `false` 后，更新时不再计入能力指纹、不再触发自动压缩会话。
-    #[serde(
-        default = "default_context_handoff",
-        skip_serializing_if = "is_default_context_handoff"
-    )]
-    pub context_handoff: bool,
     /// 能力声明。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<CapabilitiesManifest>,
@@ -251,14 +242,6 @@ pub struct CapabilitiesManifest {
     /// 订阅的事件命名空间（如 `session.*`、`tool.*`）。
     #[serde(default)]
     pub events: Vec<String>,
-}
-
-const fn default_context_handoff() -> bool {
-    true
-}
-
-fn is_default_context_handoff(value: &bool) -> bool {
-    *value
 }
 
 fn default_tool_timeout_ms() -> u64 {
@@ -1837,24 +1820,5 @@ mod tests {
             r#"{"runtime":"npx","entry":"tools/main.ts"}"#,
         ));
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn context_handoff_缺省为true并支持显式关闭() {
-        let default_manifest: PluginManifest = serde_json::from_str(
-            r#"{"id":"demo","version":"0.1.0","ui":{"contributions":[{"slot":"global.command","id":"c","entry":"dist/index.html"}]}}"#,
-        )
-        .expect("默认清单应解析成功");
-        assert!(default_manifest.context_handoff);
-        let serialized = serde_json::to_string(&default_manifest).expect("序列化");
-        assert!(!serialized.contains("context_handoff"));
-
-        let opt_out: PluginManifest = serde_json::from_str(
-            r#"{"id":"screenshot-input","version":"0.4.0","context_handoff":false,"ui":{"contributions":[{"slot":"global.command","id":"c","entry":"dist/index.html"}]}}"#,
-        )
-        .expect("关闭交接清单应解析成功");
-        assert!(!opt_out.context_handoff);
-        let serialized_opt_out = serde_json::to_string(&opt_out).expect("序列化");
-        assert!(serialized_opt_out.contains("\"context_handoff\":false"));
     }
 }

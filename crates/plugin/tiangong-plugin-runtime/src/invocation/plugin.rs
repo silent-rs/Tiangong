@@ -752,7 +752,6 @@ mod tests {
             entrypoints: None,
             model_requirements: None,
             storage_access: false,
-            context_handoff: true,
             capabilities: None,
             ui: Some(serde_json::from_str(
                 r#"{"contributions":[{"slot":"extension.tab","id":"app","title":"演示插件","entry":"app/index.html"}]}"#,
