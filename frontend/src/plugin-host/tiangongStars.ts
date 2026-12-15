@@ -35,6 +35,7 @@ export const TIANGONG_TARGET_ALIASES: Record<string, string> = {
   'workbench.main': '[data-central-body] > main',
   'workbench.sidebar': '[data-sidebar="sidebar"]',
   'chat.composer': 'main textarea',
+  'chat.composer.container': '[data-chat-composer]',
   'chat.composer.actions': 'button[title="添加图片、音视频或文件"]',
   'session.input-action': 'button[title="添加图片、音视频或文件"]',
   'settings.agent': '[data-settings-agent]',
@@ -63,6 +64,8 @@ declare global {
 
 const interactionLog: InteractionResponseEvent[] = [];
 const interactionListeners = new Set<() => void>();
+const composerBlockers = new Set<string>();
+const composerBlockedListeners = new Set<() => void>();
 
 export function getInteractionLog(): InteractionResponseEvent[] {
   return [...interactionLog];
@@ -71,6 +74,40 @@ export function getInteractionLog(): InteractionResponseEvent[] {
 export function subscribeInteractionLog(listener: () => void): () => void {
   interactionListeners.add(listener);
   return () => interactionListeners.delete(listener);
+}
+
+export function isStarsComposerBlocked(): boolean {
+  return composerBlockers.size > 0;
+}
+
+export function subscribeStarsComposerBlocked(listener: () => void): () => void {
+  composerBlockedListeners.add(listener);
+  return () => composerBlockedListeners.delete(listener);
+}
+
+function notifyComposerBlocked() {
+  for (const listener of composerBlockedListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function setComposerBlocker(mountId: string, blocked: boolean) {
+  const prev = composerBlockers.size > 0;
+  if (blocked) composerBlockers.add(mountId);
+  else composerBlockers.delete(mountId);
+  if ((composerBlockers.size > 0) !== prev) {
+    notifyComposerBlocked();
+  }
+}
+
+function clearAllComposerBlockers() {
+  if (composerBlockers.size === 0) return;
+  composerBlockers.clear();
+  notifyComposerBlocked();
 }
 
 /** 温和向当前可见的聊天输入框插入文本（排除繁星内部兜底输入框，兼容 React 受控 textarea）。 */
@@ -172,14 +209,18 @@ export async function attachTiangongStars(
     engine: host.engine,
     hostState,
     mount(spec, localAnchor) {
-      if (!localAnchor) return contributions.mount(host, spec);
+      const releaseWithCleanup = (release: () => void) => () => {
+        setComposerBlocker(spec.id, false);
+        release();
+      };
+      if (!localAnchor) return releaseWithCleanup(contributions.mount(host, spec));
       localSlots.set(localAnchor, spec.id);
       try {
         const release = contributions.mount(host, spec);
-        return () => {
+        return releaseWithCleanup(() => {
           localSlots.delete(localAnchor);
           release();
-        };
+        });
       } catch (error) {
         localSlots.delete(localAnchor);
         throw error;
@@ -188,6 +229,8 @@ export async function attachTiangongStars(
     dispose() {
       if (disposed) return;
       disposed = true;
+      stopBlockerGuard();
+      clearAllComposerBlockers();
       signal?.removeEventListener('abort', runtime.dispose);
       hostState.dispose();
       host.dispose();
@@ -195,6 +238,22 @@ export async function attachTiangongStars(
       if (window.__TIANGONG_STARS__?.runtime === runtime) delete window.__TIANGONG_STARS__;
     },
   };
+  const stopBlockerGuard = host.engine.subscribe(() => {
+    if (composerBlockers.size === 0) return;
+    if (host.engine.isSafeMode()) {
+      clearAllComposerBlockers();
+      return;
+    }
+    const prev = composerBlockers.size > 0;
+    for (const id of [...composerBlockers]) {
+      if (!host.engine.getMount(id) || host.engine.getFault(id)) {
+        composerBlockers.delete(id);
+      }
+    }
+    if ((composerBlockers.size > 0) !== prev) {
+      notifyComposerBlocked();
+    }
+  });
   try {
     hostState.attach(host.engine);
     registerCommands(runtime, root);
@@ -254,6 +313,20 @@ function registerCommands(runtime: TiangongRuntime, root: HTMLElement) {
     { title: '写入聊天草稿', description: '向当前会话输入框追加文本内容' },
   );
   runtime.engine.commands.registerHost(
+    'host.composer.setBlocked',
+    (args, caller) => {
+      const blocked = Boolean(
+        args && typeof args === 'object' && (args as { blocked?: unknown }).blocked,
+      );
+      if (blocked && (runtime.engine.isSafeMode() || !runtime.engine.getMount(caller.mountId))) {
+        return { blocked: isStarsComposerBlocked() };
+      }
+      setComposerBlocker(caller.mountId, blocked);
+      return { blocked: isStarsComposerBlocked() };
+    },
+    { title: '切换输入区锁定态', description: '交互插件展示时锁定底层输入区并抑制输入覆盖层' },
+  );
+  runtime.engine.commands.registerHost(
     'host.notify',
     (args) => {
       const payload =
@@ -296,4 +369,6 @@ export function resetTiangongStarsRuntimeForTests(): void {
   window.__TIANGONG_STARS__?.runtime.dispose();
   interactionLog.length = 0;
   interactionListeners.clear();
+  clearAllComposerBlockers();
+  composerBlockedListeners.clear();
 }

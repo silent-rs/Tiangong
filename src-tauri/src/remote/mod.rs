@@ -159,36 +159,40 @@ enum ClientMsg {
     },
 }
 
-/// 按插件清单判定对话侧挂载点。
+/// 按插件清单判定对话侧挂载点（含通过繁星统一入口 `global.command` 注册的交互插件）。
 struct ManifestScope;
 
 impl ManifestScope {
-    fn slots_of(plugin_id: &str) -> Vec<(String, String)> {
-        tiangong_plugin_runtime::registry::plugin_manifest(plugin_id)
-            .map(|manifest| {
-                manifest
-                    .ui_contributions()
-                    .into_iter()
-                    .map(|item| (item.id, item.slot))
-                    .collect()
+    fn allowed_contributions(plugin_id: &str) -> Vec<String> {
+        let Some(manifest) = tiangong_plugin_runtime::registry::plugin_manifest(plugin_id) else {
+            return Vec::new();
+        };
+        let is_interaction = manifest
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.interaction);
+        manifest
+            .ui_contributions()
+            .into_iter()
+            .filter(|item| {
+                REMOTE_SLOTS.contains(&item.slot.as_str())
+                    || (item.slot == "global.command" && is_interaction)
             })
-            .unwrap_or_default()
+            .map(|item| item.id)
+            .collect()
     }
 }
 
 impl PluginScope for ManifestScope {
     fn plugin_allowed(&self, plugin_id: &str) -> bool {
-        !plugin_id.is_empty()
-            && Self::slots_of(plugin_id)
-                .iter()
-                .any(|(_, slot)| REMOTE_SLOTS.contains(&slot.as_str()))
+        !plugin_id.is_empty() && !Self::allowed_contributions(plugin_id).is_empty()
     }
 
     fn contribution_allowed(&self, plugin_id: &str, contribution_id: &str) -> bool {
         !plugin_id.is_empty()
-            && Self::slots_of(plugin_id)
+            && Self::allowed_contributions(plugin_id)
                 .iter()
-                .any(|(id, slot)| id == contribution_id && REMOTE_SLOTS.contains(&slot.as_str()))
+                .any(|id| id == contribution_id)
     }
 }
 
@@ -700,6 +704,7 @@ impl RemoteService {
                 let service = self.clone();
                 tauri::async_runtime::spawn(async move {
                     let slim = matches!(cmd.as_str(), "load_session" | "load_session_messages");
+                    let filter_contributions = cmd == "list_slot_contributions";
                     let started = std::time::Instant::now();
                     let result = invoke_via_ipc(&app, cmd.clone(), args).await;
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -721,6 +726,9 @@ impl RemoteService {
                         Ok(mut value) => {
                             if slim {
                                 strip_reasoning_signatures(&mut value);
+                            }
+                            if filter_contributions {
+                                policy::filter_slot_contributions(&mut value, &ManifestScope);
                             }
                             result_frame(id, value, gzip)
                         }

@@ -128,7 +128,11 @@ pub fn decide(command: &str, args: &Value, scope: &dyn PluginScope) -> Decision 
         // 退订不下发：桌面端界面共用同一订阅表，避免手机端退订影响桌面端。
         "bridge_unsubscribe" => Decision::Stub(Value::Null),
         "list_slot_contributions" => {
-            if REMOTE_SLOTS.contains(&str_arg(args, "slot")) {
+            let slot = str_arg(args, "slot");
+            // global.command 承载纯繁星全局入口（含交互插件）：放行查询并在返回前
+            // 按 PluginScope 过滤，只向远程暴露具备对话/交互能力的贡献，桌面专属插件
+            // （如截屏输入、自定义指令）绝不下发到手机端。
+            if REMOTE_SLOTS.contains(&slot) || slot == "global.command" {
                 Decision::Allow
             } else {
                 Decision::Stub(json!([]))
@@ -165,6 +169,19 @@ pub fn decide(command: &str, args: &Value, scope: &dyn PluginScope) -> Decision 
         _ if ALLOWED.contains(&command) => Decision::Allow,
         _ => Decision::Deny(DENIED),
     }
+}
+
+/// 过滤 `list_slot_contributions` 返回项：只保留远程允许的贡献（防止
+/// `global.command` 下的桌面专属繁星插件暴露给手机端）。
+pub fn filter_slot_contributions(value: &mut Value, scope: &dyn PluginScope) {
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    items.retain(|item| {
+        let plugin_id = str_arg(item, "plugin_id");
+        let contribution_id = str_arg(item, "contribution_id");
+        scope.contribution_allowed(plugin_id, contribution_id)
+    });
 }
 
 /// 宿主事件是否转发给手机端；插件桥接事件只转发对话侧插件。
@@ -272,6 +289,24 @@ mod tests {
                 &Scope
             ),
             Decision::Allow
+        );
+        assert_eq!(
+            decide(
+                "list_slot_contributions",
+                &json!({ "slot": "global.command" }),
+                &Scope
+            ),
+            Decision::Allow
+        );
+        let mut contributions = json!([
+            { "plugin_id": "interaction", "contribution_id": "interaction" },
+            { "plugin_id": "screenshot-input", "contribution_id": "screenshot-input" },
+            { "plugin_id": "prompt", "contribution_id": "prompt-settings" },
+        ]);
+        filter_slot_contributions(&mut contributions, &Scope);
+        assert_eq!(
+            contributions,
+            json!([{ "plugin_id": "interaction", "contribution_id": "interaction" }])
         );
         let entry = json!({ "pluginId": "interaction", "contributionId": "interaction" });
         assert_eq!(decide("plugin_open_entry", &entry, &Scope), Decision::Allow);

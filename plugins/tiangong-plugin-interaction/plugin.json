@@ -1,33 +1,33 @@
 {
   "schema_version": 2,
   "id": "interaction",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "entrypoints": [
     "desktop"
   ],
   "permissions": [
-    "tool.provide"
+    "tool.provide",
+    "session.meta"
   ],
   "capabilities": {
     "tools": true,
     "prompt": true,
     "interaction": true,
     "events": [
-      "tool.*"
+      "tool.*",
+      "state.session.*"
     ]
   },
   "ui": {
     "sandbox": "shadow",
     "contributions": [
       {
-        "slot": "session.interaction",
+        "slot": "global.command",
         "id": "interaction",
         "title": "交互处理器",
         "description": "默认交互处理器：审批、确认、选择、输入与表单",
         "entry": "dist/index.html",
-        "context": [
-          "session"
-        ]
+        "context": []
       }
     ]
   },
