@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="stars-ui" content="1">
   <title>MCP 管理</title>
   <style>:root {
   color-scheme: light;
@@ -133,6 +134,10 @@ button svg {
   stroke-width: 2;
 }
 
+.spinning {
+  animation: spin 0.8s linear infinite;
+}
+
 .primary-button,
 .secondary-button,
 .danger-button,
@@ -161,8 +166,8 @@ button svg {
   color: hsl(0 0% 100%);
 }
 
-.secondary-button:hover,
-.icon-button:hover {
+.secondary-button:hover:not(:disabled),
+.icon-button:hover:not(:disabled) {
   background: var(--surface-subtle);
 }
 
@@ -171,7 +176,7 @@ button svg {
   padding: 0;
 }
 
-.icon-button.danger:hover {
+.icon-button.danger:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
   background: color-mix(in srgb, var(--danger) 10%, var(--surface));
   color: var(--danger);
@@ -334,6 +339,7 @@ main {
   width: 36px;
   height: 20px;
   flex: 0 0 auto;
+  cursor: pointer;
 }
 
 .switch input {
@@ -371,6 +377,11 @@ main {
 .switch input:checked + span::after {
   transform: translateX(16px);
   background: var(--primary-foreground);
+}
+
+.switch input:disabled + span {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .empty-state,
@@ -454,7 +465,7 @@ main {
 
 .confirm-body {
   display: grid;
-  gap: 20px;
+  gap: 16px;
   padding: 16px;
 }
 
@@ -547,6 +558,10 @@ textarea:focus {
   border-left-color: var(--danger);
 }
 
+.toast.warning {
+  border-left-color: var(--warning);
+}
+
 @media (max-width: 840px) {
   .server-row {
     grid-template-columns: minmax(150px, 1fr) minmax(180px, 1.3fr) auto;
@@ -600,7 +615,7 @@ textarea:focus {
       </div>
       <div class="header-actions">
         <button id="refresh-button" class="secondary-button" type="button">
-          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 4v4h-4"/></svg>
+          <svg id="refresh-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 4v4h-4"/></svg>
           刷新
         </button>
         <button id="add-button" class="primary-button" type="button">
@@ -625,7 +640,7 @@ textarea:focus {
             <p>启用后的服务器会在新一轮对话中提供工具。</p>
           </div>
         </div>
-        <div id="server-list" class="server-list"></div>
+        <div id="server-list" class="server-list hidden"></div>
         <div id="empty-state" class="empty-state hidden">
           <strong>暂无 MCP 服务器</strong>
           <span>添加一个本地命令或远程端点。</span>
@@ -689,7 +704,7 @@ textarea:focus {
           <label class="field">
             <span>自定义 Headers</span>
             <textarea id="server-headers" rows="4" placeholder="X-API-Key=...&#10;X-Client=tiangong"></textarea>
-            <small>每行一项，格式为 KEY=VALUE。</small>
+            <small>每行一项，格式为 KEY=VALUE 或 KEY: VALUE。</small>
           </label>
         </div>
 
@@ -702,7 +717,8 @@ textarea:focus {
     </div>
   </div>
 
-  <div id="remove-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="remove-modal-title">
+  <!-- 删除确认框（繁星沙箱 iframe 不含 allow-modals，window.confirm 会被浏览器静默拦截） -->
+  <div id="remove-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="remove-modal-title" aria-describedby="remove-message">
     <div class="modal-panel confirm-panel">
       <div class="modal-heading">
         <h2 id="remove-modal-title">删除 MCP 服务器</h2>
@@ -712,6 +728,7 @@ textarea:focus {
       </div>
       <div class="confirm-body">
         <p id="remove-message"></p>
+        <p id="remove-error" class="form-error hidden" role="alert"></p>
         <div class="modal-actions">
           <button id="remove-cancel" class="secondary-button" type="button">取消</button>
           <button id="remove-confirm" class="danger-button" type="button">删除</button>
@@ -724,23 +741,35 @@ textarea:focus {
   <script>(() => {
   'use strict';
 
-  const HOST_TIMEOUT_MS = 60000;
+  // MCP 设置页脚本（繁星 Stars iframe 沙箱）：
+  // 主题与 --host-* 变量由繁星探针自动同步，所有 sidecar 请求走 window.stars.call，
+  // 关键操作结果通过宿主命令 host.notify 触发天工原生 Toast 提醒。
+
+  // 与 sidecar request_timeout_ms（60s）对齐并预留 IPC 余量。
+  const SIDECAR_TIMEOUT_MS = 65000;
+  const lifecycleController = new AbortController();
+  const { signal } = lifecycleController;
+
   const state = {
     servers: [],
     health: new Map(),
     editingName: null,
     removingName: null,
     loading: true,
+    initialLoaded: false,
+    refreshing: false,
+    saving: false,
+    removing: false,
   };
 
-  let requestSequence = 0;
-  let hostChannel = null;
-  let hostReadyResolve;
+  const probingNames = new Set();
+  const togglingNames = new Set();
+  const toastTimers = new Set();
+
+  let disposed = false;
+  let loadGeneration = 0;
   let lastModalFocus = null;
   let lastRemoveFocus = null;
-  const hostReady = new Promise((resolve) => {
-    hostReadyResolve = resolve;
-  });
 
   const byId = (id) => document.getElementById(id);
 
@@ -754,116 +783,82 @@ textarea:focus {
   }
 
   function errorText(error) {
-    return error instanceof Error ? error.message : String(error);
+    return error instanceof Error ? error.message : String(error || '未知错误');
   }
 
-  function applyHostContext(context) {
-    if (hostChannel && context.channel !== hostChannel) return;
-    hostChannel = context.channel;
-    const root = document.documentElement;
-    root.dataset.theme = context.theme === 'dark' ? 'dark' : 'light';
-    Object.entries(context.tokens || {}).forEach(([name, value]) => {
-      if (typeof value === 'string' && value) {
-        root.style.setProperty(`--host-${name}`, value);
-      }
-    });
-    if (typeof context.fontFamily === 'string' && context.fontFamily) {
-      root.style.setProperty('--host-font-family', context.fontFamily);
+  // ── 繁星桥接 ──
+
+  function getStarsBridge() {
+    if (!window.stars || typeof window.stars.call !== 'function') {
+      throw new Error('未检测到繁星（Stars）桥接环境');
     }
-    hostReadyResolve?.();
-    hostReadyResolve = null;
+    return window.stars;
   }
 
-  window.addEventListener('message', (event) => {
-    if (event.source !== window.parent || !event.data) return;
-    if (event.data.type === 'tiangong_host_context' && typeof event.data.channel === 'string') {
-      applyHostContext(event.data);
-    }
-  });
-  window.parent.postMessage({ type: 'plugin_host_ready' }, '*');
-
-  async function callHost(method, payload = {}) {
-    if (!hostChannel) await hostReady;
-    return new Promise((resolve, reject) => {
-      const id = `mcp-${Date.now()}-${++requestSequence}`;
-      const channel = hostChannel;
-      const timeout = window.setTimeout(() => {
-        window.removeEventListener('message', handler);
-        reject(new Error('插件请求超时'));
-      }, HOST_TIMEOUT_MS);
-      const handler = (event) => {
-        if (
-          event.source !== window.parent
-          || !event.data
-          || event.data.id !== id
-          || event.data.channel !== channel
-        ) return;
-        window.clearTimeout(timeout);
-        window.removeEventListener('message', handler);
-        if (event.data.error) {
-          reject(new Error(String(event.data.error)));
-        } else {
-          resolve(event.data.result ?? '');
-        }
-      };
-      window.addEventListener('message', handler);
-      window.parent.postMessage({
-        type: 'plugin_call',
-        channel,
-        id,
-        // 页面 method（如 server.list）对应 sidecar 操作 mcp.server.list
-        //（原 WASM handle_view_message 的映射：页面短名 → mcp.* 操作）。
-        method: `sidecar.mcp.${method}`,
-        payload: JSON.stringify(payload),
-      }, '*');
+  function callMcp(method, payload = {}) {
+    // 页面 method（如 server.list）对应 sidecar 操作 mcp.server.list。
+    return getStarsBridge().call(`sidecar.mcp.${method}`, payload, {
+      timeoutMs: SIDECAR_TIMEOUT_MS,
     });
   }
 
-  async function callJson(method, payload = {}) {
-    const raw = await callHost(method, payload);
-    return raw ? JSON.parse(raw) : {};
-  }
-
-  function showToast(message, type = 'success') {
+  function showToast(title, type = 'success', detail = '') {
+    if (disposed) return;
+    const notifyType = type === 'error'
+      ? 'error'
+      : type === 'warning'
+        ? 'warning'
+        : type === 'info'
+          ? 'info'
+          : 'success';
+    if (window.stars && typeof window.stars.execute === 'function') {
+      const args = detail
+        ? { type: notifyType, title, message: detail }
+        : { type: notifyType, title };
+      void window.stars.execute('host.notify', args).catch(() => {});
+      return;
+    }
     const toast = document.createElement('div');
-    toast.className = `toast ${type === 'error' ? 'error' : ''}`;
-    toast.textContent = message;
+    toast.className = `toast ${notifyType === 'error' ? 'error' : notifyType === 'warning' ? 'warning' : ''}`;
+    toast.textContent = detail ? `${title}：${detail}` : title;
     byId('toast-region').appendChild(toast);
-    window.setTimeout(() => toast.remove(), 3600);
+    const timer = window.setTimeout(() => {
+      toastTimers.delete(timer);
+      toast.remove();
+    }, 3600);
+    toastTimers.add(timer);
+  }
+
+  function clearToastTimers() {
+    for (const timer of toastTimers) {
+      window.clearTimeout(timer);
+    }
+    toastTimers.clear();
   }
 
   function setRuntimeStatus(text, isError = false) {
+    if (disposed) return;
     const target = byId('runtime-status');
     target.textContent = text;
     target.classList.toggle('error', isError);
   }
 
-  function setHostMask(visible, color) {
-    if (!hostChannel) return;
-    window.parent.postMessage({
-      type: 'plugin_host_mask',
-      channel: hostChannel,
-      visible,
-      ...(color ? { color } : {}),
-    }, '*');
-  }
-
-  function syncHostMask() {
-    const modal = [byId('server-modal'), byId('remove-modal')]
-      .find((element) => !element.classList.contains('hidden'));
-    if (!modal) {
-      setHostMask(false);
-      return;
-    }
-    setHostMask(true, window.getComputedStyle(modal).backgroundColor);
+  function syncRefreshButton() {
+    if (disposed) return;
+    const busy = state.loading || state.refreshing;
+    byId('refresh-button').disabled = busy;
+    byId('refresh-icon').classList.toggle('spinning', state.refreshing);
   }
 
   function setLoading(loading) {
     state.loading = loading;
+    if (disposed) return;
     byId('loading-state').classList.toggle('hidden', !loading);
-    byId('server-list').classList.toggle('hidden', loading);
-    byId('empty-state').classList.add('hidden');
-    byId('refresh-button').disabled = loading;
+    if (loading) {
+      byId('server-list').classList.add('hidden');
+      byId('empty-state').classList.add('hidden');
+    }
+    syncRefreshButton();
   }
 
   function resolvedTransport(server) {
@@ -881,6 +876,7 @@ textarea:focus {
   }
 
   function refreshStats() {
+    if (disposed) return;
     const enabled = state.servers.filter((server) => server.enabled).length;
     const healthy = state.servers.filter((server) => {
       const health = state.health.get(server.name);
@@ -896,8 +892,8 @@ textarea:focus {
     byId('stat-tools').textContent = String(tools);
   }
 
-  function refreshIcon() {
-    return '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 4v4h-4"/></svg>';
+  function refreshIcon(spinning = false) {
+    return `<svg class="${spinning ? 'spinning' : ''}" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 4v4h-4"/></svg>`;
   }
 
   function editIcon() {
@@ -912,6 +908,9 @@ textarea:focus {
     if (!server.enabled) {
       return '<span class="status-dot disabled"></span><div><strong>已停用</strong><small>不会提供工具</small></div>';
     }
+    if (probingNames.has(server.name)) {
+      return '<span class="status-dot"></span><div><strong>探测中</strong><small>正在检查连接状态</small></div>';
+    }
     const health = state.health.get(server.name);
     if (!health) {
       return '<span class="status-dot"></span><div><strong>等待探测</strong><small>尚无连接结果</small></div>';
@@ -924,15 +923,19 @@ textarea:focus {
   }
 
   function renderServers() {
+    if (disposed) return;
     refreshStats();
     const list = byId('server-list');
     const empty = byId('empty-state');
+    byId('loading-state').classList.add('hidden');
     if (state.servers.length === 0) {
       list.innerHTML = '';
+      list.classList.add('hidden');
       empty.classList.remove('hidden');
       return;
     }
     empty.classList.add('hidden');
+    list.classList.remove('hidden');
     list.innerHTML = state.servers.map((server) => {
       const name = escapeHtml(server.name);
       const transport = resolvedTransport(server);
@@ -940,8 +943,10 @@ textarea:focus {
       const detail = transport === 'http'
         ? [server.auth_header ? '已设置认证' : '', authCount ? `${authCount} 个 Header` : ''].filter(Boolean).join(' · ')
         : `${(server.env && Object.keys(server.env).length) || 0} 个环境变量`;
+      const isProbing = probingNames.has(server.name);
+      const isToggling = togglingNames.has(server.name);
       return `
-        <article class="server-row ${server.enabled ? '' : 'disabled'}">
+        <article class="server-row ${server.enabled ? '' : 'disabled'}" data-server-name="${name}">
           <div class="server-name">
             <strong>${name}</strong>
             <div class="badges">
@@ -955,74 +960,98 @@ textarea:focus {
           </div>
           <div class="health-copy">${healthMarkup(server)}</div>
           <div class="row-actions">
-            ${server.enabled ? `<button class="icon-button" type="button" data-action="probe" data-name="${name}" title="重新探测" aria-label="重新探测 ${name}">${refreshIcon()}</button>` : ''}
+            ${server.enabled ? `<button class="icon-button" type="button" data-action="probe" data-name="${name}" title="重新探测" aria-label="重新探测 ${name}" ${isProbing ? 'disabled' : ''}>${refreshIcon(isProbing)}</button>` : ''}
             <button class="icon-button" type="button" data-action="edit" data-name="${name}" title="编辑" aria-label="编辑 ${name}">${editIcon()}</button>
             <label class="switch" title="${server.enabled ? '停用' : '启用'} ${name}">
-              <input type="checkbox" data-action="toggle" data-name="${name}" ${server.enabled ? 'checked' : ''}>
+              <input type="checkbox" data-action="toggle" data-name="${name}" aria-label="${server.enabled ? '停用' : '启用'} ${name}" ${server.enabled ? 'checked' : ''} ${isToggling ? 'disabled' : ''}>
               <span></span>
             </label>
             <button class="icon-button danger" type="button" data-action="remove" data-name="${name}" title="删除" aria-label="删除 ${name}">${trashIcon()}</button>
           </div>
         </article>`;
     }).join('');
-
-    list.querySelectorAll('button[data-action]').forEach((button) => {
-      button.addEventListener('click', () => handleRowAction(button.dataset.action, button.dataset.name));
-    });
-    list.querySelectorAll('input[data-action="toggle"]').forEach((input) => {
-      input.addEventListener('change', () => toggleServer(input.dataset.name, input.checked, input));
-    });
   }
 
   async function loadData(options = {}) {
-    const showLoading = options.showLoading !== false;
+    if (disposed) return false;
+    const gen = ++loadGeneration;
+    const showLoading = options.showLoading ?? !state.initialLoaded;
     if (showLoading) setLoading(true);
     try {
       const [listResponse, healthResponse] = await Promise.all([
-        callJson('server.list'),
-        callJson('server.health'),
+        callMcp('server.list'),
+        callMcp('server.health'),
       ]);
-      state.servers = Array.isArray(listResponse.servers) ? listResponse.servers : [];
+      if (disposed || gen !== loadGeneration) return false;
+      const listData = listResponse && typeof listResponse === 'object' ? listResponse : {};
+      const healthData = healthResponse && typeof healthResponse === 'object' ? healthResponse : {};
+      state.servers = Array.isArray(listData.servers) ? listData.servers : [];
       state.health = new Map(
-        (Array.isArray(healthResponse.statuses) ? healthResponse.statuses : [])
+        (Array.isArray(healthData.statuses) ? healthData.statuses : [])
           .map((health) => [health.name, health]),
       );
+      state.initialLoaded = true;
       setRuntimeStatus('已连接');
       renderServers();
+      return true;
     } catch (error) {
+      if (disposed || gen !== loadGeneration) return false;
+      state.initialLoaded = true;
       setRuntimeStatus('连接失败', true);
-      showToast(errorText(error), 'error');
-      if (state.servers.length === 0) byId('empty-state').classList.remove('hidden');
+      showToast('加载 MCP 配置失败', 'error', errorText(error));
+      renderServers();
+      return false;
     } finally {
-      setLoading(false);
+      if (!disposed && gen === loadGeneration) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleRefresh() {
-    byId('refresh-button').disabled = true;
+    if (disposed || state.refreshing) return;
+    state.refreshing = true;
+    syncRefreshButton();
     setRuntimeStatus('正在刷新');
     try {
       const enabledServers = state.servers.filter((server) => server.enabled);
-      await Promise.allSettled(
-        enabledServers.map((server) => callHost('server.probe', { name: server.name })),
+      const probeResults = await Promise.allSettled(
+        enabledServers.map((server) => callMcp('server.probe', { name: server.name })),
       );
-      await loadData({ showLoading: false });
-      showToast('MCP 状态已刷新');
+      if (disposed) return;
+      const loaded = await loadData({ showLoading: false });
+      if (disposed || !loaded) return;
+      const anyProbeRejected = probeResults.some((result) => result.status === 'rejected');
+      const unhealthyCount = state.servers.filter((server) => {
+        if (!server.enabled) return false;
+        const health = state.health.get(server.name);
+        return health && !health.healthy;
+      }).length;
+      if (anyProbeRejected || unhealthyCount > 0) {
+        showToast(
+          'MCP 状态已刷新',
+          'warning',
+          unhealthyCount > 0 ? `${unhealthyCount} 个启用服务器连接异常` : '部分服务器探测失败',
+        );
+      } else {
+        showToast('MCP 状态已刷新', 'success');
+      }
     } finally {
-      byId('refresh-button').disabled = false;
+      state.refreshing = false;
+      syncRefreshButton();
     }
   }
 
-  async function handleRowAction(action, name) {
-    if (!name) return;
+  async function handleRowAction(action, name, triggerElement) {
+    if (disposed || !name) return;
     const server = state.servers.find((item) => item.name === name);
     if (!server) return;
     if (action === 'edit') {
-      openModal(server);
+      openModal(server, triggerElement);
       return;
     }
     if (action === 'remove') {
-      openRemoveModal(server);
+      openRemoveModal(server, triggerElement);
       return;
     }
     if (action === 'probe') {
@@ -1031,64 +1060,131 @@ textarea:focus {
   }
 
   async function probeServer(server) {
-    setRuntimeStatus(`正在探测 ${server.name}`);
+    if (disposed || !server?.name || probingNames.has(server.name)) return;
+    const name = server.name;
+    probingNames.add(name);
+    renderServers();
+    setRuntimeStatus(`正在探测 ${name}`);
     try {
-      await callHost('server.probe', { name: server.name });
-      await loadData({ showLoading: false });
+      await callMcp('server.probe', { name });
+      if (disposed) return;
+      probingNames.delete(name);
+      const loaded = await loadData({ showLoading: false });
+      if (disposed || !loaded) return;
+      const health = state.health.get(name);
+      if (health?.healthy) {
+        showToast(`${name} 连接正常`, 'success', `${Number(health.tool_count || 0)} 个可用工具`);
+      } else if (health && !health.healthy) {
+        showToast(`${name} 连接失败`, 'error', health.last_error || '无法连接服务器');
+      } else {
+        showToast(`已触发探测 ${name}`, 'info');
+      }
     } catch (error) {
+      if (disposed) return;
+      probingNames.delete(name);
       setRuntimeStatus('探测失败', true);
-      showToast(errorText(error), 'error');
+      showToast(`探测 ${name} 失败`, 'error', errorText(error));
       await loadData({ showLoading: false });
+    } finally {
+      if (probingNames.delete(name) && !disposed) {
+        renderServers();
+      }
     }
   }
 
   async function toggleServer(name, enabled, input) {
+    if (disposed || !name || togglingNames.has(name)) return;
+    togglingNames.add(name);
     input.disabled = true;
     try {
-      const response = await callJson('server.set_enabled', { name, enabled });
-      showToast(response.message || `服务器已${enabled ? '启用' : '停用'}`);
+      const response = await callMcp('server.set_enabled', { name, enabled });
+      if (disposed) return;
+      const msg = response && typeof response === 'object' && response.message
+        ? response.message
+        : `服务器已${enabled ? '启用' : '停用'}`;
+      showToast(msg, 'success');
+      togglingNames.delete(name);
       await loadData({ showLoading: false });
     } catch (error) {
+      if (disposed) return;
+      togglingNames.delete(name);
       input.checked = !enabled;
-      showToast(errorText(error), 'error');
+      showToast(`切换 ${name} 状态失败`, 'error', errorText(error));
     } finally {
-      input.disabled = false;
+      togglingNames.delete(name);
+      if (!disposed) {
+        for (const toggle of byId('server-list').querySelectorAll('input[data-action="toggle"]')) {
+          if (toggle.dataset.name === name) toggle.disabled = false;
+        }
+      }
     }
   }
 
-  function openRemoveModal(server) {
-    state.removingName = server.name;
-    byId('remove-message').textContent = `确定删除 MCP 服务器“${server.name}”吗？`;
-    lastRemoveFocus = document.activeElement;
-    byId('remove-modal').classList.remove('hidden');
-    syncHostMask();
-    window.setTimeout(() => byId('remove-cancel').focus(), 0);
+  // ── 删除确认框 ──
+
+  function setRemoveModalBusy(busy) {
+    state.removing = busy;
+    byId('remove-confirm').disabled = busy;
+    byId('remove-cancel').disabled = busy;
+    byId('remove-modal-close').disabled = busy;
+    byId('remove-confirm').textContent = busy ? '删除中...' : '删除';
   }
 
-  function closeRemoveModal() {
+  function openRemoveModal(server, triggerElement = null) {
+    if (disposed || state.removing) return;
+    state.removingName = server.name;
+    byId('remove-message').textContent = `确定删除 MCP 服务器“${server.name}”吗？`;
+    const removeError = byId('remove-error');
+    removeError.textContent = '';
+    removeError.classList.add('hidden');
+    setRemoveModalBusy(false);
+    lastRemoveFocus = triggerElement || document.activeElement;
+    byId('remove-modal').classList.remove('hidden');
+    byId('remove-cancel').focus();
+  }
+
+  function closeRemoveModal({ restoreFocus = true } = {}) {
+    if (state.removing) return;
     byId('remove-modal').classList.add('hidden');
-    syncHostMask();
     state.removingName = null;
-    lastRemoveFocus?.focus?.();
+    const removeError = byId('remove-error');
+    removeError.textContent = '';
+    removeError.classList.add('hidden');
+    const target = lastRemoveFocus;
     lastRemoveFocus = null;
+    if (restoreFocus && !disposed && target && target.isConnected) {
+      target.focus?.();
+    }
   }
 
   async function confirmRemoveServer() {
+    if (disposed || state.removing || !state.removingName) return;
     const name = state.removingName;
-    if (!name) return;
-    const confirmButton = byId('remove-confirm');
-    confirmButton.disabled = true;
+    const removeError = byId('remove-error');
+    removeError.textContent = '';
+    removeError.classList.add('hidden');
+    setRemoveModalBusy(true);
     try {
-      const response = await callJson('server.remove', { name });
-      closeRemoveModal();
-      showToast(response.message || '服务器已删除');
+      const response = await callMcp('server.remove', { name });
+      if (disposed) return;
+      setRemoveModalBusy(false);
+      closeRemoveModal({ restoreFocus: false });
+      const msg = response && typeof response === 'object' && response.message
+        ? response.message
+        : `服务器已删除：${name}`;
+      showToast(msg, 'success');
       await loadData({ showLoading: false });
     } catch (error) {
-      showToast(errorText(error), 'error');
-    } finally {
-      confirmButton.disabled = false;
+      if (disposed) return;
+      const errMsg = errorText(error);
+      setRemoveModalBusy(false);
+      removeError.textContent = `删除失败：${errMsg}`;
+      removeError.classList.remove('hidden');
+      showToast(`删除 ${name} 失败`, 'error', errMsg);
     }
   }
+
+  // ── 服务器表单模态框 ──
 
   function formatKeyValue(values) {
     return Object.entries(values || {})
@@ -1096,12 +1192,17 @@ textarea:focus {
       .join('\n');
   }
 
-  function parseKeyValue(value, label) {
+  function parseKeyValue(value, label, { allowColon = false } = {}) {
     const entries = [];
-    for (const rawLine of value.split(/[,\n]/)) {
+    for (const rawLine of String(value || '').split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line) continue;
-      const separator = line.includes('=') ? line.indexOf('=') : line.indexOf(':');
+      const eqIndex = line.indexOf('=');
+      const colonIndex = allowColon ? line.indexOf(':') : -1;
+      let separator = eqIndex;
+      if (allowColon && colonIndex > 0 && (eqIndex <= 0 || colonIndex < eqIndex)) {
+        separator = colonIndex;
+      }
       if (separator <= 0) throw new Error(`${label}格式错误：${line}`);
       const key = line.slice(0, separator).trim();
       const itemValue = line.slice(separator + 1).trim();
@@ -1117,15 +1218,25 @@ textarea:focus {
     byId('http-fields').classList.toggle('hidden', isStdio);
   }
 
+  function setServerModalBusy(busy) {
+    state.saving = busy;
+    byId('save-button').disabled = busy;
+    byId('cancel-button').disabled = busy;
+    byId('modal-close').disabled = busy;
+    byId('save-button').textContent = busy ? '保存中...' : '保存';
+  }
+
   function resetForm() {
     byId('server-form').reset();
     byId('server-transport').value = 'stdio';
     byId('server-name').disabled = false;
     byId('form-error').textContent = '';
+    setServerModalBusy(false);
     setTransportFields();
   }
 
-  function openModal(server = null) {
+  function openModal(server = null, triggerElement = null) {
+    if (disposed || state.saving) return;
     resetForm();
     state.editingName = server?.name || null;
     byId('modal-title').textContent = server ? `编辑 MCP 服务器：${server.name}` : '添加 MCP 服务器';
@@ -1141,19 +1252,21 @@ textarea:focus {
       byId('server-headers').value = formatKeyValue(server.headers);
       setTransportFields();
     }
-    lastModalFocus = document.activeElement;
+    lastModalFocus = triggerElement || document.activeElement;
     byId('server-modal').classList.remove('hidden');
-    syncHostMask();
-    window.setTimeout(() => byId(server ? 'server-transport' : 'server-name').focus(), 0);
+    byId(server ? 'server-transport' : 'server-name').focus();
   }
 
-  function closeModal() {
+  function closeModal({ restoreFocus = true } = {}) {
+    if (state.saving) return;
     byId('server-modal').classList.add('hidden');
-    syncHostMask();
     state.editingName = null;
     byId('form-error').textContent = '';
-    lastModalFocus?.focus?.();
+    const target = lastModalFocus;
     lastModalFocus = null;
+    if (restoreFocus && !disposed && target && target.isConnected) {
+      target.focus?.();
+    }
   }
 
   function buildServerRequest() {
@@ -1178,59 +1291,99 @@ textarea:focus {
         transport,
         endpoint: isStdio ? null : endpoint,
         auth_header: isStdio ? null : (byId('server-auth-header').value.trim() || null),
-        headers: isStdio ? [] : parseKeyValue(byId('server-headers').value, 'Header'),
-        env: isStdio ? parseKeyValue(byId('server-env').value, '环境变量') : [],
+        headers: isStdio ? [] : parseKeyValue(byId('server-headers').value, 'Header', { allowColon: true }),
+        env: isStdio ? parseKeyValue(byId('server-env').value, '环境变量', { allowColon: false }) : [],
       },
     };
   }
 
   async function saveServer(event) {
     event.preventDefault();
-    const saveButton = byId('save-button');
+    if (disposed || state.saving) return;
     const formError = byId('form-error');
     formError.textContent = '';
-    saveButton.disabled = true;
+    let request;
     try {
-      const request = buildServerRequest();
-      const editingName = state.editingName;
-      const response = editingName
-        ? await callJson('server.update', { ...request, name: editingName })
-        : await callJson('server.register', request);
-      closeModal();
-      showToast(response.message || `服务器已${editingName ? '更新' : '添加'}`);
-      await loadData({ showLoading: false });
+      request = buildServerRequest();
     } catch (error) {
       formError.textContent = errorText(error);
-    } finally {
-      saveButton.disabled = false;
+      return;
+    }
+
+    const editingName = state.editingName;
+    setServerModalBusy(true);
+    try {
+      const response = editingName
+        ? await callMcp('server.update', { ...request, name: editingName })
+        : await callMcp('server.register', request);
+      if (disposed) return;
+      setServerModalBusy(false);
+      closeModal({ restoreFocus: false });
+      const msg = response && typeof response === 'object' && response.message
+        ? response.message
+        : `服务器已${editingName ? '更新' : '添加'}`;
+      showToast(msg, 'success');
+      await loadData({ showLoading: false });
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorText(error);
+      setServerModalBusy(false);
+      formError.textContent = errMsg;
+      showToast(`保存 ${editingName || request.name} 失败`, 'error', errMsg);
     }
   }
 
-  byId('refresh-button').addEventListener('click', handleRefresh);
-  byId('add-button').addEventListener('click', () => openModal());
-  byId('modal-close').addEventListener('click', closeModal);
-  byId('cancel-button').addEventListener('click', closeModal);
-  byId('remove-modal-close').addEventListener('click', closeRemoveModal);
-  byId('remove-cancel').addEventListener('click', closeRemoveModal);
-  byId('remove-confirm').addEventListener('click', confirmRemoveServer);
-  byId('server-transport').addEventListener('change', setTransportFields);
-  byId('server-form').addEventListener('submit', saveServer);
+  // ── 事件绑定与卸载清理 ──
+
+  byId('server-list').addEventListener('click', (event) => {
+    const button = event.target instanceof Element
+      ? event.target.closest('button[data-action]')
+      : null;
+    if (!button) return;
+    void handleRowAction(button.dataset.action, button.dataset.name, button);
+  }, { signal });
+
+  byId('server-list').addEventListener('change', (event) => {
+    const input = event.target instanceof HTMLInputElement
+      ? event.target.closest('input[data-action="toggle"]')
+      : null;
+    if (!input) return;
+    void toggleServer(input.dataset.name, input.checked, input);
+  }, { signal });
+
+  byId('refresh-button').addEventListener('click', () => void handleRefresh(), { signal });
+  byId('add-button').addEventListener('click', (event) => openModal(null, event.currentTarget), { signal });
+  byId('modal-close').addEventListener('click', () => closeModal(), { signal });
+  byId('cancel-button').addEventListener('click', () => closeModal(), { signal });
+  byId('remove-modal-close').addEventListener('click', () => closeRemoveModal(), { signal });
+  byId('remove-cancel').addEventListener('click', () => closeRemoveModal(), { signal });
+  byId('remove-confirm').addEventListener('click', () => void confirmRemoveServer(), { signal });
+  byId('server-transport').addEventListener('change', setTransportFields, { signal });
+  byId('server-form').addEventListener('submit', (event) => void saveServer(event), { signal });
   byId('server-modal').addEventListener('click', (event) => {
     if (event.target === byId('server-modal')) closeModal();
-  });
+  }, { signal });
   byId('remove-modal').addEventListener('click', (event) => {
     if (event.target === byId('remove-modal')) closeRemoveModal();
-  });
+  }, { signal });
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (!byId('server-modal').classList.contains('hidden')) {
+      event.preventDefault();
       closeModal();
     } else if (!byId('remove-modal').classList.contains('hidden')) {
+      event.preventDefault();
       closeRemoveModal();
     }
-  });
+  }, { signal });
 
-  loadData();
+  window.addEventListener('pagehide', () => {
+    disposed = true;
+    clearToastTimers();
+    lifecycleController.abort();
+  }, { once: true });
+
+  void loadData();
 })();
 </script>
 </body>
