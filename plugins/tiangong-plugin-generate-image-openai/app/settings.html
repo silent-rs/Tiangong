@@ -3,19 +3,24 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="stars-ui" content="1" />
   <title>OpenAI 生图</title>
   <style>
-    /* OpenAI 生图设置页（原 WASM 设置页迁静态贡献，样式沿用 host token 体系）。 */
+    /* OpenAI 生图设置页（繁星 Stars iframe 沙箱，沿用 host token 体系）。 */
     :root {
       color-scheme: light;
       --bg: hsl(var(--host-background, 210 20% 98%));
       --surface: hsl(var(--host-card, 0 0% 100%));
+      --surface-subtle: hsl(var(--host-muted, 210 20% 96%));
       --text: hsl(var(--host-foreground, 222 47% 11%));
       --muted: hsl(var(--host-muted-foreground, 215 16% 47%));
       --border: hsl(var(--host-border, 214 18% 88%));
       --primary: hsl(var(--host-primary, 222 47% 11%));
       --primary-foreground: hsl(var(--host-primary-foreground, 210 40% 98%));
+      --primary-hover: color-mix(in srgb, var(--primary) 88%, var(--text));
       --accent: hsl(var(--host-accent, 210 40% 96%));
+      --success: hsl(var(--host-status-success, 142 71% 45%));
+      --danger: hsl(var(--host-destructive, 0 84% 60%));
     }
 
     :root[data-theme="dark"] { color-scheme: dark; }
@@ -23,17 +28,38 @@
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
 
+    html,
     body {
+      width: 100%;
+      min-height: 100%;
       margin: 0;
+    }
+
+    body {
       background: var(--bg);
       color: var(--text);
-      font-family: var(--host-font-family, Inter, ui-sans-serif, system-ui, sans-serif);
+      font-family: var(--host-font-family, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
       font-size: 14px;
       line-height: 1.5;
     }
 
-    .page { padding: 24px; display: flex; flex-direction: column; gap: 16px; max-width: 640px; }
+    .page {
+      min-height: 100vh;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      max-width: 640px;
+    }
 
+    .header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .header-main { min-width: 0; flex: 1 1 auto; }
     .header h2 { margin: 0 0 4px; font-size: 18px; }
     .header .desc { margin: 0; color: var(--muted); font-size: 13px; }
 
@@ -49,14 +75,47 @@
 
     .card-title { margin: 0; font-size: 14px; font-weight: 600; }
 
-    .radio-group { display: flex; gap: 20px; }
+    .radio-group { display: flex; flex-wrap: wrap; gap: 20px; }
     .radio { display: flex; align-items: center; gap: 6px; cursor: pointer; }
     .radio input { margin: 0; }
 
     .sub-section { display: flex; flex-direction: column; gap: 12px; }
 
     .field { display: flex; flex-direction: column; gap: 4px; }
+    .field-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
     .field .label { font-size: 13px; font-weight: 500; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--surface-subtle);
+      color: var(--muted);
+    }
+
+    .badge-saved {
+      background: color-mix(in srgb, var(--success) 14%, var(--surface));
+      color: var(--success);
+    }
+
+    .secret-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .secret-input-wrap .input {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
 
     .input {
       width: 100%;
@@ -68,40 +127,95 @@
       font: inherit;
     }
     .input:focus { outline: none; border-color: var(--primary); }
+    .input:disabled { opacity: 0.6; cursor: not-allowed; }
     .textarea { resize: vertical; min-height: 60px; }
 
-    .hint { color: var(--muted); font-size: 12px; }
-    .hint.error { color: hsl(0 84% 60%); }
+    .hint { color: var(--muted); font-size: 12px; margin: 0; }
+    .hint.error { color: var(--danger); }
 
-    .actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+    .actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 
-    .status { color: var(--muted); font-size: 13px; flex: 1; }
-    .status.error { color: hsl(0 84% 60%); }
-    .status.success { color: hsl(142 71% 35%); }
+    .status { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; }
+    .status.error { color: var(--danger); }
+    .status.success { color: var(--success); }
 
     .btn {
-      padding: 8px 20px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 16px;
       border: 1px solid var(--border);
       border-radius: 6px;
       background: var(--surface);
       color: var(--text);
       cursor: pointer;
+      font: inherit;
       font-weight: 500;
+      transition: background 0.15s, border-color 0.15s;
     }
+    .btn:hover:not(:disabled) { background: var(--surface-subtle); }
     .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+    .btn-primary {
+      padding: 8px 20px;
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-foreground);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+    .btn-sm { padding: 6px 10px; font-size: 13px; }
+    .btn-icon {
+      width: 36px;
+      height: 36px;
+      padding: 0;
+      flex: 0 0 auto;
+    }
+    .btn-icon svg,
+    .btn svg {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .spinning { animation: spin 0.8s linear infinite; }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    @media (max-width: 480px) {
+      .page { padding: 16px; }
+      .header { flex-direction: column; }
+    }
   </style>
 </head>
 <body>
   <main class="page">
     <div class="header">
-      <h2>OpenAI 生图</h2>
-      <p class="desc">通过 OpenAI Responses API 的 image_generation 工具生成图片。可以选择模型配置中的模型、使用已登录的 ChatGPT 账号，或手动输入端点。</p>
+      <div class="header-main">
+        <h2>OpenAI 生图</h2>
+        <p class="desc">通过 OpenAI Responses API 的 image_generation 工具生成图片。可以选择模型配置中的模型、使用已登录的 ChatGPT 账号，或手动输入端点。</p>
+      </div>
+      <button id="reload-btn" class="btn btn-sm" type="button" aria-label="刷新配置与模型列表">
+        <svg id="reload-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+          <path d="M21 3v5h-5" />
+          <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+          <path d="M8 16H3v5" />
+        </svg>
+        刷新
+      </button>
     </div>
 
     <section class="card">
       <h3 class="card-title">模型来源</h3>
-      <div class="radio-group">
+      <div class="radio-group" role="radiogroup" aria-label="模型来源">
         <label class="radio">
           <input type="radio" name="source" value="global" id="source-global" checked />
           <span>选择模型配置</span>
@@ -151,10 +265,42 @@
           <span class="label">Base URL</span>
           <input id="manual-base-url" class="input" type="text" placeholder="https://api.openai.com/v1" autocomplete="off" />
         </label>
-        <label class="field">
-          <span class="label">API Key</span>
-          <input id="manual-api-key" class="input" type="password" placeholder="sk-...（支持 ${ENV_VAR}）" autocomplete="off" />
-        </label>
+        <div class="field">
+          <div class="field-header">
+            <label class="label" for="manual-api-key">API Key</label>
+            <span id="manual-api-key-badge" class="badge badge-saved" hidden>已保存</span>
+          </div>
+          <div class="secret-input-wrap">
+            <input
+              id="manual-api-key"
+              class="input"
+              type="password"
+              placeholder="sk-...（支持 ${ENV_VAR}）"
+              autocomplete="new-password"
+              spellcheck="false"
+            />
+            <button
+              id="toggle-api-key-btn"
+              class="btn btn-icon"
+              type="button"
+              aria-label="显示 API Key"
+              aria-pressed="false"
+              title="显示输入的 API Key"
+            >
+              <svg id="toggle-api-key-icon-show" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <svg id="toggle-api-key-icon-hide" viewBox="0 0 24 24" aria-hidden="true" hidden>
+                <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.4 18.4 0 0 1 5.06-5.94" />
+                <path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a18.4 18.4 0 0 1-2.16 3.19" />
+                <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                <path d="m1 1 22 22" />
+              </svg>
+            </button>
+          </div>
+          <span class="hint" id="manual-api-key-hint">支持直接填写 API Key 或 ${ENV_VAR} 环境变量引用。</span>
+        </div>
         <label class="field">
           <span class="label">Model ID</span>
           <input id="manual-model" class="input" type="text" placeholder="gpt-5.4（支持 image_generation 工具的主模型）" autocomplete="off" />
@@ -171,205 +317,368 @@
     </section>
 
     <div class="actions">
-      <span id="status" class="status"></span>
-      <button id="save-btn" class="btn btn-primary" type="button">保存</button>
+      <span id="status" class="status" role="status"></span>
+      <button id="save-btn" class="btn btn-primary" type="button" disabled>保存</button>
     </div>
   </main>
-  <script>
-    // OpenAI 生图设置页脚本：host context + callHost 桥接（sidecar.get_config /
-    // sidecar.set_config，原 WASM 设置页的 bootstrap/save_config 消息迁直连）。
+  <script>(() => {
+  "use strict";
 
-    const HOST_TIMEOUT_MS = 60000;
-    let hostChannel = null;
-    let hostReadyResolve = null;
-    const hostReady = new Promise((resolve) => { hostReadyResolve = resolve; });
-    let requestSequence = 0;
+  // OpenAI 生图设置页脚本（繁星 Stars iframe 沙箱）：
+  // 主题与 --host-* 变量由繁星探针自动同步，所有 sidecar 请求走 window.stars.call，
+  // 关键操作结果通过宿主命令 host.notify 触发天工原生 Toast 提醒。
+  // 敏感密钥（manual_endpoint.api_key / resolved.api_key）不从后端回传明文，
+  // 页面仅展示 has_api_key 状态，保存时留空表示保留磁盘已保存密钥。
 
-    function applyHostContext(context) {
-      if (hostChannel && context.channel !== hostChannel) return;
-      hostChannel = context.channel;
-      const root = document.documentElement;
-      root.dataset.theme = context.theme === "dark" ? "dark" : "light";
-      Object.entries(context.tokens || {}).forEach(([name, value]) => {
-        if (typeof value === "string" && value) root.style.setProperty(`--host-${name}`, value);
-      });
-      if (typeof context.fontFamily === "string" && context.fontFamily) {
-        root.style.setProperty("--host-font-family", context.fontFamily);
-      }
-      hostReadyResolve?.();
-      hostReadyResolve = null;
+  const SIDECAR_TIMEOUT_MS = 65000;
+  const lifecycleController = new AbortController();
+  const { signal } = lifecycleController;
+
+  // ── 状态 ──
+
+  let disposed = false;
+  let loaded = false;
+  let loading = false;
+  let saving = false;
+  let loadGeneration = 0;
+  let hasSavedManualApiKey = false;
+  let statusTimer = null;
+
+  // ── DOM ──
+
+  const reloadBtn = document.getElementById("reload-btn");
+  const reloadIcon = document.getElementById("reload-icon");
+  const sourceGlobal = document.getElementById("source-global");
+  const sourceChatgpt = document.getElementById("source-chatgpt");
+  const sourceManual = document.getElementById("source-manual");
+  const globalSection = document.getElementById("global-section");
+  const chatgptSection = document.getElementById("chatgpt-section");
+  const manualSection = document.getElementById("manual-section");
+  const globalModel = document.getElementById("global-model");
+  const globalHint = document.getElementById("global-hint");
+  const chatgptStatus = document.getElementById("chatgpt-status");
+  const chatgptModel = document.getElementById("chatgpt-model");
+  const chatgptModelList = document.getElementById("chatgpt-model-list");
+  const manualProtocol = document.getElementById("manual-protocol");
+  const manualBaseUrl = document.getElementById("manual-base-url");
+  const manualApiKey = document.getElementById("manual-api-key");
+  const manualApiKeyBadge = document.getElementById("manual-api-key-badge");
+  const manualApiKeyHint = document.getElementById("manual-api-key-hint");
+  const toggleApiKeyBtn = document.getElementById("toggle-api-key-btn");
+  const toggleApiKeyIconShow = document.getElementById("toggle-api-key-icon-show");
+  const toggleApiKeyIconHide = document.getElementById("toggle-api-key-icon-hide");
+  const manualModel = document.getElementById("manual-model");
+  const extraPrompt = document.getElementById("extra-prompt");
+  const saveBtn = document.getElementById("save-btn");
+  const statusEl = document.getElementById("status");
+
+  // ── 繁星桥接 ──
+
+  function getStarsBridge() {
+    if (!window.stars || typeof window.stars.call !== "function") {
+      throw new Error("未检测到繁星（Stars）桥接环境");
     }
+    return window.stars;
+  }
 
-    window.addEventListener("message", (event) => {
-      if (event.source !== window.parent || !event.data) return;
-      if (event.data.type === "tiangong_host_context" && typeof event.data.channel === "string") {
-        applyHostContext(event.data);
-      }
+  function callSidecar(operation, payload = {}) {
+    return getStarsBridge().call(`sidecar.${operation}`, payload, {
+      timeoutMs: SIDECAR_TIMEOUT_MS,
     });
-    window.parent.postMessage({ type: "plugin_host_ready" }, "*");
+  }
 
-    async function callHost(method, payload = "") {
-      if (!hostChannel) await hostReady;
-      return new Promise((resolve, reject) => {
-        const id = `img-${Date.now()}-${++requestSequence}`;
-        const channel = hostChannel;
-        const timeout = window.setTimeout(() => {
-          window.removeEventListener("message", handler);
-          reject(new Error("插件请求超时"));
-        }, HOST_TIMEOUT_MS);
-        const handler = (event) => {
-          if (event.source !== window.parent || !event.data || event.data.id !== id || event.data.channel !== channel) return;
-          window.clearTimeout(timeout);
-          window.removeEventListener("message", handler);
-          if (event.data.error) reject(new Error(String(event.data.error)));
-          else resolve(event.data.result ?? "");
-        };
-        window.addEventListener("message", handler);
-        window.parent.postMessage(
-          { type: "plugin_call", channel, id, method: `sidecar.${method}`, payload: payload === "" ? "{}" : payload },
-          "*",
-        );
-      });
+  function notifyHost(type, title, message) {
+    if (disposed) return;
+    const bridge = window.stars;
+    if (!bridge || typeof bridge.execute !== "function") return;
+    const args = message ? { type, title, message } : { type, title };
+    void bridge.execute("host.notify", args).catch(() => {});
+  }
+
+  function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error || "未知错误");
+  }
+
+  // ── 表单交互 ──
+
+  function currentSource() {
+    if (sourceManual.checked) return "manual";
+    if (sourceChatgpt.checked) return "chatgpt";
+    return "global";
+  }
+
+  function toggleSource() {
+    const source = currentSource();
+    globalSection.hidden = source !== "global";
+    chatgptSection.hidden = source !== "chatgpt";
+    manualSection.hidden = source !== "manual";
+  }
+
+  function setApiKeyVisible(visible) {
+    manualApiKey.type = visible ? "text" : "password";
+    toggleApiKeyBtn.setAttribute("aria-pressed", String(visible));
+    toggleApiKeyBtn.setAttribute("aria-label", visible ? "隐藏 API Key" : "显示 API Key");
+    toggleApiKeyBtn.title = visible ? "隐藏输入的 API Key" : "显示输入的 API Key";
+    toggleApiKeyIconShow.hidden = visible;
+    toggleApiKeyIconHide.hidden = !visible;
+  }
+
+  function updateManualApiKeyUi() {
+    manualApiKeyBadge.hidden = !hasSavedManualApiKey;
+    if (hasSavedManualApiKey) {
+      manualApiKey.placeholder = "已保存密钥（留空保留原值，输入新值将覆盖，支持 ${ENV_VAR}）";
+      manualApiKeyHint.textContent =
+        "密钥已保存在本地，页面不会回显明文；留空保存将保留原密钥，支持 ${ENV_VAR} 引用。";
+    } else {
+      manualApiKey.placeholder = "sk-...（支持 ${ENV_VAR}）";
+      manualApiKeyHint.textContent = "支持直接填写 API Key 或 ${ENV_VAR} 环境变量引用。";
     }
+  }
 
-    // ── DOM ──
+  function syncActionButtons() {
+    if (disposed) return;
+    reloadBtn.disabled = loading || saving;
+    reloadIcon.classList.toggle("spinning", loading);
+    saveBtn.disabled = !loaded || loading || saving;
+    saveBtn.textContent = saving ? "保存中..." : "保存";
+  }
 
-    const sourceGlobal = document.getElementById("source-global");
-    const sourceChatgpt = document.getElementById("source-chatgpt");
-    const sourceManual = document.getElementById("source-manual");
-    const globalSection = document.getElementById("global-section");
-    const chatgptSection = document.getElementById("chatgpt-section");
-    const manualSection = document.getElementById("manual-section");
-    const globalModel = document.getElementById("global-model");
-    const globalHint = document.getElementById("global-hint");
-    const chatgptStatus = document.getElementById("chatgpt-status");
-    const chatgptModel = document.getElementById("chatgpt-model");
-    const chatgptModelList = document.getElementById("chatgpt-model-list");
-    const manualProtocol = document.getElementById("manual-protocol");
-    const manualBaseUrl = document.getElementById("manual-base-url");
-    const manualApiKey = document.getElementById("manual-api-key");
-    const manualModel = document.getElementById("manual-model");
-    const extraPrompt = document.getElementById("extra-prompt");
-    const saveBtn = document.getElementById("save-btn");
-    const statusEl = document.getElementById("status");
-
-    function currentSource() {
-      if (sourceManual.checked) return "manual";
-      if (sourceChatgpt.checked) return "chatgpt";
-      return "global";
+  function clearStatusTimer() {
+    if (statusTimer !== null) {
+      window.clearTimeout(statusTimer);
+      statusTimer = null;
     }
+  }
 
-    function toggleSource() {
-      const source = currentSource();
-      globalSection.hidden = source !== "global";
-      chatgptSection.hidden = source !== "chatgpt";
-      manualSection.hidden = source !== "manual";
-    }
-
-    sourceGlobal.addEventListener("change", toggleSource);
-    sourceChatgpt.addEventListener("change", toggleSource);
-    sourceManual.addEventListener("change", toggleSource);
-
-    function setStatus(message, type) {
-      statusEl.textContent = message;
-      statusEl.className = `status${type ? ` ${type}` : ""}`;
-    }
-
-    // ── 加载（sidecar.get_config 返回 {config, models, chatgpt}）──
-
-    async function loadConfig() {
-      try {
-        const raw = await callHost("get_config", "{}");
-        const data = raw ? JSON.parse(raw) : {};
-        const config = data.config || {};
-        const models = data.models || [];
-
-        // 填充模型下拉
-        globalModel.innerHTML = "";
-        if (models.length === 0) {
-          globalModel.innerHTML = '<option value="">（暂无已配置的 chat 模型）</option>';
-        } else {
-          const placeholder = document.createElement("option");
-          placeholder.value = "";
-          placeholder.textContent = "请选择模型";
-          globalModel.appendChild(placeholder);
-          models.forEach((m) => {
-            const opt = document.createElement("option");
-            opt.value = m.key;
-            const status = m.configured ? "✓" : "未配置";
-            opt.textContent = `${m.key} — ${m.model} (${status})`;
-            globalModel.appendChild(opt);
-          });
+  function setStatus(message, type = "", { autoClear = false } = {}) {
+    if (disposed) return;
+    clearStatusTimer();
+    statusEl.textContent = message;
+    statusEl.className = `status${type ? ` ${type}` : ""}`;
+    if (autoClear && message) {
+      statusTimer = window.setTimeout(() => {
+        statusTimer = null;
+        if (!disposed) {
+          statusEl.textContent = "";
+          statusEl.className = "status";
         }
+      }, 3000);
+    }
+  }
 
-        // ChatGPT 账号状态与可选模型
-        const chatgpt = data.chatgpt || {};
-        chatgptStatus.textContent = chatgpt.logged_in
-          ? `已登录 ChatGPT 账号${chatgpt.email ? `：${chatgpt.email}` : ""}`
-          : "尚未登录 ChatGPT 账号，请先在「设置 → 模型配置 → ChatGPT」中登录";
-        chatgptStatus.className = chatgpt.logged_in ? "hint" : "hint error";
-        chatgptModelList.innerHTML = "";
-        (chatgpt.models || []).forEach((model) => {
+  // ── 加载（sidecar.get_config 返回 {config, models, chatgpt}，不含明文密钥）──
+
+  async function loadConfig() {
+    if (disposed) return false;
+    const gen = ++loadGeneration;
+    loading = true;
+    syncActionButtons();
+    setStatus("加载配置中...", "");
+    try {
+      const res = await callSidecar("get_config", {});
+      if (disposed || gen !== loadGeneration) return false;
+      const data = res && typeof res === "object" ? res : {};
+      const config = data.config && typeof data.config === "object" ? data.config : {};
+      const models = Array.isArray(data.models) ? data.models : [];
+
+      // 填充模型下拉
+      globalModel.innerHTML = "";
+      if (models.length === 0) {
+        const emptyOpt = document.createElement("option");
+        emptyOpt.value = "";
+        emptyOpt.textContent = "（暂无已配置的 chat 模型）";
+        globalModel.appendChild(emptyOpt);
+      } else {
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "跟随默认 chat 模型";
+        globalModel.appendChild(placeholder);
+        models.forEach((m) => {
           const opt = document.createElement("option");
-          opt.value = model;
-          chatgptModelList.appendChild(opt);
+          opt.value = m.key;
+          const status = m.configured ? "✓" : "未配置";
+          opt.textContent = `${m.key} — ${m.model} (${status})`;
+          globalModel.appendChild(opt);
         });
+      }
 
-        // 回显配置
-        sourceManual.checked = config.source === "manual";
-        sourceChatgpt.checked = config.source === "chatgpt";
-        sourceGlobal.checked = !sourceManual.checked && !sourceChatgpt.checked;
-        toggleSource();
+      const savedGlobalKey =
+        typeof config.global_model_key === "string" ? config.global_model_key : "";
+      if (savedGlobalKey && !models.some((m) => m.key === savedGlobalKey)) {
+        const missingOpt = document.createElement("option");
+        missingOpt.value = savedGlobalKey;
+        missingOpt.textContent = `${savedGlobalKey}（已不在当前模型配置中）`;
+        globalModel.appendChild(missingOpt);
+      }
 
-        if (config.global_model_key) globalModel.value = config.global_model_key;
-        chatgptModel.value = config.chatgpt_model || "";
-        if (config.manual_endpoint) {
-          manualProtocol.value = config.manual_endpoint.protocol === "chat_completions" ? "chat_completions" : "responses";
-          manualBaseUrl.value = config.manual_endpoint.base_url || "";
-          manualApiKey.value = config.manual_endpoint.api_key || "";
-          manualModel.value = config.manual_endpoint.model || "";
-        }
-        extraPrompt.value = config.extra_prompt || "";
+      // ChatGPT 账号状态与可选模型
+      const chatgpt = data.chatgpt && typeof data.chatgpt === "object" ? data.chatgpt : {};
+      chatgptStatus.textContent = chatgpt.logged_in
+        ? `已登录 ChatGPT 账号${chatgpt.email ? `：${chatgpt.email}` : ""}`
+        : "尚未登录 ChatGPT 账号，请先在「设置 → 模型配置 → ChatGPT」中登录";
+      chatgptStatus.className = chatgpt.logged_in ? "hint" : "hint error";
+      chatgptModelList.innerHTML = "";
+      (Array.isArray(chatgpt.models) ? chatgpt.models : []).forEach((model) => {
+        const opt = document.createElement("option");
+        opt.value = model;
+        chatgptModelList.appendChild(opt);
+      });
 
-        globalHint.textContent = models.length > 0
+      // 回显脱敏配置（不回填明文密钥）
+      sourceManual.checked = config.source === "manual";
+      sourceChatgpt.checked = config.source === "chatgpt";
+      sourceGlobal.checked = !sourceManual.checked && !sourceChatgpt.checked;
+      toggleSource();
+
+      globalModel.value = savedGlobalKey;
+      chatgptModel.value = typeof config.chatgpt_model === "string" ? config.chatgpt_model : "";
+
+      const manual =
+        config.manual_endpoint && typeof config.manual_endpoint === "object"
+          ? config.manual_endpoint
+          : {};
+      manualProtocol.value =
+        manual.protocol === "chat_completions" ? "chat_completions" : "responses";
+      manualBaseUrl.value = typeof manual.base_url === "string" ? manual.base_url : "";
+      manualModel.value = typeof manual.model === "string" ? manual.model : "";
+      hasSavedManualApiKey = Boolean(manual.has_api_key);
+      // 绝不把历史密钥放进输入 DOM；新输入默认隐藏。
+      manualApiKey.value = "";
+      setApiKeyVisible(false);
+      updateManualApiKeyUi();
+
+      extraPrompt.value = typeof config.extra_prompt === "string" ? config.extra_prompt : "";
+
+      globalHint.textContent =
+        models.length > 0
           ? `共 ${models.length} 个 chat 模型可选`
           : "请先在设置中配置 chat 模型，或改用手动输入";
-      } catch (error) {
-        setStatus(`加载失败：${error.message || error}`, "error");
+
+      loaded = true;
+      setStatus("", "");
+      return true;
+    } catch (error) {
+      if (disposed || gen !== loadGeneration) return false;
+      const errMsg = errorMessage(error);
+      if (!loaded) {
+        globalModel.innerHTML = "";
+        const errOpt = document.createElement("option");
+        errOpt.value = "";
+        errOpt.textContent = "加载失败";
+        globalModel.appendChild(errOpt);
+      }
+      setStatus(`加载失败：${errMsg}`, "error");
+      notifyHost("error", "加载生图配置失败", errMsg);
+      return false;
+    } finally {
+      if (!disposed && gen === loadGeneration) {
+        loading = false;
+        syncActionButtons();
       }
     }
+  }
 
-    // ── 保存（sidecar.set_config，sidecar 保存时解析并缓存端点）──
+  // ── 保存（sidecar.set_config，sidecar 保留未改动的密钥并解析缓存端点）──
 
-    async function saveConfig() {
-      saveBtn.disabled = true;
-      setStatus("保存中...", "");
-      try {
-        const source = currentSource();
-        const payload = {
-          source,
-          global_model_key: source === "global" ? (globalModel.value || null) : null,
-          chatgpt_model: chatgptModel.value.trim() || null,
-          manual_endpoint: {
-            protocol: manualProtocol.value,
-            base_url: manualBaseUrl.value.trim(),
-            api_key: manualApiKey.value,
-            model: manualModel.value.trim(),
-          },
-          extra_prompt: extraPrompt.value.trim() || null,
-        };
-        await callHost("set_config", JSON.stringify(payload));
-        setStatus("已保存", "success");
-        setTimeout(() => setStatus("", ""), 3000);
-      } catch (error) {
-        setStatus(`保存失败：${error.message || error}`, "error");
-      } finally {
-        saveBtn.disabled = false;
-      }
+  function validateBeforeSave(source, manualBase, manualModelId, typedApiKey) {
+    if (source === "manual") {
+      if (!manualBase) return "手动端点缺少 Base URL";
+      if (!manualModelId) return "手动端点缺少 Model ID";
+      if (!typedApiKey && !hasSavedManualApiKey) return "手动端点缺少 API Key";
+    }
+    return null;
+  }
+
+  function formatSaveSummary(source, globalKey, chatgptModelId, manualModelId) {
+    if (source === "manual") return `手动端点 · ${manualModelId}`;
+    if (source === "chatgpt") return `ChatGPT 账号 · ${chatgptModelId || "gpt-5.5"}`;
+    return globalKey ? `模型配置 · ${globalKey}` : "模型配置 · 跟随默认 chat 模型";
+  }
+
+  async function saveConfig() {
+    if (disposed || !loaded || loading || saving) return;
+
+    const source = currentSource();
+    const manualBase = manualBaseUrl.value.trim();
+    const manualModelId = manualModel.value.trim();
+    const typedApiKey = manualApiKey.value.trim();
+    const chatgptModelId = chatgptModel.value.trim();
+    const globalKey = globalModel.value || "";
+
+    const validationError = validateBeforeSave(source, manualBase, manualModelId, typedApiKey);
+    if (validationError) {
+      setStatus(`保存失败：${validationError}`, "error");
+      notifyHost("error", "生图配置校验失败", validationError);
+      return;
     }
 
-    saveBtn.addEventListener("click", saveConfig);
-    loadConfig();
-  </script>
+    saving = true;
+    syncActionButtons();
+    setStatus("保存中...", "");
+
+    try {
+      const payload = {
+        source,
+        global_model_key: globalKey || null,
+        chatgpt_model: chatgptModelId || null,
+        manual_endpoint: {
+          protocol: manualProtocol.value,
+          base_url: manualBase,
+          // 留空时由 sidecar 保留磁盘中已保存的原密钥。
+          api_key: typedApiKey,
+          model: manualModelId,
+        },
+        extra_prompt: extraPrompt.value.trim() || null,
+      };
+      await callSidecar("set_config", payload);
+      if (disposed) return;
+
+      if (typedApiKey) {
+        hasSavedManualApiKey = true;
+        manualApiKey.value = "";
+        setApiKeyVisible(false);
+        updateManualApiKeyUi();
+      }
+      const summary = formatSaveSummary(source, globalKey, chatgptModelId, manualModelId);
+      setStatus("已保存", "success", { autoClear: true });
+      notifyHost("success", "生图配置已保存", summary);
+    } catch (error) {
+      if (disposed) return;
+      const errMsg = errorMessage(error);
+      setStatus(`保存失败：${errMsg}`, "error");
+      notifyHost("error", "保存生图配置失败", errMsg);
+    } finally {
+      saving = false;
+      syncActionButtons();
+    }
+  }
+
+  // ── 事件绑定与卸载清理 ──
+
+  sourceGlobal.addEventListener("change", toggleSource, { signal });
+  sourceChatgpt.addEventListener("change", toggleSource, { signal });
+  sourceManual.addEventListener("change", toggleSource, { signal });
+  toggleApiKeyBtn.addEventListener(
+    "click",
+    () => setApiKeyVisible(manualApiKey.type === "password"),
+    { signal },
+  );
+  reloadBtn.addEventListener("click", () => void loadConfig(), { signal });
+  saveBtn.addEventListener("click", () => void saveConfig(), { signal });
+
+  window.addEventListener(
+    "pagehide",
+    () => {
+      disposed = true;
+      clearStatusTimer();
+      lifecycleController.abort();
+    },
+    { once: true },
+  );
+
+  // 挂载即加载配置。
+  void loadConfig();
+})();
+</script>
 </body>
 </html>

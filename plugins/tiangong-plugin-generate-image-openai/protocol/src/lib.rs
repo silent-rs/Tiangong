@@ -102,14 +102,70 @@ pub enum ImageApiProtocol {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ManualEndpoint {
     /// OpenAI 兼容 base_url，如 `https://api.openai.com/v1`。
+    #[serde(default)]
     pub base_url: String,
     /// API Key，支持 `${ENV_VAR}` 形式的环境变量引用。
+    /// 保存时留空表示保留磁盘上已保存的原密钥。
+    #[serde(default)]
     pub api_key: String,
     /// 主模型 id（支持 image_generation 工具的模型），如 `gpt-5.3-codex`。
+    #[serde(default)]
     pub model: String,
     /// 请求协议：Responses（默认）或 Chat Completions。
     #[serde(default)]
     pub protocol: ImageApiProtocol,
+}
+
+/// 设置页展示用的手动端点视图（不回传明文 `api_key`，仅以 `has_api_key` 标识是否已保存）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualEndpointView {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub protocol: ImageApiProtocol,
+    /// 当前是否已保存手动端点 API Key。
+    #[serde(default)]
+    pub has_api_key: bool,
+}
+
+impl From<&ManualEndpoint> for ManualEndpointView {
+    fn from(endpoint: &ManualEndpoint) -> Self {
+        Self {
+            base_url: endpoint.base_url.clone(),
+            model: endpoint.model.clone(),
+            protocol: endpoint.protocol,
+            has_api_key: !endpoint.api_key.trim().is_empty(),
+        }
+    }
+}
+
+/// 设置页展示用的脱敏配置视图：不包含 `resolved` 缓存与任何明文密钥。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageGenConfigView {
+    #[serde(default)]
+    pub source: ModelSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_model_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_model: Option<String>,
+    #[serde(default)]
+    pub manual_endpoint: ManualEndpointView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_prompt: Option<String>,
+}
+
+impl From<&ImageGenConfig> for ImageGenConfigView {
+    fn from(config: &ImageGenConfig) -> Self {
+        Self {
+            source: config.source.clone(),
+            global_model_key: config.global_model_key.clone(),
+            chatgpt_model: config.chatgpt_model.clone(),
+            manual_endpoint: ManualEndpointView::from(&config.manual_endpoint),
+            extra_prompt: config.extra_prompt.clone(),
+        }
+    }
 }
 
 /// 已解析的模型端点（保存配置时从 models.json 解析并缓存，运行时不再依赖 models.json）。
@@ -223,11 +279,11 @@ pub struct ChatgptAccountInfo {
     pub models: Vec<String>,
 }
 
-/// 设置页加载时一次性返回当前配置 + 可选模型列表。
+/// 设置页加载时一次性返回当前脱敏配置 + 可选模型列表。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfigBootstrap {
-    /// 当前已保存的配置。
-    pub config: ImageGenConfig,
+    /// 当前已保存的脱敏配置（不含 `resolved` 端点与明文 API Key）。
+    pub config: ImageGenConfigView,
     /// 全局 chat 能力模型列表（脱敏）。
     pub models: Vec<ModelInfo>,
     /// ChatGPT 账号状态。
