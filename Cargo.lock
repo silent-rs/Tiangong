@@ -11348,14 +11348,14 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-skill-protocol"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tiangong-plugin-skill-sidecar"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
