@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "computer-use",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "sidecar": {
     "binary": "tiangong-computer-use-sidecar",
     "transport_protocol": "0.1.0",

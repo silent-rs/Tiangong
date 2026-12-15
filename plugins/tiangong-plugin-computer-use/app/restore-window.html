@@ -2,6 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <meta name="stars-ui" content="1" />
+  <title>Computer Use · 恢复窗口</title>
   <style>
     .rw-button {
       display: inline-flex;
@@ -33,12 +35,12 @@
 </head>
 <body>
   <!--
-    Computer Use · 恢复窗口按钮（session.input-action 挂载点，位于发送按钮左侧的按钮区）。
+    Computer Use · 恢复窗口按钮（session.input-action 原位繁星 Shadow 视图，位于发送按钮左侧操作区）。
     打开应用时 sidecar 自动把天工窗口放到屏幕右侧、目标应用放左侧；天工窗口
     一进入分屏布局本按钮就始终显示（不区分会话、不等对话结束），点击后天工
     窗口与被分屏的全部应用窗口回到各自原位置；恢复后隐藏。
     状态来源：bridge.call('sidecar.computer_use.split_state') 拉取 + sidecar.event
-    （channel=computer_use.split）推送。
+    （channel=computer_use.split）推送；恢复结果经 host.notify 触发宿主原生 Toast。
   -->
   <button class="rw-button" id="rw-button" type="button" title="恢复天工窗口" aria-label="恢复天工窗口" hidden>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -52,66 +54,133 @@
   <script>
     const uiRoot = typeof pluginRoot !== 'undefined' && pluginRoot ? pluginRoot : document;
     const button = uiRoot.getElementById('rw-button');
-    // 按钮隐藏时连宿主容器一起收起，避免按钮区出现 32px 空位。
-    const hostEl = uiRoot.host || null;
+    // 按钮隐藏时连外层 Slot 容器一起收起，避免输入操作栏留出 32px 空位：
+    // 繁星 Shadow 宿主外层为 [data-stars-slot-host="computer-use"]，兼容旧容器回退到 uiRoot.host。
+    const starSlotHost =
+      uiRoot.host && typeof uiRoot.host.getRootNode === 'function'
+        ? (uiRoot.host.getRootNode()?.host?.closest?.('[data-stars-slot-host="computer-use"]') ?? null)
+        : null;
+    const slotHost = starSlotHost || uiRoot.host || null;
+    const originalSlotDisplay = slotHost ? slotHost.style.display : '';
+
+    const lifecycleController = new AbortController();
+    const { signal } = lifecycleController;
     const state = { split: null, busy: false };
+    let disposed = false;
+    let stateGeneration = 0;
+
+    function readSessionId(ctx) {
+      return ctx?.data?.session?.id ?? ctx?.session?.id ?? null;
+    }
+
+    let lastSessionId = readSessionId(typeof hostContext !== 'undefined' ? hostContext : null);
+
+    function notifyHost(type, title, message) {
+      if (disposed || typeof bridge?.execute !== 'function') return;
+      const args = message ? { type, title, message } : { type, title };
+      void bridge.execute('host.notify', args).catch(() => {});
+    }
 
     function render() {
+      if (disposed) return;
       const visible = Boolean(state.split && state.split.active);
       button.hidden = !visible;
       button.disabled = state.busy;
-      if (hostEl) hostEl.style.display = visible ? '' : 'none';
+      if (slotHost) slotHost.style.display = visible ? originalSlotDisplay : 'none';
     }
 
     async function call(method) {
       const raw = await bridge.call(method, '{}');
-      return JSON.parse(raw);
+      return raw ? JSON.parse(raw) : {};
     }
 
     async function refresh() {
+      if (disposed) return;
+      const gen = ++stateGeneration;
       try {
-        state.split = await call('sidecar.computer_use.split_state');
+        const nextSplit = await call('sidecar.computer_use.split_state');
+        if (disposed || gen !== stateGeneration) return;
+        state.split = nextSplit;
       } catch (error) {
+        if (disposed || gen !== stateGeneration) return;
         state.split = null;
         console.warn('[computer-use] 读取分屏状态失败', error);
       }
       render();
     }
 
-    button.addEventListener('click', async () => {
-      if (state.busy) return;
-      state.busy = true;
-      render();
-      try {
-        const result = await call('sidecar.computer_use.restore_host_window');
-        state.split = result.state;
-        // 天工窗口恢复失败，或部分应用窗口未能恢复时提示原因。
-        if (!result.restored || result.detail.includes('未恢复')) window.alert(result.detail);
-      } catch (error) {
-        window.alert(error instanceof Error ? error.message : String(error));
-      } finally {
-        state.busy = false;
+    button.addEventListener(
+      'click',
+      async () => {
+        if (disposed || state.busy) return;
+        state.busy = true;
         render();
-      }
-    });
+        try {
+          const result = await call('sidecar.computer_use.restore_host_window');
+          if (disposed) return;
+          stateGeneration += 1;
+          state.split = result?.state ?? null;
+          const detail = typeof result?.detail === 'string' ? result.detail : '';
+          if (result?.restored) {
+            if (detail.includes('未恢复')) {
+              notifyHost('warning', '窗口已部分恢复', detail);
+            } else {
+              notifyHost('success', '窗口已恢复', detail || '已恢复天工窗口及分屏应用窗口');
+            }
+          } else {
+            notifyHost('warning', '未能恢复窗口', detail || '天工窗口当前不在分屏布局');
+          }
+        } catch (error) {
+          if (disposed) return;
+          const errMsg = error instanceof Error ? error.message : String(error || '未知错误');
+          notifyHost('error', '恢复窗口失败', errMsg);
+        } finally {
+          state.busy = false;
+          render();
+        }
+      },
+      { signal },
+    );
 
     render();
-    void refresh();
-    // 切换会话时重新拉取，避免挂载期间错过推送。
-    if (typeof onHostContextChange === 'function') onHostContextChange(() => void refresh());
 
-    // sidecar 状态变化推送：{ channel, payload } 包装。
-    const stop = bridge.on('sidecar.event', (payload) => {
+    // 先建立 sidecar 状态推送订阅，再拉取首包，避免挂载瞬间遗漏分屏通知。
+    const stopEvent = bridge.on('sidecar.event', (payload) => {
+      if (disposed) return;
       try {
         const event = JSON.parse(payload);
         if (event.channel !== 'computer_use.split') return;
+        stateGeneration += 1;
         state.split = JSON.parse(event.payload);
         render();
       } catch {
         // 非本插件通知或格式异常：忽略。
       }
     });
-    if (typeof registerCleanup === 'function') registerCleanup(stop);
+
+    void refresh();
+
+    // 仅在会话切换时重新同步分屏状态，避免初始化双拉与主题切换误触发。
+    const stopContext =
+      typeof onHostContextChange === 'function'
+        ? onHostContextChange((ctx) => {
+            if (disposed) return;
+            const nextSessionId = readSessionId(ctx);
+            if (nextSessionId === lastSessionId) return;
+            lastSessionId = nextSessionId;
+            void refresh();
+          })
+        : null;
+
+    if (typeof registerCleanup === 'function') {
+      registerCleanup(() => {
+        disposed = true;
+        lifecycleController.abort();
+        stopEvent?.();
+        stopContext?.();
+        if (slotHost) slotHost.style.display = originalSlotDisplay;
+      });
+    }
   </script>
 </body>
 </html>
