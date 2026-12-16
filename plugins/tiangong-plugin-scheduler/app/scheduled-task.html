@@ -1,7 +1,8 @@
 <!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <meta name="stars-ui" content="1" />
   <title>定时任务消息</title>
   <style>
     /* all: initial 隔离宿主样式，但 visibility / pointer-events 必须继承宿主容器。 */
@@ -37,6 +38,7 @@
       color: hsl(var(--muted-foreground, 215 16% 47%) / .6);
     }
     .st-copy:hover { color: hsl(var(--foreground, 222 47% 11%)); background: hsl(var(--foreground, 222 47% 11%) / .05); }
+    .st-copy[data-copied="true"] { color: hsl(var(--status-success, 142 70% 35%)); }
     .st-copy svg { width: 14px; height: 14px; display: block; }
     .st-body { border-top: 1px solid hsl(var(--border, 214 18% 88%) / .6); padding: 10px 12px; }
     .st-body-label { margin-bottom: 4px; font-size: 11px; font-weight: 500; color: hsl(var(--muted-foreground, 215 16% 47%)); }
@@ -50,7 +52,7 @@
 </head>
 <body>
   <div class="st-root">
-    <div class="st-card">
+    <div class="st-card" id="st-card">
       <div class="st-head">
         <span class="st-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
@@ -61,7 +63,8 @@
           <p class="st-desc" id="st-desc" style="margin:4px 0 0" hidden></p>
         </div>
         <button type="button" class="st-copy" id="st-copy" title="复制原文" aria-label="复制">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+          <svg id="st-copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+          <svg id="st-copied-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M20 6 9 17l-5-5"/></svg>
         </button>
       </div>
       <div class="st-body">
@@ -72,37 +75,71 @@
       </div>
     </div>
   </div>
-  <script>
-    // 定时任务触发消息卡片（session.message-item，render=replace）：调度器到点
-    // 投递时携带渲染声明，宿主据此挂载本视图。任务名称、描述与执行内容以
-    // 消息正文为唯一来源（与模型读到的内容一致）；render.data 提供 cron 表达式等元信息。
+  <script>(() => {
+    'use strict';
+
+    // 定时任务触发消息卡片（session.message-item，原位繁星 Shadow 视图，render=replace）：
+    // 调度器到点投递时携带渲染声明，繁星通过 context.data.message（兼容旧容器
+    // context.message）传入消息与 render.data。任务名称、描述与执行内容以消息正文为
+    // 唯一来源（与模型读到的内容一致）；render.data 提供 job_id、run_id 与 cron 表达式。
     const uiRoot = typeof pluginRoot !== 'undefined' && pluginRoot ? pluginRoot : document;
     const $ = (id) => uiRoot.getElementById(id);
     const MAX_LINES = 12;
-    const HEADER = '[定时任务触发]';
-    const NAME_PREFIX = '任务名称：';
-    const DESC_PREFIX = '任务描述：';
+    const HEADER_RE = /^\[定时任务触发\]\r?\n任务名称：([^\r\n]*)\r?\n任务描述：([^\r\n]*)\r?\n\r?\n([\s\S]*)$/;
+    const lifecycleController = new AbortController();
+    const { signal } = lifecycleController;
+
+    let disposed = false;
+    let currentMessageId = '';
     let rawText = '';
     let payload = '';
     let expanded = false;
+    let copyTimer = null;
 
-    // 与调度器正文格式一致：[定时任务触发]\n任务名称：…\n任务描述：…\n\n{payload}。
+    function clearCopyTimer() {
+      if (copyTimer !== null) {
+        window.clearTimeout(copyTimer);
+        copyTimer = null;
+      }
+    }
+
+    function setCopiedState(copied) {
+      if (disposed) return;
+      const copyBtn = $('st-copy');
+      const copyIcon = $('st-copy-icon');
+      const copiedIcon = $('st-copied-icon');
+      if (!copyBtn || !copyIcon || !copiedIcon) return;
+      copyBtn.dataset.copied = copied ? 'true' : 'false';
+      copyBtn.title = copied ? '已复制' : '复制原文';
+      copyBtn.setAttribute('aria-label', copied ? '已复制' : '复制');
+      copyIcon.hidden = copied;
+      copiedIcon.hidden = !copied;
+    }
+
+    function readMessage(context) {
+      return (context && context.data && context.data.message)
+        || (context && context.message)
+        || {};
+    }
+
+    // 与调度器正文格式一致：[定时任务触发]\n任务名称：…\n任务描述：…\n\n{payload}（兼容 CRLF）。
     // 格式不符（理论上不会发生）时整段作为执行内容显示。
     function parse(text) {
-      const lines = text.split('\n');
-      if (lines[0] === HEADER && lines[1]?.startsWith(NAME_PREFIX)
-        && lines[2]?.startsWith(DESC_PREFIX) && lines[3] === '') {
+      const raw = typeof text === 'string' ? text : '';
+      const match = raw.match(HEADER_RE);
+      if (match) {
         return {
-          name: lines[1].slice(NAME_PREFIX.length),
-          description: lines[2].slice(DESC_PREFIX.length),
-          payload: lines.slice(4).join('\n'),
+          name: match[1],
+          description: match[2],
+          payload: match[3],
         };
       }
-      return { name: '', description: '', payload: text };
+      return { name: '', description: '', payload: raw };
     }
 
     function renderPayload() {
-      const lines = payload.split('\n');
+      if (disposed) return;
+      const lines = payload.split(/\r?\n/);
       const long = lines.length > MAX_LINES;
       $('st-payload').textContent = expanded || !long ? payload : `${lines.slice(0, MAX_LINES).join('\n')}…`;
       $('st-payload').hidden = payload.length === 0;
@@ -112,33 +149,74 @@
     }
 
     function render(context) {
-      const message = (context && context.message) || {};
-      const data = (message.render && message.render.data) || {};
-      rawText = message.text || '';
+      if (disposed) return;
+      const message = readMessage(context);
+      const data = (message.render && message.render.data && typeof message.render.data === 'object' && !Array.isArray(message.render.data))
+        ? message.render.data
+        : {};
+      const messageId = typeof message.id === 'string' ? message.id : '';
+      const jobId = typeof data.job_id === 'string' ? data.job_id.trim() : '';
+      const runId = typeof data.run_id === 'string' ? data.run_id.trim() : '';
+      const schedule = typeof data.schedule === 'string' ? data.schedule.trim() : '';
+
+      const card = $('st-card');
+      if (card) {
+        card.dataset.messageId = messageId;
+        card.dataset.jobId = jobId;
+        card.dataset.runId = runId;
+      }
+
+      rawText = typeof message.text === 'string' ? message.text : '';
       const parsed = parse(rawText);
       $('st-name').textContent = parsed.name || '未命名任务';
       $('st-desc').textContent = parsed.description;
       $('st-desc').hidden = !parsed.description;
-      $('st-schedule').textContent = data.schedule || '';
-      $('st-schedule').hidden = !data.schedule;
-      if (parsed.payload !== payload) expanded = false;
+      $('st-schedule').textContent = schedule;
+      $('st-schedule').hidden = !schedule;
+
+      if (messageId !== currentMessageId || parsed.payload !== payload) {
+        expanded = false;
+      }
+      currentMessageId = messageId;
       payload = parsed.payload;
       renderPayload();
     }
 
     $('st-more').addEventListener('click', () => {
+      if (disposed) return;
       expanded = !expanded;
       renderPayload();
-    });
-    $('st-copy').addEventListener('click', () => {
-      navigator.clipboard?.writeText(rawText).catch(() => {});
-    });
+    }, { signal });
 
-    if (typeof onHostContextChange === 'function') {
-      onHostContextChange(render);
-    } else {
+    $('st-copy').addEventListener('click', () => {
+      if (disposed || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+      void navigator.clipboard.writeText(rawText).then(() => {
+        if (disposed) return;
+        setCopiedState(true);
+        clearCopyTimer();
+        copyTimer = window.setTimeout(() => {
+          copyTimer = null;
+          setCopiedState(false);
+        }, 1500);
+      }).catch(() => {});
+    }, { signal });
+
+    const stopContext = typeof onHostContextChange === 'function'
+      ? onHostContextChange(render)
+      : null;
+    if (!stopContext) {
       render(typeof hostContext !== 'undefined' ? hostContext : null);
     }
+
+    if (typeof registerCleanup === 'function') {
+      registerCleanup(() => {
+        disposed = true;
+        clearCopyTimer();
+        stopContext?.();
+        lifecycleController.abort();
+      });
+    }
+  })();
   </script>
 </body>
 </html>
