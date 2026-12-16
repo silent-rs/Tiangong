@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="stars-ui" content="1" />
   <title>Bot</title>
   <style>
 :root {
@@ -22,7 +23,7 @@
 :root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { margin: 0; min-height: 100%; }
+html, body { width: 100%; min-height: 100%; margin: 0; }
 body {
   background: var(--bg);
   color: var(--text);
@@ -31,12 +32,13 @@ body {
   line-height: 1.5;
 }
 svg.icon { width: 14px; height: 14px; flex-shrink: 0; }
-.page { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+.page { min-height: 100vh; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .toolbar h3 { margin: 0; font-size: 18px; font-weight: 500; }
 .hint { margin: 0; color: var(--muted); font-size: 12px; }
 .alert {
   display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; font-size: 13px;
+  border-radius: 6px;
   border: 1px solid color-mix(in srgb, var(--destructive) 40%, transparent);
   background: color-mix(in srgb, var(--destructive) 6%, transparent); color: var(--destructive);
 }
@@ -75,44 +77,69 @@ svg.icon { width: 14px; height: 14px; flex-shrink: 0; }
   height: 28px; padding: 0 8px; border-radius: 6px; font: inherit; font-size: 12px;
   border: 1px solid transparent; background: transparent; color: var(--text); cursor: pointer;
 }
-.btn:hover { background: var(--accent); }
+.btn:hover:not(:disabled) { background: var(--accent); }
 .btn.outline { border-color: var(--border); background: var(--surface); }
-.btn.outline:hover { background: var(--accent); }
+.btn.outline:hover:not(:disabled) { background: var(--accent); }
 .btn.primary { background: var(--primary); color: var(--primary-foreground); }
-.btn.primary:hover { opacity: .9; background: var(--primary); }
+.btn.primary:hover:not(:disabled) { opacity: .9; background: var(--primary); }
 .btn.start { color: #10b981; }
-.btn.start:hover { background: rgba(16, 185, 129, .1); }
+.btn.start:hover:not(:disabled) { background: rgba(16, 185, 129, .1); }
 .btn.stop { color: #ef4444; }
-.btn.stop:hover { background: rgba(239, 68, 68, .1); }
-.btn.danger:hover { background: color-mix(in srgb, var(--destructive) 20%, transparent); color: var(--destructive); }
-.btn:disabled { opacity: .5; cursor: default; }
+.btn.stop:hover:not(:disabled) { background: rgba(239, 68, 68, .1); }
+.btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--destructive) 20%, transparent); color: var(--destructive); }
+.btn.icon-only { width: 36px; height: 36px; padding: 0; flex-shrink: 0; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-dialog {
-  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text);
-  padding: 20px; width: min(520px, calc(100vw - 32px)); max-height: 85vh;
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--text) 42%, transparent);
+}
+.modal-overlay.confirm-layer { z-index: 200; }
+.modal-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 20px;
+  width: min(520px, 100%);
+  max-height: 85vh;
+  overflow: auto;
   box-shadow: 0 10px 30px rgba(0, 0, 0, .3);
 }
-dialog.wide { width: min(880px, calc(100vw - 32px)); }
-dialog.medium { width: min(640px, calc(100vw - 32px)); }
-dialog::backdrop { background: rgba(0, 0, 0, .6); }
-dialog[open] { display: flex; flex-direction: column; gap: 16px; }
+.modal-panel.wide { width: min(880px, 100%); }
+.modal-panel.medium { width: min(640px, 100%); }
+.modal-panel.compact { width: min(440px, 100%); }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dialog-title { margin: 0; font-size: 16px; font-weight: 600; }
 .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; }
+.config-form { display: flex; flex-direction: column; gap: 12px; }
 .section { display: flex; flex-direction: column; gap: 12px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 16px 0; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .label { font-size: 13px; font-weight: 500; }
 .required { color: var(--destructive); margin-left: 4px; }
+.input-row { display: flex; align-items: center; gap: 6px; }
+.input-row .input { flex: 1 1 auto; min-width: 0; }
 .input {
-  height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px;
+  width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px;
   background: transparent; color: var(--text); font: inherit;
 }
+.input:focus { outline: none; border-color: var(--primary); }
+.input:disabled { opacity: .6; cursor: not-allowed; }
 .qr-wrap { display: flex; flex-direction: column; align-items: center; gap: 12px; padding-top: 4px; }
 .qr { width: 208px; height: 208px; background: #fff; border-radius: 6px; padding: 8px; }
-.qr svg { width: 100%; height: 100%; }
+.qr svg { width: 100%; height: 100%; display: block; }
 .status-line { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .status-line.error { justify-content: flex-start; color: var(--destructive); font-size: 13px; }
 .log {
@@ -127,9 +154,9 @@ dialog[open] { display: flex; flex-direction: column; gap: 16px; }
 }
 .target:last-child { border-bottom: none; }
 .target-label { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.empty { min-height: 200px; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; }
+.empty { min-height: 160px; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; }
 #toast {
-  position: fixed; right: 16px; bottom: 16px; max-width: 360px; padding: 10px 14px; border-radius: 8px;
+  position: fixed; right: 16px; bottom: 16px; z-index: 300; max-width: 360px; padding: 10px 14px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--surface); box-shadow: 0 6px 20px rgba(0, 0, 0, .25);
   font-size: 13px;
 }
@@ -151,135 +178,164 @@ dialog[open] { display: flex; flex-direction: column; gap: 16px; }
   </main>
 
   <!-- 配置对话框：扫码 / 手工填写 -->
-  <dialog id="config-dialog">
-    <div class="dialog-head">
-      <p class="dialog-title" id="config-title"></p>
-    </div>
-    <p id="config-migrated" class="hint" hidden></p>
-    <div class="section">
-      <div class="section-head">
-        <div>
-          <div class="label">扫码配置</div>
-          <div class="hint">扫码后由 Bot 自动保存配置并连接</div>
-        </div>
-        <div class="row actions">
-          <button id="manual-btn" class="btn" type="button" hidden>手动输入</button>
-          <button id="scan-btn" class="btn primary" type="button"></button>
-        </div>
+  <div id="config-dialog" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="config-title">
+    <div class="modal-panel">
+      <div class="dialog-head">
+        <p class="dialog-title" id="config-title"></p>
       </div>
-      <div id="qr-wrap" class="qr-wrap" hidden>
-        <div id="qr" class="qr"></div>
-        <div class="status-line"><span data-icon="loader" class="spin-holder"></span><span id="scan-hint"></span></div>
+      <p id="config-migrated" class="hint" hidden></p>
+      <div class="section">
+        <div class="section-head">
+          <div>
+            <div class="label">扫码配置</div>
+            <div class="hint">扫码后由 Bot 自动保存配置并连接</div>
+          </div>
+          <div class="actions">
+            <button id="manual-btn" class="btn" type="button" hidden>手动输入</button>
+            <button id="scan-btn" class="btn primary" type="button"></button>
+          </div>
+        </div>
+        <div id="qr-wrap" class="qr-wrap" hidden>
+          <div id="qr" class="qr"></div>
+          <div class="status-line"><span id="scan-loader" class="spin-holder"></span><span id="scan-hint"></span></div>
+        </div>
+        <div id="scan-busy" class="status-line" style="padding: 24px 0" hidden></div>
+        <div id="scan-error" class="status-line error" hidden></div>
       </div>
-      <div id="scan-busy" class="status-line" style="padding: 24px 0" hidden></div>
-      <div id="scan-error" class="status-line error" hidden></div>
+      <form id="config-form" class="config-form" novalidate>
+        <div id="manual-fields" class="list"></div>
+        <div id="config-error" class="alert" role="alert" hidden></div>
+        <div class="dialog-foot">
+          <button id="config-cancel" class="btn outline" type="button" style="padding: 0 12px">取消</button>
+          <button id="config-save" class="btn primary" type="submit" style="padding: 0 12px">保存</button>
+        </div>
+      </form>
     </div>
-    <div id="manual-fields" class="list"></div>
-    <div class="dialog-foot">
-      <button id="config-cancel" class="btn outline" type="button" style="padding: 0 12px">取消</button>
-      <button id="config-save" class="btn primary" type="button" style="padding: 0 12px">保存</button>
-    </div>
-  </dialog>
+  </div>
 
   <!-- 日志对话框 -->
-  <dialog id="log-dialog" class="wide">
-    <div class="dialog-head">
-      <p class="dialog-title">Bot 日志</p>
-      <div class="actions">
-        <span id="log-truncated" class="hint" style="align-self: center" hidden>仅显示最近内容</span>
-        <button id="log-refresh" class="btn" type="button" aria-label="刷新日志"></button>
-        <button class="btn" type="button" data-close>关闭</button>
+  <div id="log-dialog" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="log-title">
+    <div class="modal-panel wide">
+      <div class="dialog-head">
+        <p class="dialog-title" id="log-title">Bot 日志</p>
+        <div class="actions">
+          <span id="log-truncated" class="hint" style="align-self: center" hidden>仅显示最近内容</span>
+          <button id="log-refresh" class="btn" type="button" aria-label="刷新日志"></button>
+          <button id="log-close" class="btn" type="button" data-close="log-dialog">关闭</button>
+        </div>
       </div>
+      <pre id="log-content" class="log"></pre>
     </div>
-    <pre id="log-content" class="log"></pre>
-  </dialog>
+  </div>
 
   <!-- 推送授权对话框 -->
-  <dialog id="targets-dialog" class="medium">
-    <div class="dialog-head">
-      <p class="dialog-title" id="targets-title"></p>
-      <div class="actions">
-        <button id="targets-refresh" class="btn" type="button" aria-label="刷新推送目标"></button>
-        <button class="btn" type="button" data-close>关闭</button>
+  <div id="targets-dialog" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="targets-title">
+    <div class="modal-panel medium">
+      <div class="dialog-head">
+        <p class="dialog-title" id="targets-title"></p>
+        <div class="actions">
+          <button id="targets-refresh" class="btn" type="button" aria-label="刷新推送目标"></button>
+          <button id="targets-close" class="btn" type="button" data-close="targets-dialog">关闭</button>
+        </div>
+      </div>
+      <p class="hint">与 Bot 对话过的私聊/群聊会自动授权为推送目标；删除后需再次对话才会恢复。QQ / 微信只能在最近一条入站消息的回复窗口内发送。</p>
+      <div id="targets-error" class="alert" role="alert" hidden></div>
+      <div id="targets" class="targets"></div>
+    </div>
+  </div>
+
+  <!-- 确认对话框（繁星沙箱 iframe 不含 allow-modals，window.confirm 会被拦截） -->
+  <div id="confirm-dialog" class="modal-overlay confirm-layer" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <div class="modal-panel compact">
+      <p class="dialog-title" id="confirm-title">请确认</p>
+      <p id="confirm-text" style="margin: 0; font-size: 13px"></p>
+      <div class="dialog-foot">
+        <button id="confirm-no" class="btn outline" type="button" style="padding: 0 12px">取消</button>
+        <button id="confirm-yes" class="btn primary" type="button" style="padding: 0 12px">确定</button>
       </div>
     </div>
-    <p class="hint">与 Bot 对话过的私聊/群聊会自动授权为推送目标；删除后需再次对话才会恢复。QQ / 微信只能在最近一条入站消息的回复窗口内发送。</p>
-    <div id="targets-error" class="alert" role="alert" hidden></div>
-    <div id="targets" class="targets"></div>
-  </dialog>
+  </div>
 
-  <!-- 确认对话框（iframe 沙箱不允许 window.confirm） -->
-  <dialog id="confirm-dialog">
-    <p class="dialog-title">请确认</p>
-    <p id="confirm-text" style="margin: 0; font-size: 13px"></p>
-    <div class="dialog-foot">
-      <button id="confirm-no" class="btn outline" type="button" style="padding: 0 12px">取消</button>
-      <button id="confirm-yes" class="btn primary" type="button" style="padding: 0 12px">确定</button>
-    </div>
-  </dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
 
-  <div id="toast" hidden></div>
+  <script>(() => {
+"use strict";
 
-  <script>
-// ── 宿主桥接 ──
-const HOST_TIMEOUT_MS = 60000;
-let hostChannel = null;
-let hostReadyResolve = null;
-const hostReady = new Promise((resolve) => { hostReadyResolve = resolve; });
-let requestSequence = 0;
+// Bot 设置页脚本（繁星 Stars iframe 沙箱）：
+// 主题与 --host-* 变量由繁星探针自动同步，所有 sidecar 请求走 window.stars.call，
+// 关键操作结果通过宿主命令 host.notify 触发天工原生 Toast 提醒。
 
-function applyHostContext(context) {
-  if (hostChannel && context.channel !== hostChannel) return;
-  hostChannel = context.channel;
-  const root = document.documentElement;
-  root.dataset.theme = context.theme === "dark" ? "dark" : "light";
-  Object.entries(context.tokens || {}).forEach(([name, value]) => {
-    if (typeof value === "string" && value) root.style.setProperty(`--host-${name}`, value);
-  });
-  if (typeof context.fontFamily === "string" && context.fontFamily) {
-    root.style.setProperty("--host-font-family", context.fontFamily);
+// 需高于微信 iLink 扫码长轮询超时（35s）并预留 IPC 余量。
+const SIDECAR_TIMEOUT_MS = 65000;
+const lifecycleController = new AbortController();
+const { signal } = lifecycleController;
+
+let disposed = false;
+let loadGeneration = 0;
+let logGeneration = 0;
+let scanGeneration = 0;
+let toastTimer = null;
+let pendingConfirmResolve = null;
+let lastConfirmFocus = null;
+let lastModalFocus = null;
+
+// ── 繁星桥接 ──
+
+function getStarsBridge() {
+  if (!window.stars || typeof window.stars.call !== "function") {
+    throw new Error("未检测到繁星（Stars）桥接环境");
   }
-  hostReadyResolve?.();
-  hostReadyResolve = null;
+  return window.stars;
 }
 
-window.addEventListener("message", (event) => {
-  if (event.source !== window.parent || !event.data) return;
-  if (event.data.type === "tiangong_host_context" && typeof event.data.channel === "string") {
-    applyHostContext(event.data);
-  }
-});
-window.parent.postMessage({ type: "plugin_host_ready" }, "*");
-
-async function callSidecar(operation, payload = {}) {
-  if (!hostChannel) await hostReady;
-  const raw = await new Promise((resolve, reject) => {
-    const id = `bot-${Date.now()}-${++requestSequence}`;
-    const channel = hostChannel;
-    const timeout = window.setTimeout(() => {
-      window.removeEventListener("message", handler);
-      reject(new Error("插件请求超时"));
-    }, HOST_TIMEOUT_MS);
-    const handler = (event) => {
-      if (event.source !== window.parent || !event.data || event.data.id !== id || event.data.channel !== channel) return;
-      window.clearTimeout(timeout);
-      window.removeEventListener("message", handler);
-      if (event.data.error) reject(new Error(String(event.data.error)));
-      else resolve(event.data.result ?? "");
-    };
-    window.addEventListener("message", handler);
-    window.parent.postMessage({
-      type: "plugin_call", channel, id,
-      method: `sidecar.${operation}`,
-      payload: JSON.stringify(payload),
-    }, "*");
+function callSidecar(operation, payload = {}) {
+  return getStarsBridge().call(`sidecar.${operation}`, payload, {
+    timeoutMs: SIDECAR_TIMEOUT_MS,
   });
-  return typeof raw === "string" && raw ? JSON.parse(raw) : raw;
+}
+
+function showToast(title, type = "success", detail = "") {
+  if (disposed) return;
+  const notifyType = type === "error"
+    ? "error"
+    : type === "warning"
+      ? "warning"
+      : type === "info"
+        ? "info"
+        : "success";
+  if (window.stars && typeof window.stars.execute === "function") {
+    const args = detail
+      ? { type: notifyType, title, message: detail }
+      : { type: notifyType, title };
+    void window.stars.execute("host.notify", args).catch(() => {});
+    return;
+  }
+  const node = $("toast");
+  node.textContent = detail ? `${title}：${detail}` : title;
+  node.className = notifyType === "error" ? "error" : "";
+  node.hidden = false;
+  clearToastTimer();
+  toastTimer = window.setTimeout(() => {
+    toastTimer = null;
+    if (!disposed) node.hidden = true;
+  }, notifyType === "error" ? 6000 : 3000);
+}
+
+function clearToastTimer() {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
 }
 
 // ── 小工具 ──
+
 const $ = (id) => document.getElementById(id);
-const errorText = (error) => String(error?.message || error);
+const errorText = (error) => (error instanceof Error ? error.message : String(error || "未知错误"));
+const isModalOpen = (id) => {
+  const node = $(id);
+  return Boolean(node && !node.hidden);
+};
 
 // lucide 图标（与宿主旧版 Bot 页一致）。
 const ICON_PATHS = {
@@ -295,12 +351,14 @@ const ICON_PATHS = {
   qr: '<rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/>',
   loader: '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>',
   alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+  eyeOff: '<path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.4 18.4 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a18.4 18.4 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="m1 1 22 22"/>',
 };
 
 function icon(name, extraClass = "") {
   const span = document.createElement("span");
   span.style.display = "inline-flex";
-  span.innerHTML = `<svg class="icon ${extraClass}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICON_PATHS[name]}</svg>`;
+  span.innerHTML = `<svg class="icon ${extraClass}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ""}</svg>`;
   return span.firstElementChild;
 }
 
@@ -309,9 +367,8 @@ function el(tag, attrs = {}, children = []) {
   for (const [key, value] of Object.entries(attrs)) {
     if (key === "text") node.textContent = value;
     else if (key === "hidden") node.hidden = Boolean(value);
-    else if (key === "onclick") node.onclick = value;
     else if (key === "disabled") node.disabled = Boolean(value);
-    else node.setAttribute(key, value);
+    else if (value !== undefined && value !== null) node.setAttribute(key, String(value));
   }
   for (const child of children) {
     if (child) node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
@@ -319,50 +376,101 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-function button(label, iconName, className, onclick, title) {
+function actionButton(label, iconName, className, attrs = {}, spinning = false) {
   return el("button", {
-    class: `btn ${className}`, type: "button", onclick,
-    ...(title ? { title, "aria-label": title } : {}),
-  }, [iconName ? icon(iconName) : null, label]);
+    class: `btn ${className}`.trim(),
+    type: "button",
+    ...attrs,
+  }, [iconName ? icon(iconName, spinning ? "spin" : "") : null, label]);
 }
 
 function setButtonContent(node, iconName, label, spinning = false) {
   node.replaceChildren(icon(iconName, spinning ? "spin" : ""), document.createTextNode(label));
 }
 
-let toastTimer = null;
-function toast(text, error = false) {
-  const node = $("toast");
-  node.textContent = text;
-  node.className = error ? "error" : "";
+function showAlert(node, text) {
+  if (!text) {
+    node.replaceChildren();
+    node.hidden = true;
+    return;
+  }
+  node.replaceChildren(icon("alert"), el("span", { text }));
   node.hidden = false;
-  window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => { node.hidden = true; }, error ? 6000 : 3000);
+}
+
+// 安全解析 sidecar 返回的二维码 SVG，仅保留矢量图形白名单元素，拒绝脚本和事件属性。
+const ALLOWED_QR_TAGS = new Set(["svg", "rect", "path", "g", "circle", "polygon", "polyline", "line", "defs", "title"]);
+const ALLOWED_QR_ATTRS = new Set([
+  "version", "viewbox", "width", "height", "x", "y", "rx", "ry",
+  "d", "fill", "stroke", "stroke-width", "shape-rendering", "points",
+  "cx", "cy", "r", "x1", "y1", "x2", "y2", "transform", "opacity", "fill-opacity",
+]);
+
+function sanitizeQrNode(node) {
+  if (node.nodeType !== 1) return null;
+  const tag = node.localName.toLowerCase();
+  if (!ALLOWED_QR_TAGS.has(tag)) return null;
+  const clean = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const attr of Array.from(node.attributes)) {
+    const name = attr.name.toLowerCase();
+    if (name.startsWith("on") || !ALLOWED_QR_ATTRS.has(name)) continue;
+    const value = attr.value;
+    if (/^\s*(javascript|vbscript):/i.test(value)) continue;
+    clean.setAttribute(attr.name === "viewBox" ? "viewBox" : attr.name, value);
+  }
+  for (const child of Array.from(node.childNodes)) {
+    const sanitized = sanitizeQrNode(child);
+    if (sanitized) clean.appendChild(sanitized);
+  }
+  return clean;
+}
+
+function renderQrSvg(container, rawSvg) {
+  if (typeof rawSvg !== "string" || !rawSvg.trim()) {
+    throw new Error("二维码内容为空");
+  }
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(rawSvg, "image/svg+xml");
+  const root = doc.documentElement;
+  if (!root || root.localName.toLowerCase() !== "svg" || doc.querySelector("parsererror")) {
+    throw new Error("二维码内容格式无效");
+  }
+  const clean = sanitizeQrNode(root);
+  if (!clean || !clean.childNodes.length) {
+    throw new Error("二维码图形为空");
+  }
+  container.replaceChildren(clean);
+}
+
+// ── 确认对话框 ──
+
+function resolveConfirm(value) {
+  const resolver = pendingConfirmResolve;
+  pendingConfirmResolve = null;
+  const dialog = $("confirm-dialog");
+  if (dialog) dialog.hidden = true;
+  const focusTarget = lastConfirmFocus;
+  lastConfirmFocus = null;
+  if (!disposed && focusTarget && focusTarget.isConnected) {
+    focusTarget.focus?.();
+  }
+  if (resolver) resolver(Boolean(value));
 }
 
 function confirmAction(text) {
-  const dialog = $("confirm-dialog");
+  if (disposed) return Promise.resolve(false);
+  if (pendingConfirmResolve) resolveConfirm(false);
   $("confirm-text").textContent = text;
+  lastConfirmFocus = document.activeElement;
+  $("confirm-dialog").hidden = false;
+  $("confirm-no").focus();
   return new Promise((resolve) => {
-    const finish = (value) => {
-      dialog.removeEventListener("close", onClose);
-      if (dialog.open) dialog.close();
-      resolve(value);
-    };
-    const onClose = () => finish(false);
-    $("confirm-yes").onclick = () => finish(true);
-    $("confirm-no").onclick = () => finish(false);
-    dialog.addEventListener("close", onClose);
-    dialog.showModal();
+    pendingConfirmResolve = resolve;
   });
 }
 
-function showAlert(node, text) {
-  node.replaceChildren(icon("alert"), el("span", { text }));
-  node.hidden = !text;
-}
-
 // ── 平台定义 ──
+
 const CONNECTION_BADGE = {
   running: ["运行中", "success"],
   stopped: ["已停止", ""],
@@ -399,53 +507,99 @@ const PLATFORM_FORMS = {
 
 let platforms = [];
 let targets = [];
-let loading = false;
+const busyPlatforms = new Set();
+const deletingTargets = new Set();
 
-function platformName(id) {
-  return platforms.find((item) => item.id === id)?.name || id;
+function findPlatform(id) {
+  return platforms.find((item) => item.id === id) || null;
 }
 
 // 旧版 Bot 迁移说明：来源实例、凭据来源与未迁移的同平台实例。
 function migrationText(marker) {
-  if (!marker) return "";
+  if (!marker || typeof marker !== "object") return "";
   const source = marker.credentials === "manual" ? "手工配置" : "扫码凭据";
   let text = `已从旧版 Bot「${marker.source}」迁移${source}${marker.targets ? "及推送目标" : "（无推送目标）"}`;
-  if (marker.skipped && marker.skipped.length > 0) {
+  if (Array.isArray(marker.skipped) && marker.skipped.length > 0) {
     text += `；同平台的其他旧实例未迁移：${marker.skipped.join("、")}`;
   }
   return text;
 }
 
 // ── 列表 ──
+
 function renderPlatforms() {
+  if (disposed) return;
   const container = $("platforms");
+  if (!platforms.length) {
+    container.replaceChildren(el("div", { class: "card" }, [el("div"), el("div", { class: "hint", text: "暂无可用的 Bot 平台" })]));
+    return;
+  }
   container.replaceChildren();
   for (const platform of platforms) {
-    const [badgeText, badgeClass] = CONNECTION_BADGE[platform.connection] || [platform.connection, ""];
+    const busy = busyPlatforms.has(platform.id);
+    const [badgeText, badgeClass] = CONNECTION_BADGE[platform.connection] || [String(platform.connection || ""), ""];
     const targetCount = targets.filter((item) => item.platform === platform.id).length;
     const description = !platform.configured
       ? "尚未配置，点击“配置”扫码或填写凭据"
       : CONNECTION_DESC[platform.connection]
-        || `账号 ${platform.account} · ${targetCount} 个推送目标`;
+        || `账号 ${platform.account || "已配置"} · ${targetCount} 个推送目标`;
     const actions = [];
     if (!platform.configured) {
-      actions.push(button("配置", "settings", "outline", () => openConfig(platform)));
+      actions.push(actionButton("配置", "settings", "outline", {
+        "data-action": "config",
+        "data-platform": platform.id,
+        disabled: busy,
+      }));
     } else {
       actions.push(platform.enabled
-        ? button("停止", "square", "stop", () => setEnabled(platform, false), `停止 ${platform.name}`)
-        : button("启动", "play", "start", () => setEnabled(platform, true), `启动 ${platform.name}`));
-      actions.push(button("日志", "file", "", openLog, "查看日志"));
-      actions.push(button("推送授权", "message", "", () => openTargets(platform), "管理推送授权"));
-      actions.push(button("配置", "settings", "", () => openConfig(platform), "编辑配置"));
-      actions.push(button("解除绑定", "unlink", "danger", () => clearCredentials(platform), "解除绑定"));
+        ? actionButton("停止", "square", "stop", {
+          "data-action": "stop",
+          "data-platform": platform.id,
+          title: `停止 ${platform.name}`,
+          "aria-label": `停止 ${platform.name}`,
+          disabled: busy,
+        })
+        : actionButton("启动", "play", "start", {
+          "data-action": "start",
+          "data-platform": platform.id,
+          title: `启动 ${platform.name}`,
+          "aria-label": `启动 ${platform.name}`,
+          disabled: busy,
+        }));
+      actions.push(actionButton("日志", "file", "", {
+        "data-action": "log",
+        "data-platform": platform.id,
+        title: "查看日志",
+        "aria-label": "查看日志",
+      }));
+      actions.push(actionButton("推送授权", "message", "", {
+        "data-action": "targets",
+        "data-platform": platform.id,
+        title: "管理推送授权",
+        "aria-label": "管理推送授权",
+      }));
+      actions.push(actionButton("配置", "settings", "", {
+        "data-action": "config",
+        "data-platform": platform.id,
+        title: "编辑配置",
+        "aria-label": "编辑配置",
+        disabled: busy,
+      }));
+      actions.push(actionButton("解除绑定", "unlink", "danger", {
+        "data-action": "unbind",
+        "data-platform": platform.id,
+        title: "解除绑定",
+        "aria-label": "解除绑定",
+        disabled: busy,
+      }));
     }
-    container.appendChild(el("div", { class: "card" }, [
+    container.appendChild(el("div", { class: "card", "data-platform": platform.id }, [
       icon("bot", "bot-icon"),
       el("div", { class: "card-main" }, [
         el("div", { class: "card-line" }, [
           el("span", { class: "card-name", text: platform.name }),
           el("span", { class: "badge outline", text: platform.id }),
-          el("span", { class: `badge ${badgeClass}`, text: badgeText }),
+          el("span", { class: `badge ${badgeClass}`.trim(), text: badgeText }),
         ]),
         el("div", { class: "card-desc", text: description, title: description }),
       ]),
@@ -455,71 +609,139 @@ function renderPlatforms() {
 }
 
 async function refresh() {
-  loading = true;
+  if (disposed) return "stale";
+  const gen = ++loadGeneration;
   setButtonContent($("refresh-btn"), "refresh", "刷新", true);
   $("refresh-btn").disabled = true;
   try {
     const status = await callSidecar("status");
-    platforms = status.platforms || [];
-    targets = status.targets || [];
-    showAlert($("server-alert"), status.server_available
+    if (disposed || gen !== loadGeneration) return "stale";
+    const data = status && typeof status === "object" ? status : {};
+    platforms = Array.isArray(data.platforms) ? data.platforms : [];
+    targets = Array.isArray(data.targets) ? data.targets : [];
+    showAlert($("server-alert"), data.server_available
       ? ""
       : "天工 Server 未运行：请在设置中开启 Server（或运行 tiangong server），Bot 才能接收消息。");
     showAlert($("load-error"), "");
     renderPlatforms();
-    if ($("targets-dialog").open) renderTargets();
+    if (isModalOpen("targets-dialog") && targetsPlatformId) {
+      const latest = findPlatform(targetsPlatformId);
+      if (latest) $("targets-title").textContent = `${latest.name} 推送授权`;
+      renderTargets();
+    }
+    return "ok";
   } catch (error) {
+    if (disposed || gen !== loadGeneration) return "stale";
     showAlert($("load-error"), `加载 Bot 失败：${errorText(error)}`);
+    return "error";
   } finally {
-    loading = false;
-    setButtonContent($("refresh-btn"), "refresh", "刷新");
-    $("refresh-btn").disabled = false;
+    if (!disposed && gen === loadGeneration) {
+      setButtonContent($("refresh-btn"), "refresh", "刷新");
+      $("refresh-btn").disabled = false;
+    }
   }
 }
 
 async function setEnabled(platform, enabled) {
+  if (disposed || !platform || busyPlatforms.has(platform.id)) return;
+  busyPlatforms.add(platform.id);
+  renderPlatforms();
   try {
     await callSidecar("set_enabled", { platform: platform.id, enabled });
-    toast(`“${platform.name}”已${enabled ? "启动" : "停止"}`);
+    if (disposed) return;
+    showToast(`“${platform.name}”已${enabled ? "启动" : "停止"}`, "success");
   } catch (error) {
-    toast(`${enabled ? "启动" : "停止"}失败：${errorText(error)}`, true);
+    if (disposed) return;
+    showToast(`${enabled ? "启动" : "停止"}“${platform.name}”失败`, "error", errorText(error));
   }
-  await refresh();
+  if (!disposed) {
+    try {
+      await refresh();
+    } finally {
+      busyPlatforms.delete(platform.id);
+      if (!disposed) renderPlatforms();
+    }
+  } else {
+    busyPlatforms.delete(platform.id);
+  }
 }
 
 async function clearCredentials(platform) {
-  if (!await confirmAction(`确定解除“${platform.name}”的绑定？凭据会被删除，推送目标保留。`)) return;
+  if (disposed || !platform || busyPlatforms.has(platform.id)) return;
+  const confirmed = await confirmAction(`确定解除“${platform.name}”的绑定？凭据会被删除，推送目标保留。`);
+  if (!confirmed || disposed || busyPlatforms.has(platform.id)) return;
+  busyPlatforms.add(platform.id);
+  renderPlatforms();
   try {
     await callSidecar("clear_credentials", { platform: platform.id });
-    toast(`已解除“${platform.name}”绑定`);
+    if (disposed) return;
+    showToast(`已解除“${platform.name}”绑定`, "success");
   } catch (error) {
-    toast(`解除绑定失败：${errorText(error)}`, true);
+    if (disposed) return;
+    showToast(`解除“${platform.name}”绑定失败`, "error", errorText(error));
   }
-  await refresh();
+  if (!disposed) {
+    try {
+      await refresh();
+    } finally {
+      busyPlatforms.delete(platform.id);
+      if (!disposed) renderPlatforms();
+    }
+  } else {
+    busyPlatforms.delete(platform.id);
+  }
 }
 
 // ── 配置对话框 ──
-const config = { platform: null, session: null, timer: null, state: "idle" };
+
+const config = {
+  platform: null,
+  session: null,
+  timer: null,
+  state: "idle",
+  error: "",
+  savingManual: false,
+};
 
 function stopScan() {
-  if (config.timer) window.clearTimeout(config.timer);
-  config.timer = null;
+  scanGeneration += 1;
+  if (config.timer !== null) {
+    window.clearTimeout(config.timer);
+    config.timer = null;
+  }
   config.session = null;
 }
 
+function isConfigLocked() {
+  return config.state === "saving" || config.savingManual;
+}
+
 function renderConfig() {
+  if (disposed) return;
   const state = config.state;
   const scanMode = state !== "idle";
-  const busy = state === "starting" || state === "saving";
-  $("manual-btn").hidden = !scanMode || busy;
+  const scanBusy = state === "starting" || state === "saving";
+  const locked = isConfigLocked();
+
+  $("manual-btn").hidden = !scanMode || scanBusy || config.savingManual;
   $("manual-fields").hidden = scanMode;
   $("config-save").hidden = scanMode;
-  $("config-cancel").disabled = state === "saving";
+  $("config-cancel").disabled = locked;
+  $("config-save").disabled = config.savingManual;
+  $("config-save").textContent = config.savingManual
+    ? (config.platform?.configured ? "更新中..." : "保存中...")
+    : (config.platform?.configured ? "更新" : "保存");
+
+  $("manual-fields").querySelectorAll("input, button").forEach((node) => {
+    node.disabled = config.savingManual;
+  });
+
   const scan = $("scan-btn");
-  scan.disabled = busy;
+  scan.disabled = scanBusy || config.savingManual;
   scan.className = `btn ${scanMode ? "outline" : "primary"}`;
   const label = state === "starting" ? "生成中..." : state === "saving" ? "连接中..." : scanMode ? "重新生成" : "扫码配置";
-  setButtonContent(scan, busy ? "loader" : scanMode ? "refresh" : "qr", label, busy);
+  setButtonContent(scan, scanBusy ? "loader" : scanMode ? "refresh" : "qr", label, scanBusy);
+
   $("qr-wrap").hidden = state !== "pending";
   const busyLine = $("scan-busy");
   busyLine.hidden = state !== "saving";
@@ -535,82 +757,145 @@ function renderConfig() {
   }
 }
 
-function openConfig(platform) {
-  stopScan();
-  config.platform = platform;
-  config.state = "idle";
-  const form = PLATFORM_FORMS[platform.id] || { fields: [] };
-  $("config-title").textContent = platform.configured ? `编辑 ${platform.name} Bot` : `配置 ${platform.name} Bot`;
-  const migrated = migrationText(platform.migrated_from);
-  $("config-migrated").textContent = migrated;
-  $("config-migrated").hidden = !migrated;
-  $("manual-fields").replaceChildren(...form.fields.map((field) =>
-    el("label", { class: "field" }, [
+function buildManualField(platform, field) {
+  const placeholder = platform.configured
+    ? (field.secret
+      ? (platform.id === "weixin" && platform.account
+        ? `当前：${platform.account}（已脱敏，重新填写以替换）`
+        : "已保存，重新填写以替换")
+      : `当前：${platform.account || ""}`)
+    : "";
+  const input = el("input", {
+    id: `field-${field.key}`,
+    class: "input",
+    autocomplete: field.secret ? "new-password" : "off",
+    ...(field.secret ? { type: "password", spellcheck: "false" } : { type: "text" }),
+    ...(placeholder ? { placeholder } : {}),
+  });
+  if (!field.secret) {
+    return el("label", { class: "field" }, [
       el("span", { class: "label" }, [field.label, el("span", { class: "required", text: "*" })]),
-      el("input", {
-        id: `field-${field.key}`, class: "input", autocomplete: "off",
-        ...(field.secret ? { type: "password" } : {}),
-        ...(platform.configured ? { placeholder: field.secret ? "已保存，重新填写以替换" : `当前：${platform.account}` } : {}),
-      }),
-    ])));
-  $("config-save").textContent = platform.configured ? "更新" : "保存";
-  renderConfig();
-  $("config-dialog").showModal();
+      input,
+    ]);
+  }
+  const toggle = el("button", {
+    class: "btn outline icon-only",
+    type: "button",
+    "data-toggle-secret": `field-${field.key}`,
+    "aria-label": `显示 ${field.label}`,
+    "aria-pressed": "false",
+    title: `显示 ${field.label}`,
+  }, [icon("eye")]);
+  return el("div", { class: "field" }, [
+    el("label", { class: "label", for: `field-${field.key}` }, [field.label, el("span", { class: "required", text: "*" })]),
+    el("div", { class: "input-row" }, [input, toggle]),
+  ]);
 }
 
-function closeConfig() {
+function openConfig(platform, trigger = null) {
+  if (disposed || !platform) return;
+  stopScan();
+  config.platform = findPlatform(platform.id) || platform;
+  config.state = "idle";
+  config.error = "";
+  config.savingManual = false;
+  showAlert($("config-error"), "");
+  $("qr").replaceChildren();
+
+  const current = config.platform;
+  const form = PLATFORM_FORMS[current.id] || { fields: [] };
+  $("config-title").textContent = current.configured ? `编辑 ${current.name} Bot` : `配置 ${current.name} Bot`;
+  const migrated = migrationText(current.migrated_from);
+  $("config-migrated").textContent = migrated;
+  $("config-migrated").hidden = !migrated;
+  $("manual-fields").replaceChildren(...form.fields.map((field) => buildManualField(current, field)));
+  renderConfig();
+
+  lastModalFocus = trigger || document.activeElement;
+  $("config-dialog").hidden = false;
+  const firstInput = $("manual-fields").querySelector("input");
+  if (firstInput) firstInput.focus();
+  else $("scan-btn").focus();
+}
+
+function closeConfig({ force = false, restoreFocus = true } = {}) {
+  if (!force && isConfigLocked()) return;
   stopScan();
   config.state = "idle";
-  $("config-dialog").close();
+  config.error = "";
+  config.savingManual = false;
+  config.platform = null;
+  $("qr").replaceChildren();
+  showAlert($("config-error"), "");
+  $("config-dialog").hidden = true;
+  const target = lastModalFocus;
+  lastModalFocus = null;
+  if (restoreFocus && !disposed && target && target.isConnected) {
+    target.focus?.();
+  }
 }
 
 async function beginScan() {
+  if (disposed || !config.platform || config.savingManual || config.state === "starting" || config.state === "saving") return;
   stopScan();
+  const gen = scanGeneration;
   const platform = config.platform;
   config.state = "starting";
+  config.error = "";
+  showAlert($("config-error"), "");
   renderConfig();
   try {
     const session = await callSidecar("provision_begin", { platform: platform.id });
-    if (config.platform !== platform || !$("config-dialog").open) return;
-    $("qr").innerHTML = session.qr_svg;
-    delete session.qr_svg;
+    if (disposed || gen !== scanGeneration || !isModalOpen("config-dialog")) return;
+    if (!session || typeof session !== "object") {
+      throw new Error("扫码会话响应无效");
+    }
+    renderQrSvg($("qr"), session.qr_svg);
+    const pollSession = { ...session };
+    delete pollSession.qr_svg;
     $("scan-hint").textContent = PLATFORM_FORMS[platform.id]?.scan || "等待扫码授权";
-    config.session = session;
+    config.session = pollSession;
     config.state = "pending";
     renderConfig();
-    config.timer = window.setTimeout(() => pollScan(session), (session.interval || 5) * 1000);
+    const waitMs = Math.max(1, Number(pollSession.interval) || 5) * 1000;
+    config.timer = window.setTimeout(() => void pollScan(pollSession, gen), waitMs);
   } catch (error) {
+    if (disposed || gen !== scanGeneration || !isModalOpen("config-dialog")) return;
     config.state = "error";
     config.error = `生成二维码失败：${errorText(error)}`;
     renderConfig();
   }
 }
 
-async function pollScan(session) {
-  if (config.session !== session) return;
+async function pollScan(session, gen) {
+  if (disposed || gen !== scanGeneration || config.session !== session || !isModalOpen("config-dialog")) return;
   const platform = config.platform;
+  if (!platform) return;
+  config.timer = null;
   try {
     const result = await callSidecar("provision_poll", { platform: platform.id, session });
-    if (config.session !== session) return;
-    if (result.status === "pending") {
-      const wait = (result.retry_after || session.interval || 5) * 1000;
-      config.timer = window.setTimeout(() => pollScan(session), wait);
+    if (disposed || gen !== scanGeneration || config.session !== session) return;
+    if (result && result.status === "pending") {
+      const waitSec = Math.max(1, Number(result.retry_after || session.interval) || 5);
+      config.timer = window.setTimeout(() => void pollScan(session, gen), waitSec * 1000);
       return;
     }
-    stopScan();
-    if (result.status === "success") {
+    if (result && result.status === "success") {
+      config.session = null;
       config.state = "saving";
       renderConfig();
       await refresh();
-      toast(`“${platform.name}”扫码配置完成，已连接并启动`);
-      closeConfig();
+      if (disposed) return;
+      showToast(`“${platform.name}”扫码配置完成`, "success", "已连接并启动");
+      closeConfig({ force: true });
       return;
     }
-    config.state = result.status === "expired" ? "expired" : "error";
-    config.error = result.message || "授权失败";
+    stopScan();
+    config.state = result && result.status === "expired" ? "expired" : "error";
+    config.error = (result && result.message) || "授权失败";
     renderConfig();
   } catch (error) {
-    if (config.session !== session) return;
+    if (disposed || gen !== scanGeneration || config.session !== session) return;
     stopScan();
     config.state = "error";
     config.error = `轮询失败：${errorText(error)}`;
@@ -618,84 +903,129 @@ async function pollScan(session) {
   }
 }
 
-async function saveManual() {
+async function saveManual(event) {
+  if (event) event.preventDefault();
+  if (disposed || config.savingManual || config.state !== "idle" || !config.platform) return;
   const platform = config.platform;
-  const form = PLATFORM_FORMS[platform.id];
+  const form = PLATFORM_FORMS[platform.id] || { fields: [] };
   const credentials = {};
+  showAlert($("config-error"), "");
+
   for (const field of form.fields) {
-    const value = $(`field-${field.key}`).value.trim();
+    const input = $(`field-${field.key}`);
+    const value = input ? input.value.trim() : "";
     if (!value) {
-      toast(`配置不完整：请填写 ${field.label}`, true);
+      showAlert($("config-error"), `配置不完整：请填写 ${field.label}`);
+      input?.focus();
       return;
     }
     credentials[field.key] = value;
   }
-  const save = $("config-save");
-  save.disabled = true;
+
+  config.savingManual = true;
+  renderConfig();
   try {
     await callSidecar("save_credentials", { platform: platform.id, credentials });
-    toast(`“${platform.name}”配置已${platform.configured ? "更新" : "保存"}`);
-    closeConfig();
+    if (disposed) return;
+    showToast(`“${platform.name}”配置已${platform.configured ? "更新" : "保存"}`, "success");
+    config.savingManual = false;
+    closeConfig({ force: true });
     await refresh();
   } catch (error) {
-    toast(`保存失败：${errorText(error)}`, true);
-  } finally {
-    save.disabled = false;
+    if (disposed) return;
+    const msg = errorText(error);
+    config.savingManual = false;
+    renderConfig();
+    showAlert($("config-error"), `保存失败：${msg}`);
+    showToast(`保存“${platform.name}”失败`, "error", msg);
   }
 }
 
-$("scan-btn").onclick = beginScan;
-$("manual-btn").onclick = () => { stopScan(); config.state = "idle"; renderConfig(); };
-$("config-cancel").onclick = closeConfig;
-$("config-save").onclick = saveManual;
-$("config-dialog").addEventListener("cancel", (event) => {
-  if (config.state === "saving") event.preventDefault();
-  else stopScan();
-});
-
 // ── 日志对话框 ──
+
 async function loadLog() {
+  if (disposed) return;
+  const gen = ++logGeneration;
   const refreshButton = $("log-refresh");
   setButtonContent(refreshButton, "refresh", "刷新", true);
   refreshButton.disabled = true;
   const content = $("log-content");
   try {
     const log = await callSidecar("read_log");
-    content.textContent = log.content || "暂无日志";
-    $("log-truncated").hidden = !log.truncated;
+    if (disposed || gen !== logGeneration) return;
+    const data = log && typeof log === "object" ? log : {};
+    content.textContent = data.content || "暂无日志";
+    $("log-truncated").hidden = !data.truncated;
   } catch (error) {
+    if (disposed || gen !== logGeneration) return;
     content.textContent = `读取日志失败：${errorText(error)}`;
+    $("log-truncated").hidden = true;
   } finally {
-    setButtonContent(refreshButton, "refresh", "刷新");
-    refreshButton.disabled = false;
-    window.requestAnimationFrame(() => { content.scrollTop = content.scrollHeight; });
+    if (!disposed && gen === logGeneration) {
+      setButtonContent(refreshButton, "refresh", "刷新");
+      refreshButton.disabled = false;
+      window.requestAnimationFrame(() => {
+        if (!disposed && gen === logGeneration) {
+          content.scrollTop = content.scrollHeight;
+        }
+      });
+    }
   }
 }
 
-function openLog() {
-  $("log-content").textContent = "正在加载日志";
-  $("log-dialog").showModal();
-  loadLog();
+function openLog(trigger = null) {
+  if (disposed) return;
+  $("log-content").textContent = "正在加载日志...";
+  $("log-truncated").hidden = true;
+  lastModalFocus = trigger || document.activeElement;
+  $("log-dialog").hidden = false;
+  $("log-close").focus();
+  void loadLog();
 }
-$("log-refresh").onclick = loadLog;
+
+function closeLog({ restoreFocus = true } = {}) {
+  logGeneration += 1;
+  $("log-dialog").hidden = true;
+  const target = lastModalFocus;
+  lastModalFocus = null;
+  if (restoreFocus && !disposed && target && target.isConnected) {
+    target.focus?.();
+  }
+}
 
 // ── 推送授权对话框 ──
-let targetsPlatform = null;
+
+let targetsPlatformId = null;
+let refreshingTargets = false;
 
 function renderTargets() {
+  if (disposed || !targetsPlatformId) return;
   const list = $("targets");
-  const own = targets.filter((item) => item.platform === targetsPlatform.id);
+  const own = targets.filter((item) => item.platform === targetsPlatformId);
   if (own.length === 0) {
     list.replaceChildren(el("div", { class: "empty", text: "暂无已发现的推送目标" }));
     return;
   }
   list.replaceChildren(...own.map((target) => {
+    const deleting = deletingTargets.has(target.target_id);
     const badges = [el("span", { class: "badge outline", text: target.kind === "group" ? "群聊" : "私聊" })];
     if (target.availability === "reply_window") badges.push(el("span", { class: "badge", text: "回复窗口" }));
     else if (target.availability && target.availability !== "ready") badges.push(el("span", { class: "badge", text: "暂不可用" }));
     const label = target.label || target.target_id;
-    const remove = button("删除", "trash", "danger", () => deleteTarget(target, remove), "删除推送授权");
-    return el("div", { class: "target" }, [
+    const remove = actionButton(
+      deleting ? "删除中" : "删除",
+      deleting ? "loader" : "trash",
+      "danger",
+      {
+        "data-action": "delete-target",
+        "data-target-id": target.target_id,
+        title: "删除推送授权",
+        "aria-label": `删除 ${label} 的推送授权`,
+        disabled: deleting,
+      },
+      deleting,
+    );
+    return el("div", { class: "target", "data-target-id": target.target_id }, [
       el("div", { style: "min-width: 0" }, [
         el("div", { class: "card-line" }, [el("span", { class: "target-label", text: label, title: label }), ...badges]),
         el("div", { class: "card-desc", text: `最近使用：${target.last_seen_at || "—"}${target.limitation ? ` · ${target.limitation}` : ""}` }),
@@ -705,48 +1035,189 @@ function renderTargets() {
   }));
 }
 
-async function deleteTarget(target, node) {
-  if (!await confirmAction(`确定删除“${target.label || target.target_id}”的推送授权？`)) return;
-  setButtonContent(node, "loader", "删除中", true);
-  node.disabled = true;
+async function deleteTarget(target) {
+  if (disposed || !target || deletingTargets.has(target.target_id)) return;
+  const label = target.label || target.target_id;
+  const confirmed = await confirmAction(`确定删除“${label}”的推送授权？`);
+  if (!confirmed || disposed || deletingTargets.has(target.target_id)) return;
+  deletingTargets.add(target.target_id);
   showAlert($("targets-error"), "");
+  renderTargets();
   try {
     await callSidecar("delete_push_target", { target_id: target.target_id });
+    if (disposed) return;
+    showToast("已删除推送授权", "success", label);
     await refresh();
   } catch (error) {
-    showAlert($("targets-error"), errorText(error));
-    setButtonContent(node, "trash", "删除");
-    node.disabled = false;
+    if (disposed) return;
+    const msg = errorText(error);
+    showAlert($("targets-error"), msg);
+    showToast("删除推送授权失败", "error", msg);
+  } finally {
+    deletingTargets.delete(target.target_id);
+    if (!disposed && isModalOpen("targets-dialog")) {
+      renderTargets();
+    }
   }
 }
 
-function openTargets(platform) {
-  targetsPlatform = platform;
+function openTargets(platform, trigger = null) {
+  if (disposed || !platform) return;
+  targetsPlatformId = platform.id;
   $("targets-title").textContent = `${platform.name} 推送授权`;
   showAlert($("targets-error"), "");
   renderTargets();
-  $("targets-dialog").showModal();
+  lastModalFocus = trigger || document.activeElement;
+  $("targets-dialog").hidden = false;
+  $("targets-close").focus();
+}
+
+function closeTargets({ restoreFocus = true } = {}) {
+  targetsPlatformId = null;
+  showAlert($("targets-error"), "");
+  $("targets-dialog").hidden = true;
+  const target = lastModalFocus;
+  lastModalFocus = null;
+  if (restoreFocus && !disposed && target && target.isConnected) {
+    target.focus?.();
+  }
 }
 
 async function refreshTargets() {
+  if (disposed || refreshingTargets) return;
+  refreshingTargets = true;
   const node = $("targets-refresh");
   setButtonContent(node, "refresh", "刷新", true);
   node.disabled = true;
-  await refresh();
-  setButtonContent(node, "refresh", "刷新");
-  node.disabled = false;
+  showAlert($("targets-error"), "");
+  try {
+    const result = await refresh();
+    if (result === "error" && !disposed && isModalOpen("targets-dialog")) {
+      showAlert($("targets-error"), "刷新推送目标失败，请稍后重试");
+    }
+  } finally {
+    refreshingTargets = false;
+    if (!disposed) {
+      setButtonContent(node, "refresh", "刷新");
+      node.disabled = false;
+    }
+  }
 }
-$("targets-refresh").onclick = refreshTargets;
+
+// ── 事件绑定与卸载清理 ──
+
+$("platforms").addEventListener("click", (event) => {
+  const target = event.target instanceof Element
+    ? event.target.closest("button[data-action][data-platform]")
+    : null;
+  if (!target || target.disabled) return;
+  const platform = findPlatform(target.dataset.platform);
+  if (!platform) return;
+  const action = target.dataset.action;
+  if (action === "start") void setEnabled(platform, true);
+  else if (action === "stop") void setEnabled(platform, false);
+  else if (action === "log") openLog(target);
+  else if (action === "targets") openTargets(platform, target);
+  else if (action === "config") openConfig(platform, target);
+  else if (action === "unbind") void clearCredentials(platform);
+}, { signal });
+
+$("targets").addEventListener("click", (event) => {
+  const button = event.target instanceof Element
+    ? event.target.closest('button[data-action="delete-target"][data-target-id]')
+    : null;
+  if (!button || button.disabled) return;
+  const target = targets.find((item) => item.target_id === button.dataset.targetId);
+  if (target) void deleteTarget(target);
+}, { signal });
+
+$("manual-fields").addEventListener("click", (event) => {
+  const toggle = event.target instanceof Element
+    ? event.target.closest("button[data-toggle-secret]")
+    : null;
+  if (!toggle || toggle.disabled) return;
+  const input = $(toggle.dataset.toggleSecret);
+  if (!input) return;
+  const nextVisible = input.type === "password";
+  input.type = nextVisible ? "text" : "password";
+  toggle.setAttribute("aria-pressed", String(nextVisible));
+  const fieldLabel = (toggle.getAttribute("aria-label") || "").replace(/^(显示|隐藏)\s*/, "");
+  const nextLabel = `${nextVisible ? "隐藏" : "显示"}${fieldLabel ? ` ${fieldLabel}` : ""}`;
+  toggle.setAttribute("aria-label", nextLabel);
+  toggle.title = nextLabel;
+  toggle.replaceChildren(icon(nextVisible ? "eyeOff" : "eye"));
+}, { signal });
+
+$("refresh-btn").addEventListener("click", () => void refresh(), { signal });
+$("scan-btn").addEventListener("click", () => void beginScan(), { signal });
+$("manual-btn").addEventListener("click", () => {
+  if (isConfigLocked()) return;
+  stopScan();
+  config.state = "idle";
+  config.error = "";
+  renderConfig();
+}, { signal });
+$("config-cancel").addEventListener("click", () => closeConfig(), { signal });
+$("config-form").addEventListener("submit", (event) => void saveManual(event), { signal });
+$("log-refresh").addEventListener("click", () => void loadLog(), { signal });
+$("targets-refresh").addEventListener("click", () => void refreshTargets(), { signal });
+$("confirm-yes").addEventListener("click", () => resolveConfirm(true), { signal });
+$("confirm-no").addEventListener("click", () => resolveConfirm(false), { signal });
+
+document.querySelectorAll("[data-close]").forEach((node) => {
+  node.addEventListener("click", () => {
+    const id = node.getAttribute("data-close");
+    if (id === "log-dialog") closeLog();
+    else if (id === "targets-dialog") closeTargets();
+  }, { signal });
+});
+
+$("config-dialog").addEventListener("click", (event) => {
+  if (event.target === $("config-dialog")) closeConfig();
+}, { signal });
+$("log-dialog").addEventListener("click", (event) => {
+  if (event.target === $("log-dialog")) closeLog();
+}, { signal });
+$("targets-dialog").addEventListener("click", (event) => {
+  if (event.target === $("targets-dialog")) closeTargets();
+}, { signal });
+$("confirm-dialog").addEventListener("click", (event) => {
+  if (event.target === $("confirm-dialog")) resolveConfirm(false);
+}, { signal });
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (isModalOpen("confirm-dialog")) {
+    event.preventDefault();
+    resolveConfirm(false);
+  } else if (isModalOpen("config-dialog")) {
+    event.preventDefault();
+    closeConfig();
+  } else if (isModalOpen("targets-dialog")) {
+    event.preventDefault();
+    closeTargets();
+  } else if (isModalOpen("log-dialog")) {
+    event.preventDefault();
+    closeLog();
+  }
+}, { signal });
+
+window.addEventListener("pagehide", () => {
+  disposed = true;
+  stopScan();
+  clearToastTimer();
+  resolveConfirm(false);
+  lifecycleController.abort();
+}, { once: true });
 
 // ── 初始化 ──
-document.querySelectorAll("[data-close]").forEach((node) => {
-  node.onclick = () => node.closest("dialog").close();
-});
+
+$("scan-loader").replaceChildren(icon("loader", "spin"));
 setButtonContent($("refresh-btn"), "refresh", "刷新");
 setButtonContent($("log-refresh"), "refresh", "刷新");
 setButtonContent($("targets-refresh"), "refresh", "刷新");
-$("refresh-btn").onclick = refresh;
-refresh();
+void refresh();
+})();
   </script>
 </body>
 </html>
