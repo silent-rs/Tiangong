@@ -4872,78 +4872,79 @@ pub async fn bridge_unsubscribe(
 }
 
 // ---------------------------------------------------------------------------
-// ChatGPT（Codex）账号登录
+// ChatGPT 官方 OAuth（Sign in with ChatGPT / SIWC）账号登录
 // ---------------------------------------------------------------------------
 
 /// 查询 ChatGPT 账号登录状态（不含令牌）。
 #[tauri::command]
-pub async fn codex_auth_status() -> Result<tiangong_llm::providers::codex::CodexAuthStatus, String>
-{
-    Ok(tiangong_llm::providers::codex::status().await)
+pub async fn chatgpt_auth_status(
+) -> Result<tiangong_llm::providers::chatgpt::ChatGptAuthStatus, String> {
+    Ok(tiangong_llm::providers::chatgpt::status().await)
 }
 
-/// 发起 ChatGPT 账号登录并在系统浏览器打开授权页。
+/// 发起 ChatGPT 官方 OAuth 登录并在系统浏览器打开授权页。
 ///
-/// `method`：`browser`（默认，本地回调）或 `device`（设备码）。返回授权地址与
-/// 设备验证码，前端随后调用 [`codex_auth_wait`] 等待完成。
+/// 绑定本机 `127.0.0.1` 随机空闲端口接收回环回调，前端随后调用 [`chatgpt_auth_wait`] 等待完成
+/// （或通过 [`chatgpt_auth_complete_callback`] 手动粘贴回调地址完成）。
 #[tauri::command]
-pub async fn codex_auth_start(
+pub async fn chatgpt_auth_start(
     app: AppHandle,
-    method: Option<String>,
-) -> Result<tiangong_llm::providers::codex::CodexLoginStart, String> {
-    let start = match method.as_deref().unwrap_or("browser") {
-        "device" => tiangong_llm::providers::codex::start_device_login().await,
-        _ => tiangong_llm::providers::codex::start_browser_login().await,
-    }
-    .map_err(|err| format!("{err:#}"))?;
+) -> Result<tiangong_llm::providers::chatgpt::ChatGptLoginStart, String> {
+    let start = tiangong_llm::providers::chatgpt::start_browser_login()
+        .await
+        .map_err(|err| format!("{err:#}"))?;
     #[allow(deprecated)]
     {
         use tauri_plugin_shell::ShellExt;
         if let Err(err) = app.shell().open(start.url.clone(), None) {
             // 打不开浏览器时仍返回地址，由前端提示用户手动打开。
-            warn!(error = %err, "打开 ChatGPT 授权页失败");
+            warn!(error = %err, "打开 ChatGPT OAuth 授权页失败");
         }
     }
     Ok(start)
 }
 
+/// 手动提交浏览器授权后跳转的完整回调 URL（供远程或本机回环受阻场景使用）。
+#[tauri::command]
+pub async fn chatgpt_auth_complete_callback(
+    callback_url: String,
+) -> Result<tiangong_llm::providers::chatgpt::ChatGptAuthStatus, String> {
+    tiangong_llm::providers::chatgpt::complete_callback_url(&callback_url)
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
 /// 等待进行中的 ChatGPT 账号登录完成。
 #[tauri::command]
-pub async fn codex_auth_wait() -> Result<tiangong_llm::providers::codex::CodexAuthStatus, String> {
-    tiangong_llm::providers::codex::wait_login()
+pub async fn chatgpt_auth_wait(
+) -> Result<tiangong_llm::providers::chatgpt::ChatGptAuthStatus, String> {
+    tiangong_llm::providers::chatgpt::wait_login()
         .await
         .map_err(|err| format!("{err:#}"))
 }
 
 /// 取消进行中的 ChatGPT 账号登录。
 #[tauri::command]
-pub async fn codex_auth_cancel() -> Result<tiangong_llm::providers::codex::CodexAuthStatus, String>
-{
-    tiangong_llm::providers::codex::cancel_login().await;
-    Ok(tiangong_llm::providers::codex::status().await)
+pub async fn chatgpt_auth_cancel(
+) -> Result<tiangong_llm::providers::chatgpt::ChatGptAuthStatus, String> {
+    tiangong_llm::providers::chatgpt::cancel_login().await;
+    Ok(tiangong_llm::providers::chatgpt::status().await)
 }
 
-/// 退出 ChatGPT 账号登录并删除本地凭据。
+/// 退出 ChatGPT 账号登录：撤销远端刷新令牌并删除本地令牌。
 #[tauri::command]
-pub async fn codex_auth_logout() -> Result<tiangong_llm::providers::codex::CodexAuthStatus, String>
-{
-    tiangong_llm::providers::codex::logout()
+pub async fn chatgpt_auth_logout(
+) -> Result<tiangong_llm::providers::chatgpt::ChatGptAuthStatus, String> {
+    tiangong_llm::providers::chatgpt::logout()
         .await
         .map_err(|err| format!("{err:#}"))
 }
 
-/// 手动刷新 ChatGPT 登录令牌（工具侧令牌过期时由用户在模型管理中触发）。
+/// 手动刷新 ChatGPT 登录令牌（只读插件提示令牌过期时由用户在模型管理中触发）。
 #[tauri::command]
-pub async fn codex_auth_refresh() -> Result<tiangong_llm::providers::codex::CodexAuthStatus, String>
-{
-    tiangong_llm::providers::codex::refresh_now()
+pub async fn chatgpt_auth_refresh(
+) -> Result<tiangong_llm::providers::chatgpt::ChatGptAuthStatus, String> {
+    tiangong_llm::providers::chatgpt::refresh_now()
         .await
         .map_err(|err| format!("{err:#}"))
-}
-/// 查询 ChatGPT 账号的用量额度（模型管理中展示）。
-#[tauri::command]
-pub async fn codex_auth_usage() -> Result<tiangong_llm::providers::codex::CodexUsage, String> {
-    tiangong_llm::providers::codex::usage()
-        .await
-        .map_err(|err| err.to_string())
 }

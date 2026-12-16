@@ -20,6 +20,7 @@
       --primary-hover: color-mix(in srgb, var(--primary) 88%, var(--text));
       --accent: hsl(var(--host-accent, 210 40% 96%));
       --success: hsl(var(--host-status-success, 142 71% 45%));
+      --warning: hsl(var(--host-status-warning, 38 92% 50%));
       --danger: hsl(var(--host-destructive, 0 84% 60%));
     }
 
@@ -133,6 +134,102 @@
     .hint { color: var(--muted); font-size: 12px; margin: 0; }
     .hint.error { color: var(--danger); }
 
+    .auth-box {
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .auth-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .auth-meta { min-width: 0; flex: 1 1 auto; }
+    .auth-email { font-size: 13px; font-weight: 500; word-break: break-all; }
+    .auth-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .code-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: var(--surface-subtle);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      color: var(--text);
+    }
+    .model-row { display: flex; align-items: center; gap: 6px; }
+    .model-row .input { flex: 1 1 auto; min-width: 0; }
+
+    .usage-box {
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .usage-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .usage-title {
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .usage-limit-badge {
+      color: var(--danger);
+      font-weight: 500;
+    }
+    .usage-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .usage-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .usage-item-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .usage-item-meta {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .usage-track {
+      height: 6px;
+      width: 100%;
+      overflow: hidden;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+    }
+    .usage-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.2s ease;
+    }
+    .usage-fill.ok { background: var(--success); }
+    .usage-fill.warn { background: var(--warning); }
+    .usage-fill.danger { background: var(--danger); }
+
     .actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 
     .status { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; }
@@ -200,7 +297,7 @@
     <div class="header">
       <div class="header-main">
         <h2>OpenAI 生图</h2>
-        <p class="desc">通过 OpenAI Responses API 的 image_generation 工具生成图片。可以选择模型配置中的模型、使用已登录的 ChatGPT 账号，或手动输入端点。</p>
+        <p class="desc">通过 OpenAI Responses API 的 image_generation 工具生成图片。可选择全局 API Key 模型、使用生图插件独立仿 Codex 登录的 ChatGPT 账号，或手动输入端点。</p>
       </div>
       <button id="reload-btn" class="btn btn-sm" type="button" aria-label="刷新配置与模型列表">
         <svg id="reload-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -222,7 +319,7 @@
         </label>
         <label class="radio">
           <input type="radio" name="source" value="chatgpt" id="source-chatgpt" />
-          <span>ChatGPT 账号</span>
+          <span>ChatGPT 账号（仿 Codex）</span>
         </label>
         <label class="radio">
           <input type="radio" name="source" value="manual" id="source-manual" />
@@ -241,14 +338,57 @@
         </label>
       </div>
 
-      <!-- ChatGPT 账号 -->
+      <!-- ChatGPT 账号（插件独立仿 Codex 登录） -->
       <div id="chatgpt-section" class="sub-section" hidden>
-        <p class="hint" id="chatgpt-status"></p>
+        <div class="auth-box" id="chatgpt-auth-box">
+          <p class="hint" id="chatgpt-status"></p>
+          <div id="codex-logged-in-panel" class="auth-row" hidden>
+            <div class="auth-meta">
+              <div class="auth-email" id="codex-email"></div>
+              <p class="hint" id="codex-meta"></p>
+            </div>
+            <div class="auth-actions">
+              <button id="codex-refresh-btn" class="btn btn-sm" type="button">刷新令牌</button>
+              <button id="codex-logout-btn" class="btn btn-sm" type="button">退出</button>
+            </div>
+          </div>
+          <div id="codex-pending-panel" class="sub-section" hidden>
+            <p class="hint" id="codex-pending-hint"></p>
+            <div id="codex-user-code-wrap" hidden>
+              <span class="hint">验证码：</span>
+              <span class="code-badge" id="codex-user-code"></span>
+            </div>
+            <div class="auth-actions">
+              <button id="codex-open-btn" class="btn btn-sm" type="button" hidden>打开授权页</button>
+              <button id="codex-copy-btn" class="btn btn-sm" type="button" hidden>复制链接</button>
+              <button id="codex-cancel-btn" class="btn btn-sm" type="button">取消登录</button>
+            </div>
+          </div>
+          <div id="codex-logged-out-panel" class="auth-actions" hidden>
+            <button id="codex-browser-login-btn" class="btn btn-sm btn-primary" type="button">登录 ChatGPT（仿 Codex）</button>
+            <button id="codex-device-login-btn" class="btn btn-sm" type="button">设备码登录</button>
+          </div>
+          <p class="hint error" id="codex-auth-error" hidden></p>
+        </div>
+        <div class="usage-box" id="codex-usage-panel" hidden>
+          <div class="usage-header">
+            <span class="usage-title">
+              用量额度
+              <span id="codex-usage-limit-badge" class="usage-limit-badge" hidden>已达上限</span>
+            </span>
+            <button id="codex-usage-refresh-btn" class="btn btn-sm" type="button">刷新</button>
+          </div>
+          <div id="codex-usage-body" class="usage-list"></div>
+          <p class="hint error" id="codex-usage-error" hidden></p>
+        </div>
         <label class="field">
           <span class="label">模型</span>
-          <input id="chatgpt-model" class="input" type="text" list="chatgpt-model-list" placeholder="gpt-5.5" autocomplete="off" />
+          <div class="model-row">
+            <input id="chatgpt-model" class="input" type="text" list="chatgpt-model-list" placeholder="gpt-5.5" autocomplete="off" />
+            <button id="codex-fetch-models-btn" class="btn btn-sm" type="button" disabled>拉取模型</button>
+          </div>
           <datalist id="chatgpt-model-list"></datalist>
-          <span class="hint">使用天工中登录的 ChatGPT 账号额度生图，无需 API Key。令牌过期时需在「设置 → 模型配置 → ChatGPT」手动刷新。</span>
+          <span class="hint">生图插件独立维护仿 Codex 登录态，凭据单独存于插件数据目录（与天工对话的 ChatGPT 官方 OAuth 互不干扰），支持自动续期，无需 API Key。</span>
         </label>
       </div>
 
@@ -340,9 +480,19 @@
   let loaded = false;
   let loading = false;
   let saving = false;
+  let authBusy = false;
+  let fetchingCodexModels = false;
+  let usageLoading = false;
   let loadGeneration = 0;
+  let usageGeneration = 0;
   let hasSavedManualApiKey = false;
   let statusTimer = null;
+  let authPollTimer = null;
+  let cachedGlobalModels = [];
+  let codexStatus = { logged_in: false, login_pending: false };
+  let codexUsage = null;
+  let codexUsageError = null;
+  let pendingLoginStart = null;
 
   // ── DOM ──
 
@@ -357,6 +507,28 @@
   const globalModel = document.getElementById("global-model");
   const globalHint = document.getElementById("global-hint");
   const chatgptStatus = document.getElementById("chatgpt-status");
+  const codexLoggedInPanel = document.getElementById("codex-logged-in-panel");
+  const codexEmail = document.getElementById("codex-email");
+  const codexMeta = document.getElementById("codex-meta");
+  const codexRefreshBtn = document.getElementById("codex-refresh-btn");
+  const codexLogoutBtn = document.getElementById("codex-logout-btn");
+  const codexPendingPanel = document.getElementById("codex-pending-panel");
+  const codexPendingHint = document.getElementById("codex-pending-hint");
+  const codexUserCodeWrap = document.getElementById("codex-user-code-wrap");
+  const codexUserCode = document.getElementById("codex-user-code");
+  const codexOpenBtn = document.getElementById("codex-open-btn");
+  const codexCopyBtn = document.getElementById("codex-copy-btn");
+  const codexCancelBtn = document.getElementById("codex-cancel-btn");
+  const codexLoggedOutPanel = document.getElementById("codex-logged-out-panel");
+  const codexBrowserLoginBtn = document.getElementById("codex-browser-login-btn");
+  const codexDeviceLoginBtn = document.getElementById("codex-device-login-btn");
+  const codexAuthError = document.getElementById("codex-auth-error");
+  const codexUsagePanel = document.getElementById("codex-usage-panel");
+  const codexUsageLimitBadge = document.getElementById("codex-usage-limit-badge");
+  const codexUsageRefreshBtn = document.getElementById("codex-usage-refresh-btn");
+  const codexUsageBody = document.getElementById("codex-usage-body");
+  const codexUsageErrorEl = document.getElementById("codex-usage-error");
+  const codexFetchModelsBtn = document.getElementById("codex-fetch-models-btn");
   const chatgptModel = document.getElementById("chatgpt-model");
   const chatgptModelList = document.getElementById("chatgpt-model-list");
   const manualProtocol = document.getElementById("manual-protocol");
@@ -395,6 +567,14 @@
     void bridge.execute("host.notify", args).catch(() => {});
   }
 
+  function openExternal(url) {
+    if (disposed || !url) return;
+    const bridge = window.stars;
+    if (bridge && typeof bridge.execute === "function") {
+      void bridge.execute("host.openExternal", { url }).catch(() => {});
+    }
+  }
+
   function errorMessage(error) {
     return error instanceof Error ? error.message : String(error || "未知错误");
   }
@@ -407,11 +587,21 @@
     return "global";
   }
 
-  function toggleSource() {
+  function toggleSource({ triggerUsage = true } = {}) {
     const source = currentSource();
     globalSection.hidden = source !== "global";
     chatgptSection.hidden = source !== "chatgpt";
     manualSection.hidden = source !== "manual";
+    if (
+      triggerUsage &&
+      source === "chatgpt" &&
+      codexStatus.logged_in &&
+      !codexStatus.login_pending &&
+      codexUsage === null &&
+      !usageLoading
+    ) {
+      void loadCodexUsage();
+    }
   }
 
   function setApiKeyVisible(visible) {
@@ -441,6 +631,447 @@
     reloadIcon.classList.toggle("spinning", loading);
     saveBtn.disabled = !loaded || loading || saving;
     saveBtn.textContent = saving ? "保存中..." : "保存";
+    codexBrowserLoginBtn.disabled = authBusy || loading;
+    codexDeviceLoginBtn.disabled = authBusy || loading;
+    codexRefreshBtn.disabled = authBusy || loading;
+    codexLogoutBtn.disabled = authBusy || loading;
+    codexCancelBtn.disabled = authBusy;
+    codexFetchModelsBtn.disabled =
+      !codexStatus.logged_in || codexStatus.login_pending || fetchingCodexModels || loading;
+    codexFetchModelsBtn.textContent = fetchingCodexModels ? "拉取中..." : "拉取模型";
+    codexUsageRefreshBtn.disabled =
+      !codexStatus.logged_in || codexStatus.login_pending || usageLoading || loading;
+    codexUsageRefreshBtn.textContent = usageLoading ? "查询中..." : "刷新";
+  }
+
+  function formatWindowLabel(seconds) {
+    if (!seconds || seconds <= 0) return "额度";
+    if (seconds % 86400 === 0) return `${seconds / 86400} 天`;
+    if (seconds % 3600 === 0) return `${seconds / 3600} 小时`;
+    return `${Math.ceil(seconds / 60)} 分钟`;
+  }
+
+  function formatResetLabel(resetAt) {
+    if (!resetAt) return null;
+    const secs = Math.max(0, Math.round(resetAt - Date.now() / 1000));
+    const days = Math.floor(secs / 86400);
+    const hours = Math.floor((secs % 86400) / 3600);
+    const mins = Math.floor((secs % 3600) / 60);
+    if (days > 0) return `${days} 天 ${hours} 小时后重置`;
+    if (hours > 0) return `${hours} 小时 ${mins} 分钟后重置`;
+    return `${Math.max(1, mins)} 分钟后重置`;
+  }
+
+  function createUsageBarEl(label, win) {
+    const raw = typeof win.used_percent === "number" ? win.used_percent : 0;
+    const percent = Math.min(100, Math.max(0, raw));
+    const reset = formatResetLabel(win.reset_at);
+    const item = document.createElement("div");
+    item.className = "usage-item";
+
+    const head = document.createElement("div");
+    head.className = "usage-item-head";
+    const labelEl = document.createElement("span");
+    labelEl.textContent = label;
+    const metaEl = document.createElement("span");
+    metaEl.className = "usage-item-meta";
+    const pctText =
+      percent < 10 && percent % 1 !== 0 ? percent.toFixed(1) : percent.toFixed(0);
+    metaEl.textContent = `已用 ${pctText}%${reset ? ` · ${reset}` : ""}`;
+    if (win.reset_at) {
+      metaEl.title = new Date(win.reset_at * 1000).toLocaleString();
+    }
+    head.appendChild(labelEl);
+    head.appendChild(metaEl);
+
+    const track = document.createElement("div");
+    track.className = "usage-track";
+    const fill = document.createElement("div");
+    const tone = percent >= 90 ? "danger" : percent >= 70 ? "warn" : "ok";
+    fill.className = `usage-fill ${tone}`;
+    fill.style.width = `${percent}%`;
+    track.appendChild(fill);
+
+    item.appendChild(head);
+    item.appendChild(track);
+    return item;
+  }
+
+  function renderCodexUsage() {
+    if (disposed) return;
+    const visible = codexStatus.logged_in && !codexStatus.login_pending;
+    codexUsagePanel.hidden = !visible;
+    if (!visible) {
+      codexUsageLimitBadge.hidden = true;
+      codexUsageBody.innerHTML = "";
+      codexUsageErrorEl.textContent = "";
+      codexUsageErrorEl.hidden = true;
+      syncActionButtons();
+      return;
+    }
+
+    const reached = Boolean(codexUsage && (codexUsage.limit_reached || !codexUsage.allowed));
+    codexUsageLimitBadge.hidden = !reached;
+    codexUsageBody.innerHTML = "";
+
+    if (codexUsage === null && usageLoading) {
+      const loadingEl = document.createElement("p");
+      loadingEl.className = "hint";
+      loadingEl.textContent = "正在查询...";
+      codexUsageBody.appendChild(loadingEl);
+    } else if (codexUsage) {
+      const windows = Array.isArray(codexUsage.windows) ? codexUsage.windows : [];
+      const extraLimits = Array.isArray(codexUsage.extra_limits) ? codexUsage.extra_limits : [];
+      if (windows.length === 0 && extraLimits.length === 0) {
+        const emptyEl = document.createElement("p");
+        emptyEl.className = "hint";
+        emptyEl.textContent = "服务端未返回额度窗口";
+        codexUsageBody.appendChild(emptyEl);
+      }
+      windows.forEach((win) => {
+        codexUsageBody.appendChild(
+          createUsageBarEl(`${formatWindowLabel(win.window_seconds)}额度`, win),
+        );
+      });
+      extraLimits.forEach((limit) => {
+        const limitWindows = Array.isArray(limit.windows) ? limit.windows : [];
+        if (limitWindows.length > 0) {
+          limitWindows.forEach((win) => {
+            codexUsageBody.appendChild(
+              createUsageBarEl(`${limit.name} · ${formatWindowLabel(win.window_seconds)}`, win),
+            );
+          });
+        } else if (limit.limit_reached) {
+          const line = document.createElement("p");
+          line.className = "hint error";
+          line.textContent = `${limit.name}：已达上限`;
+          codexUsageBody.appendChild(line);
+        }
+      });
+      if (codexUsage.credits_unlimited || codexUsage.credits_balance) {
+        const creditsEl = document.createElement("p");
+        creditsEl.className = "hint";
+        creditsEl.textContent = `点数：${codexUsage.credits_unlimited ? "不限量" : codexUsage.credits_balance}`;
+        codexUsageBody.appendChild(creditsEl);
+      }
+    }
+
+    if (codexUsageError) {
+      codexUsageErrorEl.textContent = codexUsageError;
+      codexUsageErrorEl.hidden = false;
+    } else {
+      codexUsageErrorEl.textContent = "";
+      codexUsageErrorEl.hidden = true;
+    }
+    syncActionButtons();
+  }
+
+  function resetCodexUsage() {
+    usageGeneration += 1;
+    usageLoading = false;
+    codexUsage = null;
+    codexUsageError = null;
+    renderCodexUsage();
+  }
+
+  async function loadCodexUsage({ force = false } = {}) {
+    if (disposed || !codexStatus.logged_in || codexStatus.login_pending) return;
+    if (!force && (usageLoading || codexUsage !== null)) return;
+    const gen = ++usageGeneration;
+    usageLoading = true;
+    codexUsageError = null;
+    renderCodexUsage();
+    try {
+      const next = await callSidecar("codex_auth_usage", {});
+      if (disposed || gen !== usageGeneration || !codexStatus.logged_in) return;
+      codexUsage = next && typeof next === "object" ? next : null;
+    } catch (error) {
+      if (disposed || gen !== usageGeneration || !codexStatus.logged_in) return;
+      codexUsageError = errorMessage(error);
+    } finally {
+      if (!disposed && gen === usageGeneration) {
+        usageLoading = false;
+        renderCodexUsage();
+      }
+    }
+  }
+
+  function clearAuthPollTimer() {
+    if (authPollTimer !== null) {
+      window.clearTimeout(authPollTimer);
+      authPollTimer = null;
+    }
+  }
+
+  function renderGlobalHint() {
+    const selectedKey = globalModel.value;
+    const selected = cachedGlobalModels.find((m) => m.key === selectedKey);
+    if (selected && selected.unsupported_reason) {
+      globalHint.textContent = selected.unsupported_reason;
+      globalHint.className = "hint error";
+      return;
+    }
+    globalHint.className = "hint";
+    globalHint.textContent =
+      cachedGlobalModels.length > 0
+        ? `共 ${cachedGlobalModels.length} 个 chat 模型可选`
+        : "请先在设置中配置 chat 模型，或改用手动输入";
+  }
+
+  function updateChatgptModelOptions(models) {
+    chatgptModelList.innerHTML = "";
+    (Array.isArray(models) ? models : []).forEach((model) => {
+      const opt = document.createElement("option");
+      opt.value = model;
+      chatgptModelList.appendChild(opt);
+    });
+  }
+
+  function renderCodexAuth(nextStatus, errorText = null) {
+    codexStatus = {
+      logged_in: Boolean(nextStatus && nextStatus.logged_in),
+      email: nextStatus && nextStatus.email ? String(nextStatus.email) : undefined,
+      plan_type: nextStatus && nextStatus.plan_type ? String(nextStatus.plan_type) : undefined,
+      expires_at:
+        nextStatus && typeof nextStatus.expires_at === "number" ? nextStatus.expires_at : undefined,
+      login_pending: Boolean(nextStatus && nextStatus.login_pending),
+      login_error: nextStatus && nextStatus.login_error ? String(nextStatus.login_error) : undefined,
+    };
+
+    const showPending = codexStatus.login_pending;
+    const showLoggedIn = codexStatus.logged_in && !showPending;
+    const showLoggedOut = !showLoggedIn && !showPending;
+
+    codexLoggedInPanel.hidden = !showLoggedIn;
+    codexPendingPanel.hidden = !showPending;
+    codexLoggedOutPanel.hidden = !showLoggedOut;
+
+    if (showLoggedIn) {
+      chatgptStatus.textContent = `已独立登录 ChatGPT（仿 Codex）${codexStatus.email ? `：${codexStatus.email}` : ""}`;
+      chatgptStatus.className = "hint";
+      codexEmail.textContent = codexStatus.email || "已登录";
+      const metaParts = [];
+      if (codexStatus.plan_type) metaParts.push(`套餐：${codexStatus.plan_type}`);
+      if (codexStatus.expires_at) {
+        const dt = new Date(codexStatus.expires_at * 1000);
+        const expired = dt.getTime() <= Date.now();
+        metaParts.push(`令牌${expired ? "已过期" : "有效至"}：${dt.toLocaleString()}`);
+      }
+      codexMeta.textContent = metaParts.join(" · ");
+      pendingLoginStart = null;
+    } else if (showPending) {
+      chatgptStatus.textContent = "等待 ChatGPT（仿 Codex）授权完成...";
+      chatgptStatus.className = "hint";
+      if (pendingLoginStart && pendingLoginStart.user_code) {
+        codexPendingHint.textContent = "请在浏览器中打开验证页并输入下方验证码，完成后将自动同步：";
+        codexUserCode.textContent = pendingLoginStart.user_code;
+        codexUserCodeWrap.hidden = false;
+      } else {
+        codexPendingHint.textContent = "已在浏览器打开 ChatGPT（仿 Codex）授权页，完成登录后将自动返回。";
+        codexUserCodeWrap.hidden = true;
+      }
+      const hasUrl = Boolean(pendingLoginStart && pendingLoginStart.url);
+      codexOpenBtn.hidden = !hasUrl;
+      codexCopyBtn.hidden = !hasUrl;
+    } else {
+      chatgptStatus.textContent = "尚未登录生图插件独立的 ChatGPT（仿 Codex）账号，请点击下方按钮登录";
+      chatgptStatus.className = "hint error";
+    }
+
+    const displayError = errorText || (!showPending ? codexStatus.login_error : null);
+    if (displayError) {
+      codexAuthError.textContent = displayError;
+      codexAuthError.hidden = false;
+    } else {
+      codexAuthError.textContent = "";
+      codexAuthError.hidden = true;
+    }
+
+    if (showPending) {
+      scheduleCodexAuthPoll();
+    } else {
+      clearAuthPollTimer();
+    }
+    if (!showLoggedIn) {
+      resetCodexUsage();
+    } else {
+      renderCodexUsage();
+    }
+    syncActionButtons();
+  }
+
+  function scheduleCodexAuthPoll() {
+    clearAuthPollTimer();
+    if (disposed || !codexStatus.login_pending) return;
+    authPollTimer = window.setTimeout(() => {
+      authPollTimer = null;
+      void pollCodexAuthStatus();
+    }, 1500);
+  }
+
+  async function fetchCodexModels({ silent = false } = {}) {
+    if (disposed || !codexStatus.logged_in || fetchingCodexModels) return;
+    fetchingCodexModels = true;
+    syncActionButtons();
+    try {
+      const list = await callSidecar("codex_models", {});
+      if (disposed) return;
+      if (Array.isArray(list) && list.length > 0) {
+        updateChatgptModelOptions(list);
+        if (!chatgptModel.value.trim()) {
+          chatgptModel.value = String(list[0]);
+        }
+        if (!silent) {
+          setStatus(`已拉取 ${list.length} 个可用模型`, "success", { autoClear: true });
+        }
+      } else if (!silent) {
+        setStatus("未获取到可用模型列表，可手动输入模型名", "");
+      }
+    } catch (error) {
+      if (disposed) return;
+      if (!silent) {
+        const msg = errorMessage(error);
+        setStatus(`拉取模型失败：${msg}`, "error");
+        notifyHost("error", "拉取 ChatGPT 生图模型失败", msg);
+      }
+    } finally {
+      if (!disposed) {
+        fetchingCodexModels = false;
+        syncActionButtons();
+      }
+    }
+  }
+
+  async function pollCodexAuthStatus() {
+    if (disposed) return;
+    try {
+      const next = await callSidecar("codex_auth_status", {});
+      if (disposed) return;
+      const wasPending = codexStatus.login_pending;
+      renderCodexAuth(next);
+      if (wasPending && !next.login_pending) {
+        if (next.logged_in) {
+          setStatus("ChatGPT（仿 Codex）登录成功", "success", { autoClear: true });
+          notifyHost(
+            "success",
+            "生图插件登录成功",
+            next.email ? `已登录 ${next.email}` : "已完成 ChatGPT（仿 Codex）授权",
+          );
+          void fetchCodexModels({ silent: true });
+          void loadCodexUsage({ force: true });
+        } else if (next.login_error) {
+          notifyHost("error", "生图插件登录失败", next.login_error);
+        }
+      }
+    } catch (error) {
+      if (disposed) return;
+      renderCodexAuth({ ...codexStatus, login_pending: false }, errorMessage(error));
+    }
+  }
+
+  async function startCodexLogin(method) {
+    if (disposed || authBusy) return;
+    authBusy = true;
+    codexAuthError.hidden = true;
+    syncActionButtons();
+    try {
+      const start = await callSidecar("codex_auth_start", { method });
+      if (disposed) return;
+      pendingLoginStart = start && typeof start === "object" ? start : null;
+      if (pendingLoginStart && pendingLoginStart.url) {
+        openExternal(pendingLoginStart.url);
+      }
+      renderCodexAuth({ ...codexStatus, login_pending: true, login_error: undefined });
+    } catch (error) {
+      if (disposed) return;
+      const msg = errorMessage(error);
+      renderCodexAuth({ ...codexStatus, login_pending: false }, msg);
+      notifyHost("error", "发起生图插件登录失败", msg);
+    } finally {
+      if (!disposed) {
+        authBusy = false;
+        syncActionButtons();
+      }
+    }
+  }
+
+  async function cancelCodexLogin() {
+    if (disposed || authBusy) return;
+    authBusy = true;
+    clearAuthPollTimer();
+    pendingLoginStart = null;
+    syncActionButtons();
+    try {
+      const next = await callSidecar("codex_auth_cancel", {});
+      if (!disposed) renderCodexAuth(next);
+    } catch (error) {
+      if (!disposed) renderCodexAuth({ ...codexStatus, login_pending: false }, errorMessage(error));
+    } finally {
+      if (!disposed) {
+        authBusy = false;
+        syncActionButtons();
+      }
+    }
+  }
+
+  async function refreshCodexToken() {
+    if (disposed || authBusy) return;
+    authBusy = true;
+    syncActionButtons();
+    try {
+      const next = await callSidecar("codex_auth_refresh", {});
+      if (disposed) return;
+      renderCodexAuth(next);
+      if (next && next.logged_in) {
+        void loadCodexUsage({ force: true });
+      }
+      setStatus("生图插件令牌已刷新", "success", { autoClear: true });
+    } catch (error) {
+      if (disposed) return;
+      const msg = errorMessage(error);
+      renderCodexAuth(codexStatus, msg);
+      notifyHost("error", "刷新令牌失败", msg);
+    } finally {
+      if (!disposed) {
+        authBusy = false;
+        syncActionButtons();
+      }
+    }
+  }
+
+  async function logoutCodex() {
+    if (disposed || authBusy) return;
+    authBusy = true;
+    clearAuthPollTimer();
+    pendingLoginStart = null;
+    syncActionButtons();
+    try {
+      const next = await callSidecar("codex_auth_logout", {});
+      if (disposed) return;
+      renderCodexAuth(next);
+      setStatus("已退出生图插件 ChatGPT（仿 Codex）登录", "success", { autoClear: true });
+    } catch (error) {
+      if (disposed) return;
+      renderCodexAuth(codexStatus, errorMessage(error));
+    } finally {
+      if (!disposed) {
+        authBusy = false;
+        syncActionButtons();
+      }
+    }
+  }
+
+  async function copyPendingLoginUrl() {
+    if (!pendingLoginStart || !pendingLoginStart.url) return;
+    try {
+      await navigator.clipboard.writeText(pendingLoginStart.url);
+      codexCopyBtn.textContent = "已复制";
+      window.setTimeout(() => {
+        if (!disposed) codexCopyBtn.textContent = "复制链接";
+      }, 1500);
+    } catch {
+      setStatus(`请手动复制授权链接：${pendingLoginStart.url}`, "");
+    }
   }
 
   function clearStatusTimer() {
@@ -482,6 +1113,7 @@
       const models = Array.isArray(data.models) ? data.models : [];
 
       // 填充模型下拉
+      cachedGlobalModels = models;
       globalModel.innerHTML = "";
       if (models.length === 0) {
         const emptyOpt = document.createElement("option");
@@ -496,7 +1128,11 @@
         models.forEach((m) => {
           const opt = document.createElement("option");
           opt.value = m.key;
-          const status = m.configured ? "✓" : "未配置";
+          const status = m.unsupported_reason
+            ? "不支持生图"
+            : m.configured
+              ? "✓"
+              : "未配置";
           opt.textContent = `${m.key} — ${m.model} (${status})`;
           globalModel.appendChild(opt);
         });
@@ -511,24 +1147,19 @@
         globalModel.appendChild(missingOpt);
       }
 
-      // ChatGPT 账号状态与可选模型
+      // ChatGPT 账号状态（插件独立仿 Codex）与可选模型
       const chatgpt = data.chatgpt && typeof data.chatgpt === "object" ? data.chatgpt : {};
-      chatgptStatus.textContent = chatgpt.logged_in
-        ? `已登录 ChatGPT 账号${chatgpt.email ? `：${chatgpt.email}` : ""}`
-        : "尚未登录 ChatGPT 账号，请先在「设置 → 模型配置 → ChatGPT」中登录";
-      chatgptStatus.className = chatgpt.logged_in ? "hint" : "hint error";
-      chatgptModelList.innerHTML = "";
-      (Array.isArray(chatgpt.models) ? chatgpt.models : []).forEach((model) => {
-        const opt = document.createElement("option");
-        opt.value = model;
-        chatgptModelList.appendChild(opt);
-      });
+      updateChatgptModelOptions(chatgpt.models);
+      renderCodexAuth(chatgpt);
 
       // 回显脱敏配置（不回填明文密钥）
       sourceManual.checked = config.source === "manual";
       sourceChatgpt.checked = config.source === "chatgpt";
       sourceGlobal.checked = !sourceManual.checked && !sourceChatgpt.checked;
-      toggleSource();
+      toggleSource({ triggerUsage: false });
+      if (currentSource() === "chatgpt" && codexStatus.logged_in && !codexStatus.login_pending) {
+        void loadCodexUsage({ force: true });
+      }
 
       globalModel.value = savedGlobalKey;
       chatgptModel.value = typeof config.chatgpt_model === "string" ? config.chatgpt_model : "";
@@ -549,10 +1180,7 @@
 
       extraPrompt.value = typeof config.extra_prompt === "string" ? config.extra_prompt : "";
 
-      globalHint.textContent =
-        models.length > 0
-          ? `共 ${models.length} 个 chat 模型可选`
-          : "请先在设置中配置 chat 模型，或改用手动输入";
+      renderGlobalHint();
 
       loaded = true;
       setStatus("", "");
@@ -655,9 +1283,25 @@
 
   // ── 事件绑定与卸载清理 ──
 
-  sourceGlobal.addEventListener("change", toggleSource, { signal });
-  sourceChatgpt.addEventListener("change", toggleSource, { signal });
-  sourceManual.addEventListener("change", toggleSource, { signal });
+  sourceGlobal.addEventListener("change", () => toggleSource(), { signal });
+  sourceChatgpt.addEventListener("change", () => toggleSource(), { signal });
+  sourceManual.addEventListener("change", () => toggleSource(), { signal });
+  globalModel.addEventListener("change", renderGlobalHint, { signal });
+  codexBrowserLoginBtn.addEventListener("click", () => void startCodexLogin("browser"), { signal });
+  codexDeviceLoginBtn.addEventListener("click", () => void startCodexLogin("device"), { signal });
+  codexOpenBtn.addEventListener(
+    "click",
+    () => {
+      if (pendingLoginStart && pendingLoginStart.url) openExternal(pendingLoginStart.url);
+    },
+    { signal },
+  );
+  codexCopyBtn.addEventListener("click", () => void copyPendingLoginUrl(), { signal });
+  codexCancelBtn.addEventListener("click", () => void cancelCodexLogin(), { signal });
+  codexRefreshBtn.addEventListener("click", () => void refreshCodexToken(), { signal });
+  codexLogoutBtn.addEventListener("click", () => void logoutCodex(), { signal });
+  codexUsageRefreshBtn.addEventListener("click", () => void loadCodexUsage({ force: true }), { signal });
+  codexFetchModelsBtn.addEventListener("click", () => void fetchCodexModels(), { signal });
   toggleApiKeyBtn.addEventListener(
     "click",
     () => setApiKeyVisible(manualApiKey.type === "password"),
@@ -670,7 +1314,9 @@
     "pagehide",
     () => {
       disposed = true;
+      usageGeneration += 1;
       clearStatusTimer();
+      clearAuthPollTimer();
       lifecycleController.abort();
     },
     { once: true },

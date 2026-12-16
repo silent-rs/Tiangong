@@ -10779,7 +10779,6 @@ dependencies = [
  "tiangong-deepseek",
  "tiangong-types",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "url",
  "wiremock",
@@ -10796,6 +10795,7 @@ dependencies = [
  "serde_json",
  "tiangong-types",
  "tracing",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -10855,14 +10855,14 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-analyze-attachment-protocol"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tiangong-plugin-analyze-attachment-sidecar"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11062,21 +11062,25 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-generate-image-openai-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tiangong-plugin-generate-image-openai-sidecar"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
+ "chrono",
+ "getrandom 0.3.4",
  "reqwest 0.13.4",
+ "scru128",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "tiangong-config",
  "tiangong-llm",
@@ -11086,7 +11090,9 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "webpki-root-certs",
+ "wiremock",
 ]
 
 [[package]]
@@ -11150,14 +11156,14 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-memory-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tiangong-plugin-memory-sidecar"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11430,7 +11436,7 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-volcengine-protocol"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -11438,7 +11444,7 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-volcengine-sidecar"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",

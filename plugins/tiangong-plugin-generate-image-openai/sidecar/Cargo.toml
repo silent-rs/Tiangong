@@ -1,6 +1,6 @@
 [package]
 name = "tiangong-plugin-generate-image-openai-sidecar"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Generate-Image-OpenAI 独立 sidecar（Chat Completions 生图、配置持久化、归档落盘）"
@@ -19,13 +19,19 @@ tiangong-media-archive = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+chrono = { workspace = true, default-features = false, features = ["std", "clock"] }
+getrandom = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json", "rustls"] }
+scru128 = { workspace = true }
+sha2 = { workspace = true }
 webpki-root-certs = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "macros", "sync", "net", "io-util", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+url = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+wiremock = { workspace = true }

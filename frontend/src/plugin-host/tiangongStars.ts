@@ -11,6 +11,7 @@ import { createStarsContributions } from './starsContributions';
 import { collectHostTokens } from '@/components/pluginHostContext';
 import { createTiangongBridgeAdapter } from './tiangongBridgeAdapter';
 import { createTiangongHostState } from './tiangongHostState';
+import { isWebHost } from '@/api/host';
 
 export type StarsWindow = 'main' | 'config' | 'popout';
 export interface TiangongRuntime {
@@ -354,6 +355,35 @@ function registerCommands(runtime: TiangongRuntime, root: HTMLElement) {
       return { shown: true };
     },
     { title: '显示宿主通知', description: '以天工原生 Toast 提示成功、警告或错误信息' },
+  );
+  runtime.engine.commands.registerHost(
+    'host.openExternal',
+    async (args) => {
+      const rawUrl =
+        typeof args === 'string'
+          ? args
+          : args && typeof args === 'object' && typeof (args as { url?: unknown }).url === 'string'
+            ? (args as { url: string }).url
+            : '';
+      const trimmed = rawUrl.trim();
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new Error('无效的外部链接地址');
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new Error('仅允许在系统浏览器打开 HTTPS 链接');
+      }
+      if (isWebHost()) {
+        window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+      } else {
+        const { open } = await import('@tauri-apps/plugin-shell');
+        await open(parsed.toString());
+      }
+      return { opened: true };
+    },
+    { title: '打开外部链接', description: '在系统浏览器中安全打开受限 HTTPS 链接' },
   );
 
 }

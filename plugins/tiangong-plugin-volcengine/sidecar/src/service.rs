@@ -371,19 +371,22 @@ async fn generate_image(request: ImageRequest) -> Result<ImageResponse> {
     );
     let raw_images = ark::generate_image(&endpoint, body).await?;
 
-    let images = raw_images
-        .iter()
-        .map(|raw| {
-            let reference = match tiangong_media_archive::archive_image_reference(raw, None, None) {
-                Ok(archived) => archived.path().to_string(),
-                Err(error) => {
-                    tracing::warn!(%error, "图片归档失败，保留原始引用");
-                    raw.clone()
+    let mut images = Vec::with_capacity(raw_images.len());
+    for raw in &raw_images {
+        let reference = match tiangong_media_archive::archive_image_reference(raw, None, None) {
+            Ok(archived) => archived.path().to_string(),
+            Err(error) => {
+                let trimmed = raw.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    tracing::warn!(%error, "图片归档失败，保留原始 HTTP(S) 链接");
+                    trimmed.to_string()
+                } else {
+                    bail!("保存生成图片到本地失败：{error}");
                 }
-            };
-            GeneratedImage { reference }
-        })
-        .collect();
+            }
+        };
+        images.push(GeneratedImage { reference });
+    }
     Ok(ImageResponse { images, model })
 }
 

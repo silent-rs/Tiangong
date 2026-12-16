@@ -16,7 +16,7 @@ use crate::message::{
 use crate::model::ProviderProtocol;
 use crate::provider::{LlmProvider, ModelCatalog};
 use crate::providers::anthropic::{AnthropicConfig, AnthropicProvider};
-use crate::providers::codex::{CodexConfig, CodexProvider};
+use crate::providers::chatgpt::{ChatGptConfig, ChatGptProvider};
 use crate::providers::deepseek::{DeepSeekConfig, DeepSeekProvider};
 use crate::providers::openai::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 use crate::providers::openai_chatcompletions::{OpenAiChatCompletionsProvider, OpenAiChatConfig};
@@ -376,7 +376,7 @@ impl SingleProviderClient {
             self.protocol(),
             ProviderProtocol::OpenAi
                 | ProviderProtocol::OpenAiChatCompletions
-                | ProviderProtocol::Codex
+                | ProviderProtocol::ChatGptOAuth
         );
         let mut on_chunk = |chunk: &ModelStreamChunk| {
             let _ = chunk_tx.send(chunk.clone());
@@ -413,14 +413,14 @@ impl SingleProviderClient {
         self
     }
 
-    /// 拉取模型目录并保留服务端元信息（目前仅 Codex 返回上下文窗口）。
+    /// 拉取模型目录并保留服务端元信息（ChatGPT OAuth 可保留显示名与上下文窗口）。
     ///
-    /// Codex 按服务端顺序（新模型在前）去重返回；其他协议退化为
+    /// ChatGPT OAuth 按服务端顺序去重返回；其他协议退化为
     /// [`Self::list_models_async`] 的结果，`context_window` 为空。
     pub async fn list_model_infos_async(
         cfg: &ModelEndpoint,
     ) -> Result<Vec<crate::model::ProviderModelInfo>> {
-        if cfg.protocol != ProviderProtocol::Codex {
+        if cfg.protocol != ProviderProtocol::ChatGptOAuth {
             return Ok(Self::list_models_async(cfg)
                 .await?
                 .into_iter()
@@ -430,14 +430,19 @@ impl SingleProviderClient {
                 })
                 .collect());
         }
-        Self::list_codex_model_infos(cfg).await
+        Self::list_chatgpt_model_infos(cfg).await
     }
-    /// Codex 模型目录：按服务端顺序（新模型在前），保留上下文窗口。
-    async fn list_codex_model_infos(
+    /// ChatGPT OAuth 模型目录：按服务端顺序去重返回，保留显示名与可选上下文窗口。
+    async fn list_chatgpt_model_infos(
         cfg: &ModelEndpoint,
     ) -> Result<Vec<crate::model::ProviderModelInfo>> {
-        let provider =
-            build_codex_provider_from_config(cfg, cfg.timeout_ms, &scru128::new().to_string())?;
+        let provider = build_chatgpt_provider_from_config(
+            cfg,
+            cfg.timeout_ms,
+            None,
+            &scru128::new().to_string(),
+            MODEL_LIST_MAX_RETRIES,
+        )?;
         provider.list_models().await.map_err(map_llm_error)
     }
     /// [`Self::list_model_infos_async`] 的同步版本（CLI 使用）。
@@ -480,8 +485,8 @@ impl SingleProviderClient {
                 .await
                 .map(|items| items.into_iter().map(|item| item.id).collect::<Vec<_>>())
                 .map_err(map_llm_error)?
-        } else if cfg.protocol == ProviderProtocol::Codex {
-            return Ok(Self::list_codex_model_infos(cfg)
+        } else if cfg.protocol == ProviderProtocol::ChatGptOAuth {
+            return Ok(Self::list_chatgpt_model_infos(cfg)
                 .await?
                 .into_iter()
                 .map(|item| item.id)
@@ -511,7 +516,7 @@ impl SingleProviderClient {
         }
 
         let timeout_ms = cfg.timeout_ms;
-        if cfg.protocol == ProviderProtocol::Codex {
+        if cfg.protocol == ProviderProtocol::ChatGptOAuth {
             let runtime = TokioRuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
@@ -612,8 +617,12 @@ impl SingleProviderClient {
                 session_id,
                 max_retries,
             )?),
-            ProviderProtocol::Codex => Arc::new(build_codex_provider_from_config(
-                &self.cfg, timeout_ms, session_id,
+            ProviderProtocol::ChatGptOAuth => Arc::new(build_chatgpt_provider_from_config(
+                &self.cfg,
+                timeout_ms,
+                self.on_retry.clone(),
+                session_id,
+                max_retries,
             )?),
             ProviderProtocol::OpenAiChatCompletions => Arc::new(build_openai_provider_from_config(
                 &self.cfg,
@@ -762,18 +771,20 @@ fn build_openai_responses_provider_from_config(
     Ok(OpenAiResponsesProvider::new(config))
 }
 
-/// Codex（ChatGPT 账号）：鉴权来自 OAuth 登录态，无需 api_key。
-fn build_codex_provider_from_config(
+/// ChatGPT 官方 OAuth（SIWC）：鉴权来自 OAuth 登录态，无需 api_key。
+fn build_chatgpt_provider_from_config(
     cfg: &ModelEndpoint,
     timeout_ms: u64,
+    on_retry: Option<OnRetryCallback>,
     session_id: &str,
-) -> Result<CodexProvider> {
-    // 重试额度为代码常量（打开阶段 WS_MAX_ATTEMPTS / 流间由消费层统一），
-    // 不再随 client 配置走。
-    let mut config = CodexConfig::new(cfg.base_url.clone());
+    max_retries: u32,
+) -> Result<ChatGptProvider> {
+    let mut config = ChatGptConfig::new(cfg.base_url.clone());
     config.timeout = Duration::from_millis(timeout_ms);
+    config.max_retries = max_retries;
+    config.retry_notifier = on_retry;
     config.headers = crate::headers::resolve_headers(&cfg.headers, session_id)?;
-    Ok(CodexProvider::new(config))
+    Ok(ChatGptProvider::new(config))
 }
 
 fn build_openai_provider_from_config(
@@ -1680,7 +1691,7 @@ mod tests {
         let plain_overload = StreamInterrupt::Message("Overloaded, please retry".into());
         assert!(plain_overload.retryable());
         let provider_transient = StreamInterrupt::Error(LlmError::Provider {
-            provider: "codex",
+            provider: "chatgpt",
             message: "[server_error] You can retry your request.".into(),
         });
         assert!(provider_transient.retryable());

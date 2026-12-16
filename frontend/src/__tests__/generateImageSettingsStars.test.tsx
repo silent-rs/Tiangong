@@ -127,7 +127,7 @@ describe('Generate-Image-OpenAI 插件繁星化（settings.plugin-page 原位全
   });
 
   it('清单保持原位 settings.plugin-page 与最小权限，HTML 声明 stars-ui 且移除旧 postMessage 样板', () => {
-    expect(imageManifest.version).toBe('0.3.0');
+    expect(imageManifest.version).toBe('0.3.1');
     expect(imageManifest.permissions).toEqual([
       'model-config.read',
       'sidecar.invoke',
@@ -275,6 +275,16 @@ describe('Generate-Image-OpenAI 插件繁星化（settings.plugin-page 原位全
         }
         if (method === 'sidecar.set_config') {
           return {};
+        }
+        if (method === 'sidecar.codex_auth_usage') {
+          return {
+            plan_type: 'plus',
+            allowed: true,
+            limit_reached: false,
+            windows: [{ used_percent: 25, window_seconds: 18000 }],
+            extra_limits: [],
+            credits_unlimited: false,
+          };
         }
         throw new Error(`unexpected method: ${method}`);
       },
@@ -553,5 +563,203 @@ describe('Generate-Image-OpenAI 插件繁星化（settings.plugin-page 原位全
     view.byId<HTMLButtonElement>('reload-btn').click();
     await vi.advanceTimersByTimeAsync(5000);
     expect(call).toHaveBeenCalledTimes(1);
+  });
+
+  it('支持插件独立仿 Codex 浏览器/设备码登录、状态轮询、模型拉取与退出，并标示全局 SIWC 不支持原因', async () => {
+    vi.useFakeTimers();
+    const calls: Array<{ method: string; payload: unknown }> = [];
+    const executes: Array<{ commandId: string; args: unknown }> = [];
+    let pollCount = 0;
+
+    const stars: MockStarsBridge = {
+      async call(method, payload) {
+        calls.push({ method, payload });
+        if (method === 'sidecar.get_config') {
+          return {
+            config: {
+              source: 'chatgpt',
+              chatgpt_model: '',
+              manual_endpoint: { protocol: 'responses', base_url: '', model: '', has_api_key: false },
+            },
+            models: [
+              {
+                key: 'gpt-siwc',
+                provider: 'ChatGPT',
+                model: 'gpt-5.4',
+                configured: false,
+                unsupported_reason: 'ChatGPT 官方 OAuth（SIWC）当前不支持内置生图工具',
+              },
+            ],
+            chatgpt: {
+              logged_in: false,
+              login_pending: false,
+              models: ['gpt-5.5'],
+            },
+          };
+        }
+        if (method === 'sidecar.codex_auth_start') {
+          const req = payload as { method?: string };
+          if (req.method === 'device') {
+            return { url: 'https://auth.openai.com/codex/device', user_code: 'ABCD-1234' };
+          }
+          return { url: 'https://auth.openai.com/oauth/authorize?client_id=app_test' };
+        }
+        if (method === 'sidecar.codex_auth_status') {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return { logged_in: false, login_pending: true };
+          }
+          return {
+            logged_in: true,
+            email: 'artist@example.com',
+            plan_type: 'plus',
+            expires_at: Math.floor(Date.now() / 1000) + 3600,
+            login_pending: false,
+          };
+        }
+        if (method === 'sidecar.codex_models') {
+          return ['gpt-5.6-sol', 'gpt-5.5'];
+        }
+        if (method === 'sidecar.codex_auth_logout') {
+          return { logged_in: false, login_pending: false };
+        }
+        return {};
+      },
+      async execute(commandId, args) {
+        executes.push({ commandId, args });
+        return { ok: true };
+      },
+    };
+
+    const view = mountImageSettingsScript(stars);
+    await flushMicrotasks();
+
+    // 1. 全局模型中 SIWC 模型明确提示不支持生图
+    const globalSelect = view.byId<HTMLSelectElement>('global-model');
+    expect(globalSelect.options[1]?.textContent).toContain('不支持生图');
+    globalSelect.value = 'gpt-siwc';
+    globalSelect.dispatchEvent(new Event('change'));
+    expect(view.byId('global-hint').textContent).toContain('SIWC');
+
+    // 2. 点击设备码登录：调用 sidecar.codex_auth_start + host.openExternal + 展示验证码
+    view.byId<HTMLButtonElement>('codex-device-login-btn').click();
+    await flushMicrotasks();
+    expect(calls).toContainEqual({ method: 'sidecar.codex_auth_start', payload: { method: 'device' } });
+    expect(executes).toContainEqual({
+      commandId: 'host.openExternal',
+      args: { url: 'https://auth.openai.com/codex/device' },
+    });
+    expect(view.byId('codex-pending-panel').hidden).toBe(false);
+    expect(view.byId('codex-user-code').textContent).toBe('ABCD-1234');
+
+    // 3. 轮询两次后登录完成：自动展示已登录邮箱并拉取模型列表
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(view.byId('codex-pending-panel').hidden).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(view.byId('codex-logged-in-panel').hidden).toBe(false);
+    expect(view.byId('codex-email').textContent).toBe('artist@example.com');
+    expect(calls).toContainEqual({ method: 'sidecar.codex_models', payload: {} });
+    expect(view.byId<HTMLInputElement>('chatgpt-model').value).toBe('gpt-5.6-sol');
+
+    // 4. 退出登录恢复未登录面板
+    view.byId<HTMLButtonElement>('codex-logout-btn').click();
+    await flushMicrotasks();
+    expect(calls).toContainEqual({ method: 'sidecar.codex_auth_logout', payload: {} });
+    expect(view.byId('codex-logged-out-panel').hidden).toBe(false);
+    expect(view.byId('codex-usage-panel').hidden).toBe(true);
+
+    view.close();
+  });
+
+  it('生图插件仿 Codex 已登录时自动加载并支持刷新用量额度与异常展示', async () => {
+    let usageAttempt = 0;
+    const calls: Array<{ method: string; payload: unknown }> = [];
+
+    const stars: MockStarsBridge = {
+      async call(method, payload) {
+        calls.push({ method, payload });
+        if (method === 'sidecar.get_config') {
+          return {
+            config: {
+              source: 'chatgpt',
+              chatgpt_model: 'gpt-5.5',
+              manual_endpoint: { protocol: 'responses', base_url: '', model: '', has_api_key: false },
+            },
+            models: [],
+            chatgpt: {
+              logged_in: true,
+              email: 'quota@example.com',
+              plan_type: 'pro',
+              login_pending: false,
+              models: ['gpt-5.5'],
+            },
+          };
+        }
+        if (method === 'sidecar.codex_auth_usage') {
+          usageAttempt += 1;
+          if (usageAttempt === 1) {
+            return {
+              plan_type: 'pro',
+              allowed: true,
+              limit_reached: false,
+              windows: [
+                { used_percent: 12.5, window_seconds: 18000, reset_at: Math.floor(Date.now() / 1000) + 3600 },
+                { used_percent: 78, window_seconds: 604800 },
+              ],
+              extra_limits: [
+                { name: '代码审查', windows: [], limit_reached: true },
+              ],
+              credits_balance: '12.50',
+              credits_unlimited: false,
+            };
+          }
+          if (usageAttempt === 2) {
+            return {
+              plan_type: 'pro',
+              allowed: false,
+              limit_reached: true,
+              windows: [{ used_percent: 100, window_seconds: 18000 }],
+              extra_limits: [],
+              credits_unlimited: true,
+            };
+          }
+          throw new Error('网络超时');
+        }
+        return {};
+      },
+      execute: vi.fn().mockResolvedValue({ ok: true }),
+    };
+
+    const view = mountImageSettingsScript(stars);
+    await flushMicrotasks();
+
+    // 1. 首次自动查询并渲染 5 小时 / 7 天窗口、附加限额与点数
+    expect(calls.filter((c) => c.method === 'sidecar.codex_auth_usage')).toHaveLength(1);
+    const usagePanel = view.byId('codex-usage-panel');
+    expect(usagePanel.hidden).toBe(false);
+    expect(view.byId('codex-usage-limit-badge').hidden).toBe(true);
+    const bodyText = view.byId('codex-usage-body').textContent ?? '';
+    expect(bodyText).toContain('5 小时额度');
+    expect(bodyText).toContain('7 天额度');
+    expect(bodyText).toContain('代码审查：已达上限');
+    expect(bodyText).toContain('点数：12.50');
+
+    // 2. 手动刷新：更新为已达上限与不限量点数
+    view.byId<HTMLButtonElement>('codex-usage-refresh-btn').click();
+    await flushMicrotasks();
+    expect(calls.filter((c) => c.method === 'sidecar.codex_auth_usage')).toHaveLength(2);
+    expect(view.byId('codex-usage-limit-badge').hidden).toBe(false);
+    expect(view.byId('codex-usage-body').textContent).toContain('点数：不限量');
+
+    // 3. 查询失败时展示错误提示
+    view.byId<HTMLButtonElement>('codex-usage-refresh-btn').click();
+    await flushMicrotasks();
+    expect(view.byId('codex-usage-error').hidden).toBe(false);
+    expect(view.byId('codex-usage-error').textContent).toContain('网络超时');
+
+    view.close();
   });
 });

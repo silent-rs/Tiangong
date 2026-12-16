@@ -1,9 +1,14 @@
 //! Generate-Image-OpenAI 独立 sidecar 进程。
 
+mod codex_auth;
 mod config;
 mod extract;
 mod service;
 mod transport;
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

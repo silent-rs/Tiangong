@@ -5,8 +5,9 @@
 //!
 //! 原 `tiangong-core::media_archive`，已迁出为独立 crate（#208）。
 
+use std::path::Path;
 #[cfg(test)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(test)]
 use base64::{Engine as _, engine::general_purpose};
@@ -73,7 +74,22 @@ pub fn archive_image_reference(
     mime_hint: Option<&str>,
     original_name: Option<&str>,
 ) -> Result<ArchivedImage, String> {
-    let transaction = AttachmentStore::default().store_batch(vec![RawAttachment {
+    archive_image_reference_at(
+        AttachmentStore::default().root(),
+        reference,
+        mime_hint,
+        original_name,
+    )
+}
+
+/// 将图片引用归档到指定的媒体根目录下（`<media_root>/images/`）。
+pub fn archive_image_reference_at(
+    media_root: &Path,
+    reference: &str,
+    mime_hint: Option<&str>,
+    original_name: Option<&str>,
+) -> Result<ArchivedImage, String> {
+    let transaction = AttachmentStore::new(media_root).store_batch(vec![RawAttachment {
         kind: MediaKind::Image,
         source: reference.to_string(),
         mime_type: mime_hint.map(str::to_string),

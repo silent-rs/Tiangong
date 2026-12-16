@@ -55,13 +55,11 @@ pub(super) type CommandResult = Result<Value, CommandError>;
 /// 配置页运行期上下文。
 pub(crate) struct WebConfigContext {
     dir: PathBuf,
-    /// 是否监听在非回环地址：浏览器回调式登录在远程时不可用。
-    remote: bool,
 }
 
 impl WebConfigContext {
-    pub(crate) fn new(dir: PathBuf, remote: bool) -> Self {
-        Self { dir, remote }
+    pub(crate) fn new(dir: PathBuf) -> Self {
+        Self { dir }
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -382,40 +380,33 @@ pub(crate) async fn dispatch(ctx: &WebConfigContext, command: &str, args: Value)
                 .map_err(CommandError::from)
         }
 
-        // ── ChatGPT 账号 ──
-        "codex_auth_status" => to_json(tiangong_llm::providers::codex::status().await),
-        "codex_auth_start" => {
+        // ── ChatGPT 官方 OAuth（SIWC）账号 ──
+        "chatgpt_auth_status" => to_json(tiangong_llm::providers::chatgpt::status().await),
+        "chatgpt_auth_start" => {
+            // 授权页由浏览器页面自行打开（服务端可能没有图形环境）；
+            // 远程访问时前端可引导用户完成授权后粘贴回调 URL 到 chatgpt_auth_complete_callback。
+            to_json(tiangong_llm::providers::chatgpt::start_browser_login().await?)
+        }
+        "chatgpt_auth_complete_callback" => {
             #[derive(Deserialize)]
             struct Args {
-                method: Option<String>,
+                #[serde(alias = "callbackUrl")]
+                callback_url: String,
             }
-            let Args { method } = parse(args)?;
-            let device = method.as_deref() == Some("device");
-            if ctx.remote && !device {
-                return Err(CommandError::bad(
-                    "远程配置时浏览器回调无法到达服务器，请改用设备码登录",
-                ));
-            }
-            // 授权页由浏览器页面自行打开（服务端可能没有图形环境）。
-            let start = if device {
-                tiangong_llm::providers::codex::start_device_login().await
-            } else {
-                tiangong_llm::providers::codex::start_browser_login().await
-            }?;
-            to_json(start)
+            let Args { callback_url } = parse(args)?;
+            to_json(
+                tiangong_llm::providers::chatgpt::complete_callback_url(&callback_url)
+                    .await
+                    .map_err(|error| CommandError::bad(format!("{error:#}")))?,
+            )
         }
-        "codex_auth_wait" => to_json(tiangong_llm::providers::codex::wait_login().await?),
-        "codex_auth_cancel" => {
-            tiangong_llm::providers::codex::cancel_login().await;
-            to_json(tiangong_llm::providers::codex::status().await)
+        "chatgpt_auth_wait" => to_json(tiangong_llm::providers::chatgpt::wait_login().await?),
+        "chatgpt_auth_cancel" => {
+            tiangong_llm::providers::chatgpt::cancel_login().await;
+            to_json(tiangong_llm::providers::chatgpt::status().await)
         }
-        "codex_auth_logout" => to_json(tiangong_llm::providers::codex::logout().await?),
-        "codex_auth_refresh" => to_json(tiangong_llm::providers::codex::refresh_now().await?),
-        "codex_auth_usage" => to_json(
-            tiangong_llm::providers::codex::usage()
-                .await
-                .map_err(|error| CommandError::bad(error.to_string()))?,
-        ),
+        "chatgpt_auth_logout" => to_json(tiangong_llm::providers::chatgpt::logout().await?),
+        "chatgpt_auth_refresh" => to_json(tiangong_llm::providers::chatgpt::refresh_now().await?),
 
         // ── Server ──
         "get_server_config" => {
@@ -645,9 +636,9 @@ pub(crate) async fn dispatch(ctx: &WebConfigContext, command: &str, args: Value)
 mod tests {
     use super::*;
 
-    fn context(remote: bool) -> (tempfile::TempDir, WebConfigContext) {
+    fn context() -> (tempfile::TempDir, WebConfigContext) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ctx = WebConfigContext::new(dir.path().to_path_buf(), remote);
+        let ctx = WebConfigContext::new(dir.path().to_path_buf());
         (dir, ctx)
     }
 
@@ -661,7 +652,7 @@ mod tests {
 
     #[test]
     fn models_config_round_trip() {
-        let (dir, ctx) = context(false);
+        let (dir, ctx) = context();
         let config = json!({
             "providers": {"o": {"base_url": "https://api.example.com/v1", "api_key": "sk-test", "timeout_ms": 30000, "protocol": "openai"}},
             "models": {},
@@ -675,7 +666,7 @@ mod tests {
 
     #[test]
     fn trust_mode_workspace_and_server() {
-        let (dir, ctx) = context(false);
+        let (dir, ctx) = context();
         run(&ctx, "set_default_trust_mode", json!({"mode":"supervised"})).unwrap();
         assert_eq!(
             run(&ctx, "get_default_trust_mode", json!({})).unwrap(),
@@ -739,7 +730,7 @@ mod tests {
 
     #[test]
     fn sandbox_settings_round_trip() {
-        let (dir, ctx) = context(false);
+        let (dir, ctx) = context();
         assert_eq!(run(&ctx, "get_sandbox_disabled", json!({})).unwrap(), false);
         run(&ctx, "set_sandbox_disabled", json!({"disabled": true})).unwrap();
         assert!(tiangong_config::load_tiangong_config_from_dir(dir.path()).sandbox_disabled);
@@ -780,7 +771,7 @@ mod tests {
 
     #[test]
     fn unsupported_commands() {
-        let (_dir, ctx) = context(false);
+        let (_dir, ctx) = context();
         assert_eq!(
             run(&ctx, "send_message", json!({})).unwrap_err().status,
             404
@@ -791,7 +782,16 @@ mod tests {
             json!({"pluginId":"none","method":"sidecar.invoke","payload":""})
         )
         .is_err());
-        let (_dir, remote) = context(true);
-        assert!(run(&remote, "codex_auth_start", json!({"method":"browser"})).is_err());
+        assert_eq!(
+            run(&ctx, "codex_auth_usage", json!({})).unwrap_err().status,
+            404
+        );
+        let (_dir, remote) = context();
+        assert!(run(
+            &remote,
+            "chatgpt_auth_complete_callback",
+            json!({"callbackUrl": ""})
+        )
+        .is_err());
     }
 }

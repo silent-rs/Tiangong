@@ -114,7 +114,7 @@ describe('Memory 插件繁星化（settings.plugin-page 原位全铺满 iframe �
   });
 
   it('清单保持原位 settings.plugin-page 与最小权限，HTML 声明 stars-ui 且移除旧桥接与 window.confirm', () => {
-    expect(memoryManifest.version).toBe('0.3.0');
+    expect(memoryManifest.version).toBe('0.3.1');
     expect(memoryManifest.permissions).toEqual([
       'model-config.read',
       'sidecar.invoke',

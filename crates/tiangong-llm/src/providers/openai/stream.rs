@@ -222,14 +222,21 @@ fn parse_stream_event_with_state(
             {
                 events.push(Ok(ProviderStreamEvent::Usage(parse_usage(usage))));
             }
-            let message = payload
-                .get("response")
-                .and_then(|r| r.get("error"))
+            let error = payload.get("response").and_then(|r| r.get("error"));
+            let code = error
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let message = error
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("Responses 请求失败")
-                .to_string();
-            events.push(Ok(ProviderStreamEvent::Error(message)));
+                .unwrap_or("Responses 请求失败");
+            let display = if code.is_empty() {
+                message.to_string()
+            } else {
+                format!("[{code}] {message}")
+            };
+            events.push(Ok(ProviderStreamEvent::Error(display)));
             events.push(Ok(ProviderStreamEvent::MessageEnd {
                 stop_reason: Some(crate::response::StopReason::Other(event_type.to_string())),
             }));

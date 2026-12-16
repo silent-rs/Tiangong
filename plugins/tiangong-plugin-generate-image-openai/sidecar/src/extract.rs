@@ -34,11 +34,19 @@ pub fn extract_images(payload: &Value) -> Result<Vec<String>> {
             }
             continue;
         };
-        let format = item
-            .get("output_format")
-            .and_then(Value::as_str)
-            .unwrap_or("png");
-        images.push(format!("data:image/{format};base64,{b64}"));
+        let trimmed = b64.trim();
+        if trimmed.starts_with("data:")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+        {
+            images.push(trimmed.to_string());
+        } else {
+            let format = item
+                .get("output_format")
+                .and_then(Value::as_str)
+                .unwrap_or("png");
+            images.push(format!("data:image/{format};base64,{trimmed}"));
+        }
     }
 
     if images.is_empty() {
@@ -159,5 +167,19 @@ mod tests {
     fn no_output_returns_error() {
         let payload = json!({"output": [{"type": "message"}]});
         assert!(extract_images(&payload).is_err());
+    }
+
+    #[test]
+    fn does_not_double_wrap_data_url_result() {
+        let payload = json!({
+            "output": [{
+                "type": "image_generation_call",
+                "status": "completed",
+                "output_format": "png",
+                "result": "data:image/webp;base64,UklGRg=="
+            }]
+        });
+        let images = extract_images(&payload).unwrap();
+        assert_eq!(images, vec!["data:image/webp;base64,UklGRg=="]);
     }
 }

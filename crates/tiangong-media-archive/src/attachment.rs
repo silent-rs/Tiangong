@@ -462,7 +462,8 @@ fn load_data_url(source: &str) -> Result<LoadedSource, String> {
         .filter(|character| !character.is_ascii_whitespace())
         .collect();
     let bytes = general_purpose::STANDARD
-        .decode(compact_payload)
+        .decode(&compact_payload)
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(compact_payload.trim_end_matches('=')))
         .map_err(|error| format!("解码 data URL 失败：{error}"))?;
     ensure_size(bytes.len() as u64, "附件")?;
 
@@ -484,7 +485,14 @@ fn load_remote(source: &str) -> Result<LoadedSource, String> {
 }
 
 fn load_remote_inner(source: &str) -> Result<LoadedSource, String> {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| format!("加载 HTTPS 根证书失败：{error}"))?;
     let client = reqwest::blocking::Client::builder()
+        .tls_backend_rustls()
+        .tls_certs_only(roots)
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|error| format!("创建附件下载客户端失败：{error}"))?;
@@ -764,8 +772,20 @@ fn cleanup_paths(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 fn default_media_root() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    resolve_media_root(
+        std::env::var_os("TIANGONG_STORAGE_ROOT"),
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+    )
+}
+
+fn resolve_media_root(
+    storage_root: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(root) = storage_root.filter(|value| !value.is_empty()) {
+        return PathBuf::from(root).join("media");
+    }
+    home.filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".tiangong")
@@ -1199,6 +1219,40 @@ mod tests {
         assert_eq!(
             root.store().reusable_path(path.to_string_lossy().as_ref()),
             fs::canonicalize(&path).ok()
+        );
+    }
+
+    #[test]
+    fn load_data_url_accepts_unpadded_base64() {
+        let raw = b"hello world!";
+        let unpadded = general_purpose::STANDARD_NO_PAD.encode(raw);
+        let url = format!("data:image/png;base64,{unpadded}");
+        let loaded = load_data_url(&url).unwrap();
+        assert_eq!(loaded.bytes, raw);
+        assert_eq!(loaded.mime_type.as_deref(), Some("image/png"));
+    }
+
+    #[test]
+    fn default_media_root_prefers_tiangong_storage_root() {
+        let custom = PathBuf::from("/tmp/tg-custom-storage");
+        let home = PathBuf::from("/Users/example");
+        assert_eq!(
+            resolve_media_root(
+                Some(custom.as_os_str().to_os_string()),
+                Some(home.as_os_str().to_os_string()),
+            ),
+            custom.join("media")
+        );
+        assert_eq!(
+            resolve_media_root(
+                Some(std::ffi::OsString::new()),
+                Some(home.as_os_str().to_os_string()),
+            ),
+            home.join(".tiangong").join("media")
+        );
+        assert_eq!(
+            resolve_media_root(None, Some(home.as_os_str().to_os_string())),
+            home.join(".tiangong").join("media")
         );
     }
 }
