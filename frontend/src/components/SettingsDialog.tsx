@@ -26,7 +26,12 @@ import { WebhookPanel } from './automation/WebhookPanel';
 import { PluginIframe } from './PluginIframe';
 import { PluginSandbox } from './PluginSandbox';
 import { PluginManagerSettings } from './PluginManagerSettings';
-import { CODEX_PROVIDER_CONFIG, CODEX_PROVIDER_NAME, CodexAuthPanel } from './CodexAuthPanel';
+import {
+  CHATGPT_PROVIDER_CONFIG,
+  CHATGPT_PROVIDER_NAME,
+  ChatGptAuthPanel,
+  isChatGptOAuthProtocol,
+} from './ChatGptAuthPanel';
 import { RemoteAccessSettings } from './RemoteAccessSettings';
 import { type SlotContributionEntry } from '../api/tauri';
 
@@ -616,18 +621,18 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
 const DEFAULT_PROVIDERS: Record<string, ProviderConfigView> = {
   'DeepSeek': { base_url: 'https://api.deepseek.com', api_key: '', timeout_ms: 300000, protocol: 'deepseek' },
   '智谱': { base_url: 'https://open.bigmodel.cn/api/paas/v4', api_key: '', timeout_ms: 300000, protocol: 'openai_chatcompletions' },
-  [CODEX_PROVIDER_NAME]: { ...CODEX_PROVIDER_CONFIG },
+  [CHATGPT_PROVIDER_NAME]: { ...CHATGPT_PROVIDER_CONFIG },
 };
 
 /** 连接信息固定（URL / 协议不可改）的预设供应商。 */
 const LOCKED_PROVIDERS = new Set(['DeepSeek']);
 
 /** 以账号登录鉴权、无需 API Key 的协议。 */
-const isOAuthProtocol = (protocol?: string) => protocol === 'codex';
+const isOAuthProtocol = (protocol?: string) => isChatGptOAuthProtocol(protocol);
 
-/** 新注册模型的默认能力：ChatGPT（Codex）全系原生支持图片理解，同时具备对话与多模态能力。 */
+/** 新注册模型的默认能力：ChatGPT 全系原生支持图片理解，同时具备对话与多模态能力。 */
 const defaultCapabilitiesFor = (protocol?: string): string[] =>
-  protocol === 'codex' ? ['chat', 'multimodal'] : ['chat'];
+  isChatGptOAuthProtocol(protocol) ? ['chat', 'multimodal'] : ['chat'];
 
 interface UrlPreset {
   label: string;
@@ -641,9 +646,9 @@ const DEFAULT_PROVIDER_URL_PRESETS: Record<string, UrlPreset[]> = {
     { label: 'OpenAI 兼容（Coding 套餐）', url: 'https://open.bigmodel.cn/api/coding/paas/v4', protocol: 'openai_chatcompletions' },
     { label: 'Anthropic 兼容（Coding 套餐）', url: 'https://open.bigmodel.cn/api/anthropic', protocol: 'anthropic' },
   ],
-  // ChatGPT：账号登录（OAuth）或 API Key 两种接入方式；自定义 URL 可接中转服务。
-  [CODEX_PROVIDER_NAME]: [
-    { label: 'ChatGPT 账号登录（OAuth）', url: CODEX_PROVIDER_CONFIG.base_url, protocol: 'codex' },
+  // ChatGPT：官方 OAuth 账号登录或 API Key 两种接入方式；自定义 URL 可接中转服务。
+  [CHATGPT_PROVIDER_NAME]: [
+    { label: 'ChatGPT 账号登录（OAuth）', url: CHATGPT_PROVIDER_CONFIG.base_url, protocol: 'chatgpt' },
     { label: 'OpenAI API Key（Responses）', url: 'https://api.openai.com/v1', protocol: 'openai' },
   ],
 };
@@ -1055,11 +1060,11 @@ function ProviderModelsView({
               </div>
               <div className="space-y-3">
                 {isOAuthProtocol(selectedConfig.protocol) ? (
-                  <CodexAuthPanel
+                  <ChatGptAuthPanel
                     onStatusChange={(status) => {
-                      // 已登录时同步模型列表：新模型注册为 chat + multimodal，
+                      // 已登录且具备计划额度权限时同步模型列表：新模型注册为 chat + multimodal，
                       // 已有模型补齐缺失能力（无变化时不触发保存）。
-                      if (status.logged_in) autoRegisterModels(activeProvider);
+                      if (status.logged_in && status.plan_usage_enabled) autoRegisterModels(activeProvider);
                     }}
                   />
                 ) : (
@@ -1086,7 +1091,21 @@ function ProviderModelsView({
                   {(() => {
                     const urlPresets = DEFAULT_PROVIDER_URL_PRESETS[activeProvider];
                     if (urlPresets) {
-                      const matchIdx = urlPresets.findIndex((p) => p.url === selectedConfig.base_url);
+                      const normalizedBase = selectedConfig.base_url.trim().replace(/\/+$/, '');
+                      const matchIdx = urlPresets.findIndex((p) => {
+                        if (isOAuthProtocol(p.protocol)) {
+                          return (
+                            isOAuthProtocol(selectedConfig.protocol) &&
+                            (normalizedBase === p.url ||
+                              normalizedBase === '' ||
+                              normalizedBase === 'https://chatgpt.com/backend-api/codex')
+                          );
+                        }
+                        return (
+                          normalizedBase === p.url &&
+                          (!selectedConfig.protocol || p.protocol === selectedConfig.protocol)
+                        );
+                      });
                       const isCustom = matchIdx === -1;
                       return (
                         <>
@@ -1122,7 +1141,9 @@ function ProviderModelsView({
                             </SelectContent>
                           </Select>
                           {!isCustom && (
-                            <div className="text-xs text-muted-foreground mt-1.5 font-mono break-all">{selectedConfig.base_url}</div>
+                            <div className="text-xs text-muted-foreground mt-1.5 font-mono break-all">
+                              {urlPresets[matchIdx].url}
+                            </div>
                           )}
                           {isCustom && (
                             <Input

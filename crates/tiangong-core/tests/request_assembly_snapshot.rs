@@ -218,7 +218,7 @@ fn protocol_name(protocol: ProviderProtocol) -> &'static str {
         ProviderProtocol::OpenAi => "openai_responses",
         ProviderProtocol::OpenAiChatCompletions => "openai_chat",
         ProviderProtocol::DeepSeek => "deepseek",
-        ProviderProtocol::Codex => "codex",
+        ProviderProtocol::ChatGptOAuth => "chatgpt",
     }
 }
 

@@ -121,6 +121,12 @@ pub fn complete_response_events(
 pub fn retryable_stream_error_signature(code: &str, message: &str) -> bool {
     let lower_code = code.to_ascii_lowercase();
     let lower = message.to_ascii_lowercase();
+    // SIWC 订阅共享额度上限：按 OpenAI 规范立即暂停请求，不得触发自动重试。
+    if lower_code == "subscription_sharing_usage_limit_exceeded"
+        || lower.contains("subscription_sharing_usage_limit_exceeded")
+    {
+        return false;
+    }
     // 错误码按子串匹配，覆盖各家族命名：server_is_overloaded（OpenAI/Codex）、
     // overloaded_error（Anthropic）、server_error 等。
     lower_code.contains("overload")

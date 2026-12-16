@@ -86,7 +86,7 @@ impl ModelCatalog for OpenAiResponsesProvider {
     }
 }
 
-/// 把 Responses SSE 原始事件流映射为统一流事件（OpenAI 与 Codex 共用）。
+/// 把 Responses SSE 原始事件流映射为统一流事件（OpenAI 与 ChatGPT OAuth 共用）。
 pub(crate) fn map_responses_stream(stream: super::client::ResponsesByotStream) -> ProviderStream {
     // 维护流式状态：记录是否收到过 reasoning delta 增量。
     // 流式增量一律保留；仅在全程无 delta 时，从 completed 兜底补发 reasoning。

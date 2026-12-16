@@ -43,8 +43,8 @@ use process::{
 use process::{WindowsJob, WindowsLifecycle, WindowsStopEvent};
 use sandbox_exemptions::storage_root_writable_roots;
 use sandbox_exemptions::{
-    apply_user_cache_write, ensure_storage_data_dir, exempt_authorized_reads,
-    exempt_authorized_user_credentials, isolate_other_plugin_data,
+    apply_user_cache_write, ensure_shared_writable_dirs, ensure_storage_data_dir,
+    exempt_authorized_reads, exempt_authorized_user_credentials, isolate_other_plugin_data,
     path_authorization_readable_roots, resolve_launcher, retain_existing_writable_roots,
     tiangong_protected_paths,
 };
@@ -485,12 +485,13 @@ impl StdioSidecarConnection {
                 )
             }),
         )?;
-        // 存储根统一写域下的插件自有数据目录（~/.tiangong/data/<id>），
-        // 沙箱内只有它、media 与 tmp 可写，必须先于策略组装创建。
+        // 存储根统一写域下的插件自有数据目录（~/.tiangong/data/<id>）与共享媒体/临时目录，
+        // 沙箱内只有它们可写，必须先于策略组装创建。
         let storage_data_dir = preparation(
             ensure_storage_data_dir(&self.config.storage_root, &self.config.plugin_id)
                 .context("创建插件存储数据目录失败"),
         )?;
+        ensure_shared_writable_dirs(&self.config.storage_root);
         let stderr = preparation(
             std::fs::OpenOptions::new()
                 .create(true)

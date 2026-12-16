@@ -218,43 +218,22 @@ export interface ProviderBalance {
   balance_infos: BalanceInfo[];
 }
 
-/** ChatGPT（Codex）账号登录状态（不含令牌）。 */
-export interface CodexAuthStatus {
+/** ChatGPT 官方 OAuth（Sign in with ChatGPT）账号登录状态（不含令牌）。 */
+export interface ChatGptAuthStatus {
   logged_in: boolean;
   email?: string;
+  name?: string;
   plan_type?: string;
   account_id?: string;
   expires_at?: number;
+  plan_usage_enabled: boolean;
   login_pending: boolean;
+  warning?: string;
 }
 
-/** ChatGPT 额度窗口（如 5 小时 / 每周）。 */
-export interface CodexUsageWindow {
-  used_percent: number;
-  window_seconds?: number;
-  reset_at?: number;
-}
-
-export interface CodexNamedLimit {
-  name: string;
-  windows: CodexUsageWindow[];
-  limit_reached: boolean;
-}
-
-/** ChatGPT 账号用量额度。 */
-export interface CodexUsage {
-  plan_type?: string;
-  allowed: boolean;
-  limit_reached: boolean;
-  windows: CodexUsageWindow[];
-  extra_limits: CodexNamedLimit[];
-  credits_balance?: string;
-  credits_unlimited: boolean;
-}
-
-export interface CodexLoginStart {
+export interface ChatGptLoginStart {
   url: string;
-  user_code?: string;
+  redirect_uri: string;
 }
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'file';
@@ -885,28 +864,29 @@ export const api = {
   getProviderBalance: (providerName: string): Promise<ProviderBalance> =>
     invoke('get_provider_balance', { providerName }),
 
-  codexAuthStatus: (): Promise<CodexAuthStatus> =>
-    invoke('codex_auth_status'),
+  chatgptAuthStatus: (): Promise<ChatGptAuthStatus> =>
+    invoke('chatgpt_auth_status'),
 
-  /** 发起 ChatGPT 账号登录（后端会自动打开浏览器）；method: browser | device */
-  codexAuthStart: (method: 'browser' | 'device' = 'browser'): Promise<CodexLoginStart> =>
-    invoke('codex_auth_start', { method }),
+  /** 发起 ChatGPT 官方 OAuth 登录（桌面端自动打开系统浏览器）。 */
+  chatgptAuthStart: (): Promise<ChatGptLoginStart> =>
+    invoke('chatgpt_auth_start'),
 
-  codexAuthWait: (): Promise<CodexAuthStatus> =>
-    invoke('codex_auth_wait'),
+  /** 手动提交浏览器跳转后的完整回调 URL 完成登录。 */
+  chatgptAuthCompleteCallback: (callbackUrl: string): Promise<ChatGptAuthStatus> =>
+    invoke('chatgpt_auth_complete_callback', { callbackUrl }),
 
-  codexAuthCancel: (): Promise<CodexAuthStatus> =>
-    invoke('codex_auth_cancel'),
+  chatgptAuthWait: (): Promise<ChatGptAuthStatus> =>
+    invoke('chatgpt_auth_wait'),
 
-  codexAuthLogout: (): Promise<CodexAuthStatus> =>
-    invoke('codex_auth_logout'),
+  chatgptAuthCancel: (): Promise<ChatGptAuthStatus> =>
+    invoke('chatgpt_auth_cancel'),
 
-  /** 手动刷新 ChatGPT 登录令牌（工具侧令牌过期时使用）。 */
-  codexAuthRefresh: (): Promise<CodexAuthStatus> =>
-    invoke('codex_auth_refresh'),
-  /** 查询 ChatGPT 账号用量额度（只读，不消耗额度）。 */
-  codexAuthUsage: (): Promise<CodexUsage> =>
-    invoke('codex_auth_usage'),
+  chatgptAuthLogout: (): Promise<ChatGptAuthStatus> =>
+    invoke('chatgpt_auth_logout'),
+
+  /** 手动刷新 ChatGPT OAuth 令牌。 */
+  chatgptAuthRefresh: (): Promise<ChatGptAuthStatus> =>
+    invoke('chatgpt_auth_refresh'),
 
   newSessionId: (): Promise<string> =>
     invoke('new_session_id'),

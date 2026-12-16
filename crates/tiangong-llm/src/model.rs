@@ -16,9 +16,9 @@ pub enum ProviderProtocol {
     OpenAiChatCompletions,
     Anthropic,
     DeepSeek,
-    /// ChatGPT 账号（Codex 登录）鉴权的 Responses 后端：凭据来自 OAuth 登录，
-    /// 不使用 provider 配置里的 api_key。
-    Codex,
+    /// ChatGPT 官方 OAuth（Sign in with ChatGPT / SIWC）鉴权的 Responses 后端：
+    /// 凭据来自 OAuth 登录，不使用 provider 配置里的 api_key。
+    ChatGptOAuth,
 }
 
 impl Serialize for ProviderProtocol {
@@ -41,13 +41,13 @@ impl ProviderProtocol {
             ProviderProtocol::OpenAiChatCompletions => "openai_chatcompletions",
             ProviderProtocol::Anthropic => "anthropic",
             ProviderProtocol::DeepSeek => "deepseek",
-            ProviderProtocol::Codex => "codex",
+            ProviderProtocol::ChatGptOAuth => "chatgpt",
         }
     }
 
     /// 是否通过 OAuth 登录态鉴权（无需配置 api_key）。
     pub fn uses_oauth(&self) -> bool {
-        matches!(self, ProviderProtocol::Codex)
+        matches!(self, ProviderProtocol::ChatGptOAuth)
     }
 }
 
@@ -70,7 +70,8 @@ impl FromStr for ProviderProtocol {
             }
             "anthropic" => Ok(ProviderProtocol::Anthropic),
             "deepseek" | "deep_seek" => Ok(ProviderProtocol::DeepSeek),
-            "codex" | "chatgpt" | "chatgpt_codex" | "openai_codex" => Ok(ProviderProtocol::Codex),
+            "chatgpt" | "chatgpt_oauth" | "chatgpt-oauth" | "siwc" | "codex" | "chatgpt_codex"
+            | "openai_codex" => Ok(ProviderProtocol::ChatGptOAuth),
             other => Err(anyhow!("不支持的 provider 协议：{other}")),
         }
     }
@@ -113,5 +114,26 @@ mod tests {
                 "{protocol:?} 应解析为 Responses 协议"
             );
         }
+    }
+
+    #[test]
+    fn parses_chatgpt_oauth_and_legacy_codex_protocols() {
+        for protocol in [
+            "chatgpt",
+            "chatgpt_oauth",
+            "chatgpt-oauth",
+            "siwc",
+            "codex",
+            "chatgpt_codex",
+            "openai_codex",
+        ] {
+            assert_eq!(
+                protocol.parse::<ProviderProtocol>().unwrap(),
+                ProviderProtocol::ChatGptOAuth,
+                "{protocol:?} 应解析为 ChatGPT OAuth 协议"
+            );
+        }
+        assert_eq!(ProviderProtocol::ChatGptOAuth.as_str(), "chatgpt");
+        assert!(ProviderProtocol::ChatGptOAuth.uses_oauth());
     }
 }

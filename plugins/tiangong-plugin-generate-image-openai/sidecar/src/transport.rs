@@ -28,7 +28,7 @@ pub struct Target<'a> {
     pub residency: Option<&'a str>,
 }
 
-fn http_client() -> Result<reqwest::Client> {
+pub fn http_client_with_timeout(timeout: Duration, no_proxy: bool) -> Result<reqwest::Client> {
     // reqwest 0.13 的默认 Rustls 验证器仍依赖系统凭据服务；沙箱内使用
     // Mozilla 公共根证书完成证书链和域名校验，无需开放 Keychain 权限。
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
@@ -36,16 +36,22 @@ fn http_client() -> Result<reqwest::Client> {
         .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("加载 HTTPS 根证书失败")?;
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tls_backend_rustls()
         .tls_certs_only(roots)
-        .timeout(IMAGE_TIMEOUT)
+        .timeout(timeout)
         .user_agent(concat!(
             "tiangong-generate-image/",
             env!("CARGO_PKG_VERSION")
-        ))
-        .build()
-        .context("构造 HTTP 客户端失败")
+        ));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("构造 HTTP 客户端失败")
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    http_client_with_timeout(IMAGE_TIMEOUT, false)
 }
 
 /// 拼接接口地址：兼容 base_url 末尾已带具体路径的写法。
@@ -76,7 +82,7 @@ pub async fn send(target: &Target<'_>, payload: Value) -> Result<Value> {
             let mut request = http_client()?
                 .post(&url)
                 .bearer_auth(target.api_key)
-                .header("originator", "tiangong")
+                .header("originator", crate::codex_auth::CODEX_ORIGINATOR)
                 .header(reqwest::header::ACCEPT, "text/event-stream")
                 .json(&payload);
             if let Some(account_id) = target.account_id {
@@ -117,6 +123,12 @@ async fn send_checked(request: reqwest::RequestBuilder, label: &str) -> Result<S
         anyhow::bail!("{label} 调用失败 ({status}): {message}");
     }
     Ok(text)
+}
+
+/// 检查错误是否为 HTTP 401 鉴权失败（供 Codex 路径触发强制续期重试）。
+pub fn is_unauthorized_error(err: &anyhow::Error) -> bool {
+    let text = err.to_string();
+    text.contains("鉴权失败 (401") || text.contains("(401 Unauthorized)")
 }
 
 fn preview(text: &str) -> String {

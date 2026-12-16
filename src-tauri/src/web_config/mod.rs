@@ -329,7 +329,7 @@ async fn serve(options: WebConfigOptions, assets: WebAssets) -> Result<()> {
     tracing::info!(loaded, "配置页已预加载插件");
     let shutdown = Arc::new(Notify::new());
     let route = routes().with_state(HttpState {
-        ctx: Arc::new(WebConfigContext::new(dir.clone(), remote)),
+        ctx: Arc::new(WebConfigContext::new(dir.clone())),
         assets,
         remote,
         shutdown: shutdown.clone(),

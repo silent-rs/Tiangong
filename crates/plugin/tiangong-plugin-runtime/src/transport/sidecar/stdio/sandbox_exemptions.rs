@@ -241,6 +241,48 @@ pub(super) fn ensure_storage_data_dir(
     Ok(dir)
 }
 
+/// 预创建存储根下的共享可写目录（`media/` 与 `tmp/`）。
+///
+/// [`storage_root_writable_roots`] 只收录实际存在的实体目录；若启动 sidecar 时
+/// `media/` 尚未创建（例如用户尚未上传过附件），沙箱会漏掉 `media/` 写域，
+/// 导致生图/语音等插件无法将媒体产物落盘到统一媒体目录。
+/// 已存在符号链接或非目录项时静默跳过，由后续 `storage_root_writable_roots` 拒绝（fail-closed）。
+pub(super) fn ensure_shared_writable_dirs(storage_root: &std::path::Path) {
+    if std::fs::create_dir_all(storage_root).is_err() {
+        return;
+    }
+    for entry in SHARED_WRITABLE_ENTRIES {
+        let dir = storage_root.join(entry);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    "共享媒体/临时目录不是实体目录，跳过预创建"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(error) = std::fs::create_dir(&dir)
+                    && !(error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir())
+                {
+                    tracing::warn!(
+                        %error,
+                        path = %dir.display(),
+                        "预创建共享可写目录失败"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %dir.display(),
+                    "检查共享可写目录失败"
+                );
+            }
+        }
+    }
+}
+
 /// 仅为宿主授权的插件增加用户工具缓存写根。
 pub(super) fn apply_user_cache_write(
     policy: &mut crate::launch_policy::LaunchPolicy,
@@ -564,6 +606,22 @@ mod sensitive_access_tests {
             roots.is_empty(),
             "符号链接与不存在的目录都不进入写域: {roots:?}"
         );
+    }
+
+    #[test]
+    fn ensure_shared_writable_dirs_precreates_media_and_tmp_for_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path();
+        ensure_storage_data_dir(storage, "generate-image-openai").unwrap();
+        // 首次启动前 media/ 与 tmp/ 均不存在，预创建后应纳入沙箱可写根。
+        ensure_shared_writable_dirs(storage);
+        let roots = storage_root_writable_roots(
+            storage,
+            "generate-image-openai",
+            &storage.join("plugins/generate-image-openai/data"),
+        );
+        assert!(roots.contains(&storage.join("media")), "{roots:?}");
+        assert!(roots.contains(&storage.join("tmp")), "{roots:?}");
     }
 
     #[test]

@@ -2,7 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Loader2, RefreshCw } from 'lucide-react';
 import { api } from '@/api/tauri';
 import type { ModelEntryView, ModelsConfigView, ProviderConfigView } from '@/api/tauri';
-import { CODEX_PROVIDER_CONFIG, CODEX_PROVIDER_NAME, CodexAuthPanel } from './CodexAuthPanel';
+import {
+  CHATGPT_PROVIDER_CONFIG,
+  CHATGPT_PROVIDER_NAME,
+  ChatGptAuthPanel,
+  isChatGptOAuthProtocol,
+} from './ChatGptAuthPanel';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -26,7 +31,7 @@ import {
 const PRESET_PROVIDERS: Record<string, ProviderConfigView> = {
   DeepSeek: { base_url: 'https://api.deepseek.com', api_key: '', timeout_ms: 300000, protocol: 'deepseek' },
   智谱: { base_url: 'https://open.bigmodel.cn/api/paas/v4', api_key: '', timeout_ms: 300000, protocol: 'openai_chatcompletions' },
-  [CODEX_PROVIDER_NAME]: { ...CODEX_PROVIDER_CONFIG },
+  [CHATGPT_PROVIDER_NAME]: { ...CHATGPT_PROVIDER_CONFIG },
 };
 
 const PROTOCOL_DEFAULT_URLS: Record<string, string> = {
@@ -41,7 +46,7 @@ const LOCKED_PRESET_PROVIDERS = new Set(['DeepSeek']);
 const CHATGPT_API_KEY_CONFIG: ProviderConfigView = {
   base_url: PROTOCOL_DEFAULT_URLS.openai,
   api_key: '',
-  timeout_ms: CODEX_PROVIDER_CONFIG.timeout_ms,
+  timeout_ms: CHATGPT_PROVIDER_CONFIG.timeout_ms,
   protocol: 'openai',
 };
 
@@ -75,7 +80,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelName, setModelName] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
-  const [codexLoggedIn, setCodexLoggedIn] = useState(false);
+  const [chatgptLoggedIn, setChatgptLoggedIn] = useState(false);
   // 表单内联错误提示：不依赖全局 Toast Provider，首次运行场景自包含。
   const [error, setError] = useState<{ title: string; detail?: string } | null>(null);
   // 模型列表请求代号：切换供应商或重新打开弹窗时递增，旧请求返回后直接丢弃，
@@ -117,7 +122,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
     setError(null);
     fetchSeqRef.current += 1;
     setFetchingModels(false);
-    setDraft(mode === 'oauth' ? { ...CODEX_PROVIDER_CONFIG } : { ...CHATGPT_API_KEY_CONFIG });
+    setDraft(mode === 'oauth' ? { ...CHATGPT_PROVIDER_CONFIG } : { ...CHATGPT_API_KEY_CONFIG });
     setAvailableModels([]);
     setModelWindows({});
     setModelName('');
@@ -137,7 +142,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
   // 锁定供应商（如 DeepSeek）：Base URL 与协议固定为官方值。
   const urlLocked = !isCustomProvider && LOCKED_PRESET_PROVIDERS.has(providerKey);
   // 账号登录鉴权的供应商（ChatGPT）：无需 API Key / Base URL。
-  const isOAuth = draft.protocol === 'codex';
+  const isOAuth = isChatGptOAuthProtocol(draft.protocol);
 
   const handleProtocolChange = (protocol: string) => {
     setDraft((prev) => {
@@ -149,8 +154,8 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
     });
   };
 
-  // loggedIn：登录回调中传入最新状态，避免读到尚未刷新的 codexLoggedIn。
-  const fetchModels = async (loggedIn: boolean = codexLoggedIn) => {
+  // loggedIn：登录回调中传入最新状态，避免读到尚未刷新的 chatgptLoggedIn。
+  const fetchModels = async (loggedIn: boolean = chatgptLoggedIn) => {
     if (isOAuth && !loggedIn) {
       setError({ title: '请先登录 ChatGPT 账号' });
       return;
@@ -199,7 +204,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
       setError({ title: '请填写服务商接口地址（Base URL）' });
       return;
     }
-    if (isOAuth && !codexLoggedIn) {
+    if (isOAuth && !chatgptLoggedIn) {
       setError({ title: '请先登录 ChatGPT 账号' });
       return;
     }
@@ -222,7 +227,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
       };
       let key = modelName.trim();
       if (cfg.models[key]) key = `${name}-${key}`;
-      // ChatGPT（Codex）全系原生支持图片理解：同时注册多模态能力。
+      // ChatGPT 全系原生支持图片理解：同时注册多模态能力。
       const capabilities = isOAuth ? ['chat', 'multimodal'] : ['chat'];
       const entry: ModelEntryView = { provider: name, model: modelName.trim(), capabilities, options: {} };
       // 上下文窗口：ChatGPT 以模型目录声明为准；否则按映射表补默认值，失败不阻塞保存。
@@ -304,7 +309,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
             </div>
           )}
 
-          {!isCustomProvider && providerKey === CODEX_PROVIDER_NAME && (
+          {!isCustomProvider && providerKey === CHATGPT_PROVIDER_NAME && (
             <div>
               <Label className="text-xs">接入方式</Label>
               <div className="flex gap-1.5 mt-1">
@@ -333,10 +338,11 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
           )}
 
           {isOAuth ? (
-            <CodexAuthPanel
+            <ChatGptAuthPanel
               onStatusChange={(status) => {
-                setCodexLoggedIn(status.logged_in);
-                if (status.logged_in) void fetchModels(true);
+                const ready = status.logged_in && status.plan_usage_enabled;
+                setChatgptLoggedIn(ready);
+                if (ready) void fetchModels(true);
               }}
             />
           ) : (
