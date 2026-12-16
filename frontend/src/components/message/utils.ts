@@ -42,6 +42,16 @@ export function formatDuration(ms: number): string {
   return `${seconds}秒`;
 }
 
+/** 格式化首字延迟 TTFT：< 1s 显示 ms；1-10s 保留两位小数；10-60s 保留一位小数；
+ *  ≥ 1 分钟回退到 `formatDuration`（避免 1.5s 被整秒截断为 1秒）。 */
+export function formatTtft(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 10_000) return `${(ms / 1000).toFixed(2)}秒`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}秒`;
+  return formatDuration(ms);
+}
+
 /** 速度文本：≥100 tok/s 显示整数，否则保留一位小数（口径统一在 utils/tps）。 */
 export function formatTpsText(tps: number): string {
   return formatTps(tps);

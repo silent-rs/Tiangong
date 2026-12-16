@@ -206,6 +206,58 @@ export interface TokenStats {
   agent_token_usage: Record<string, TokenUsage>;
 }
 
+export type TimeGranularity = 'hour' | 'day' | 'week' | 'month';
+
+export interface TokenUsageQuery {
+  start_time?: string | null;
+  end_time?: string | null;
+  models?: string[];
+  sources?: string[];
+  statuses?: string[];
+  granularity?: TimeGranularity;
+}
+
+export interface TokenUsageBucketStats {
+  call_count: number;
+  session_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  prompt_cache_hit_tokens?: number | null;
+  prompt_cache_miss_tokens?: number | null;
+  cache_hit_rate?: number | null;
+  avg_ttft_ms?: number | null;
+  p50_ttft_ms?: number | null;
+  min_ttft_ms?: number | null;
+  max_ttft_ms?: number | null;
+  ttft_sample_count: number;
+  avg_tps?: number | null;
+}
+
+export interface ModelTokenUsageRow extends TokenUsageBucketStats {
+  model: string;
+  first_used_at?: string | null;
+  last_used_at?: string | null;
+}
+
+export interface TimeTokenUsageBucket extends TokenUsageBucketStats {
+  bucket: string;
+  label: string;
+  models: ModelTokenUsageRow[];
+}
+
+export interface TokenUsageReport {
+  granularity: TimeGranularity;
+  global_summary: TokenUsageBucketStats;
+  summary: TokenUsageBucketStats;
+  by_model: ModelTokenUsageRow[];
+  by_time: TimeTokenUsageBucket[];
+  all_models: string[];
+  all_sources: string[];
+  earliest_at?: string | null;
+  latest_at?: string | null;
+}
+
 export interface BalanceInfo {
   currency: string;
   total_balance: string;
@@ -957,6 +1009,9 @@ export const api = {
 
   setModelsConfig: (config: ModelsConfigView): Promise<void> =>
     invoke('set_models_config', { config }),
+
+  getTokenUsageStats: (query?: TokenUsageQuery): Promise<TokenUsageReport> =>
+    invoke('get_token_usage_stats', query ? { query } : {}),
 
   // 预热工作区索引（索引已存在则直接返回，否则后台扫描，立即返回不阻塞）
   // 索引管理（列表/删除/重建）由「设置 → 索引管理」页经插件 UI 通道处理。

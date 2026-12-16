@@ -9,7 +9,7 @@ import { Card, CardContent } from './ui/card';
 import { Switch } from './ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
-import { Settings, Eye, EyeOff, Puzzle, Plus, Trash2, Loader2, Github, Globe, Edit2, RefreshCw, Info, FolderOpen, Save, ShieldCheck, X, Package, Brain, HardDriveDownload, Route, Smartphone } from 'lucide-react';
+import { Settings, Eye, EyeOff, Puzzle, Plus, Trash2, Loader2, Github, Globe, Edit2, RefreshCw, Info, FolderOpen, Save, ShieldCheck, X, Package, Brain, HardDriveDownload, Route, Smartphone, BarChart3 } from 'lucide-react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { MdPreview } from 'md-editor-rt';
 import 'md-editor-rt/lib/preview.css';
@@ -19,7 +19,7 @@ import { classifyUpdateError, shouldRetryWithGithub, updateErrorHint, UPDATE_REL
 import { api } from '@/api/tauri';
 import { isWebHost } from '@/api/host';
 import { startWindowDrag } from '@/lib/windowDrag';
-import type { ServerConfig, ModelsConfigView, ProviderConfigView, ModelEntryView, ModelCapabilityInfo, ProviderModelInfo, TrashedSession, SandboxPolicyView } from '@/api/tauri';
+import type { ServerConfig, ModelsConfigView, ProviderConfigView, ModelEntryView, ModelCapabilityInfo, ProviderModelInfo, TrashedSession, SandboxPolicyView, TokenUsageBucketStats } from '@/api/tauri';
 import { useStore } from '@/store/useStore';
 import { useToast } from './Toast';
 import { WebhookPanel } from './automation/WebhookPanel';
@@ -33,6 +33,8 @@ import {
   isChatGptOAuthProtocol,
 } from './ChatGptAuthPanel';
 import { RemoteAccessSettings } from './RemoteAccessSettings';
+import { ModelTokenStatsModal } from './ModelTokenStatsModal';
+import { compactNumber, exactNumber } from './modelTokenStatsUtils';
 import { type SlotContributionEntry } from '../api/tauri';
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
@@ -508,6 +510,8 @@ export function SandboxSettings({ onSaveStatusChange }: { onSaveStatusChange: (s
 
 export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (status: SaveStatus) => void }) {
   const [showRouting, setShowRouting] = useState(false);
+  const [showTokenStats, setShowTokenStats] = useState(false);
+  const [tokenSummary, setTokenSummary] = useState<TokenUsageBucketStats | null>(null);
   const [modelsConfig, setModelsConfig] = useState<ModelsConfigView>({
     providers: {},
     models: {},
@@ -544,6 +548,19 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
 
   useEffect(() => {
     loadConfig();
+  }, []);
+
+  // 后台异步加载全局 Token 总计，不阻塞模型配置首屏渲染。
+  useEffect(() => {
+    let cancelled = false;
+    void api.getTokenUsageStats({ granularity: 'day' })
+      .then((report) => {
+        if (!cancelled) setTokenSummary(report.global_summary);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // 自动保存：配置变更时 debounce 500ms 后保存到后端
@@ -591,8 +608,27 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
 
   return (
     <div className="flex flex-col h-full">
-      {/* 顶部操作栏：路由配置按钮靠右 */}
-      <div className="flex justify-end shrink-0 p-4 pb-0">
+      {/* 顶部操作栏：Token 总计 + 模型路由 */}
+      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0 p-4 pb-0">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setShowTokenStats(true)}
+          aria-label="查看模型 Token 总计"
+          title={
+            tokenSummary
+              ? `累计 ${exactNumber.format(tokenSummary.total_tokens)} tokens（输入 ${exactNumber.format(tokenSummary.prompt_tokens)} · 输出 ${exactNumber.format(tokenSummary.completion_tokens)} · ${exactNumber.format(tokenSummary.call_count)} 次调用）`
+              : '查看各模型 Token 总计与分时段统计'
+          }
+        >
+          <BarChart3 className="w-3.5 h-3.5 mr-1.5" />
+          <span>Token 总计</span>
+          {tokenSummary && (
+            <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground tabular-nums">
+              {compactNumber.format(tokenSummary.total_tokens)}
+            </span>
+          )}
+        </Button>
         <Button size="sm" variant="outline" onClick={() => setShowRouting(true)}>
           <Route className="w-3 h-3 mr-1" />模型路由
         </Button>
@@ -610,6 +646,14 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
           <RoutingSection config={modelsConfig} onChange={handleChange} />
         </DialogContent>
       </Dialog>
+
+      {/* 模型 Token 总计 Modal */}
+      <ModelTokenStatsModal
+        open={showTokenStats}
+        onOpenChange={setShowTokenStats}
+        modelsConfig={modelsConfig}
+        onGlobalSummaryChange={setTokenSummary}
+      />
     </div>
   );
 }

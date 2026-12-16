@@ -944,6 +944,7 @@ fn run_gui() {
             tiangong_app::commands::stop_server,
             tiangong_app::commands::get_models_config,
             tiangong_app::commands::set_models_config,
+            tiangong_app::commands::get_token_usage_stats,
             tiangong_app::commands::prewarm_workspace_index,
             tiangong_app::commands::get_sandbox_update_state,
             tiangong_app::commands::prepare_startup_resources,

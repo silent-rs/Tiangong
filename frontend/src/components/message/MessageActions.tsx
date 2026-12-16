@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Copy, Check, Clock, Zap } from "lucide-react";
-import { formatDuration, formatTpsText } from "./utils";
+import { formatDuration, formatTpsText, formatTtft } from "./utils";
 import { CallUsageDetails } from "./CallUsageDetails";
 import { MessagePluginHost } from "../MessagePluginHost";
 import type { MessageItem } from "./types";
@@ -12,8 +12,8 @@ export function MessageActions({ messageId, text, time, durationMs, tps, tpsDeta
   durationMs?: number | null;
   /** 输出速度（tokens/s）：来自后端持久化 `text_tps` 或旧数据折算，null 不显示。 */
   tps?: number | null;
-  /** 速度明细（hover 提示）：输出 tokens 与输出阶段耗时（含思考）。 */
-  tpsDetail?: { tokens: number; elapsedMs: number } | null;
+  /** 速度明细（hover 提示）：输出 tokens、输出阶段耗时（含思考）及可选首字延迟。 */
+  tpsDetail?: { tokens: number; elapsedMs: number; ttftMs?: number | null } | null;
   usageMessages?: MessageItem[];
 }) {
   const [copied, setCopied] = useState(false);
@@ -51,7 +51,7 @@ export function MessageActions({ messageId, text, time, durationMs, tps, tpsDeta
             <span
               className="inline-flex items-center gap-0.5"
               title={tpsDetail
-                ? `输出 ${tpsDetail.tokens.toLocaleString()} tokens · 输出阶段 ${formatDuration(tpsDetail.elapsedMs)}（含思考，${formatTpsText(tps)}）`
+                ? `输出 ${tpsDetail.tokens.toLocaleString()} tokens · 输出阶段 ${formatDuration(tpsDetail.elapsedMs)}（含思考，${formatTpsText(tps)}）${tpsDetail.ttftMs != null ? ` · TTFT ${formatTtft(tpsDetail.ttftMs)}` : ""}`
                 : "输出速度（含思考）"}
               aria-label={`输出速度 ${formatTpsText(tps)}`}
             >

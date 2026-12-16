@@ -16,6 +16,7 @@ pub mod session_input;
 mod session_ops;
 #[doc(hidden)]
 pub mod state_ops;
+pub mod token_stats;
 pub mod updater_fallback;
 pub mod view;
 pub mod web_config;
