@@ -37,7 +37,7 @@
 验证标签切换、弹出和停靠。对声明 `instance_resources` 的应用，用业务 `app.instance_id` 归属资源，不能把视图重挂当作业务实例关闭。
 
 - [x] `workspace-files` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">`（无外部目标，仍渲染在拓展区标签内），上下文改为经 `data.session` / `data.app` 读取并兼容旧容器顶层字段；切工作区时清空文件树、展开集合与预览，只按新根目录重新加载，切会话不串目录。
-- [ ] `plugin-creator` · `extension.tab` — 检查构建状态与日志订阅。
+- [x] `plugin-creator` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">` 并关闭 `modulePreload`（确保 Shadow 经典脚本无 `import.meta`），仍渲染在拓展区单实例标签与后台工具执行壳中；新增 `src/host-context.ts` 归一化繁星 `data.session` / `data.app` 上下文（隐藏态不冗余拉取项目列表、切回可见或切换会话再刷新）与 `src/invocation-guard.ts` 同窗单次受理/闭合守卫（按会话隔离、前后台重放去重、`tool.closed` 抑制迟到结算）；补齐构建中锁定与失败日志尾部展示、页面直查 `dev:<id>` 构建日志及 `host.notify` 提醒，卸载同步退订全部事件通道。
 - [ ] `subagent` · `extension.tab` — 核对智能体列表和选中项。
 - [ ] `subagent` · `session.message-item` — 消息与对应智能体匹配。
 - [ ] `browser` · `extension.tab` — 重挂后浏览实例仍可用，关闭一个标签不影响其他实例。
