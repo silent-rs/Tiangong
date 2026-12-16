@@ -3640,6 +3640,19 @@ pub async fn get_models_config(state: State<'_, TiangongApp>) -> Result<ModelsCo
         .await
 }
 
+/// 获取全局模型 Token 用量统计（支持按模型、时间段、来源、状态过滤及多粒度聚合）。
+#[tauri::command]
+pub async fn get_token_usage_stats(
+    query: Option<crate::token_stats::TokenUsageQuery>,
+    state: State<'_, TiangongApp>,
+) -> Result<crate::token_stats::TokenUsageReport, String> {
+    let storage_root = state.core_manager.storage_root().to_path_buf();
+    let query = query.unwrap_or_default();
+    tokio::task::spawn_blocking(move || crate::token_stats::query_token_usage(&storage_root, query))
+        .await
+        .map_err(|error| format!("统计模型 Token 用量失败：{error}"))?
+}
+
 /// 设置模型配置
 #[tauri::command]
 pub async fn set_models_config(

@@ -222,6 +222,7 @@ mod tests {
         for command in [
             "get_models_config",
             "set_models_config",
+            "get_token_usage_stats",
             "install_plugin",
             "set_server_config",
             "start_server",

@@ -301,6 +301,21 @@ pub(crate) async fn dispatch(ctx: &WebConfigContext, command: &str, args: Value)
 
         // ── 模型配置 ──
         "get_models_config" => to_json(ModelsConfigView::from_core(&load_models(&dir))),
+        "get_token_usage_stats" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Args {
+                query: Option<crate::token_stats::TokenUsageQuery>,
+            }
+            let Args { query } = parse(args)?;
+            let stats_dir = dir.clone();
+            let report = blocking(move || {
+                crate::token_stats::query_token_usage(&stats_dir, query.unwrap_or_default())
+                    .map_err(anyhow::Error::msg)
+            })
+            .await?;
+            to_json(report)
+        }
         "set_models_config" => {
             #[derive(Deserialize)]
             struct Args {
@@ -662,6 +677,49 @@ mod tests {
         let loaded = run(&ctx, "get_models_config", json!({})).expect("读取");
         assert_eq!(loaded["providers"]["o"]["api_key"], "sk-test");
         assert_eq!(load_models(dir.path()).providers["o"].timeout_ms, 30_000);
+    }
+
+    #[test]
+    fn token_usage_stats_command_queries_sessions() {
+        let (dir, ctx) = context();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("s1.json"),
+            serde_json::to_vec(&json!({
+                "id": "s1",
+                "messages": [{
+                    "id": "m1",
+                    "role": "assistant",
+                    "created_at": "2026-12-16 12:00:00",
+                    "ttft_ms": 500,
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 30,
+                        "total_tokens": 150,
+                        "model": "deepseek-chat",
+                        "source": "react",
+                        "status": "success"
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let report = run(&ctx, "get_token_usage_stats", json!({})).expect("查询全量统计");
+        assert_eq!(report["summary"]["total_tokens"], 150);
+        assert_eq!(report["by_model"][0]["model"], "deepseek-chat");
+        assert_eq!(report["by_model"][0]["avg_ttft_ms"], 500.0);
+
+        let filtered = run(
+            &ctx,
+            "get_token_usage_stats",
+            json!({ "query": { "models": ["other-model"], "granularity": "month" } }),
+        )
+        .expect("按模型过滤查询");
+        assert_eq!(filtered["summary"]["total_tokens"], 0);
+        assert_eq!(filtered["global_summary"]["total_tokens"], 150);
     }
 
     #[test]

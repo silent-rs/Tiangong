@@ -7,6 +7,7 @@ import { cacheHitRate, sumUsage } from '@/components/message/usage';
 import { CallUsageDetails } from '@/components/message/CallUsageDetails';
 import type { MessageItem } from '@/components/message/types';
 import { MessageActions } from '@/components/message/MessageActions';
+import { formatTtft } from '@/components/message/utils';
 
 let root: Root;
 let container: HTMLDivElement;
@@ -34,9 +35,20 @@ function usage(input: number, hit: number | null): TokenUsage {
     prompt_cache_hit_tokens: hit, prompt_cache_miss_tokens: hit == null ? null : input - hit };
 }
 
-function message(id: string, tokens: TokenUsage): MessageItem {
+function message(
+  id: string,
+  tokens: TokenUsage,
+  extra?: { ttft_ms?: number | null; text_elapsed_ms?: number | null; text_tps?: number | null },
+): MessageItem {
   const call: MessageUsage = { ...tokens, model: 'test-model', agent_id: 'agent-1', turn_id: 'turn-1', source: 'react', status: 'success' };
-  return { id, role: 'assistant', usage: call, content: [{ type: 'text', text: '回复' }], created_at: new Date().toISOString() };
+  return {
+    id,
+    role: 'assistant',
+    usage: call,
+    content: [{ type: 'text', text: '回复' }],
+    created_at: new Date().toISOString(),
+    ...extra,
+  };
 }
 
 describe('模型调用用量', () => {
@@ -100,5 +112,35 @@ describe('模型调用用量', () => {
     await act(async () => trigger.click());
     await act(async () => (document.querySelector('[aria-label="关闭调用用量详情"]') as HTMLButtonElement).click());
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('在调用用量统计列表与汇总区展示每条调用的 TTFT 信息及平均 TTFT', async () => {
+    const messages: MessageItem[] = [
+      message('a', usage(100, 80), { ttft_ms: 420, text_elapsed_ms: 2000, text_tps: 50 }),
+      message('b', usage(200, 100), { ttft_ms: 1450, text_elapsed_ms: 3000, text_tps: 40 }),
+      message('c', usage(300, null), { ttft_ms: null }),
+    ];
+    const dialog = await openUsage(messages);
+    const headers = Array.from(dialog.querySelectorAll('thead th')).map((th) => th.textContent?.trim());
+    expect(headers).toContain('TTFT');
+    const html = dialog.innerHTML;
+    // 汇总行显示平均 TTFT：(420 + 1450) / 2 = 935ms
+    expect(html).toContain('平均 TTFT 935ms');
+    // 列表逐行显示 TTFT（420ms / 1.45秒 / 缺失时展示 —）
+    expect(html).toContain('420ms');
+    expect(html).toContain('1.45秒');
+    const rows = Array.from(dialog.querySelectorAll('tbody tr'));
+    const ttftColIndex = headers.indexOf('TTFT');
+    expect(rows[0].querySelectorAll('td')[ttftColIndex]?.textContent).toBe('420ms');
+    expect(rows[1].querySelectorAll('td')[ttftColIndex]?.textContent).toBe('1.45秒');
+    expect(rows[2].querySelectorAll('td')[ttftColIndex]?.textContent).toBe('—');
+  });
+
+  it('formatTtft 按延迟量级保留清晰精度', () => {
+    expect(formatTtft(0)).toBe('0ms');
+    expect(formatTtft(420)).toBe('420ms');
+    expect(formatTtft(1450)).toBe('1.45秒');
+    expect(formatTtft(12340)).toBe('12.3秒');
+    expect(formatTtft(65000)).toBe('1分05秒');
   });
 });

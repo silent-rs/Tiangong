@@ -8,7 +8,7 @@ import { ThinkingBlock } from "../ThinkingBlock";
 import { AgentReplyCard } from "./AgentReplyCard";
 import { useResolvedTheme } from "@/hooks/useTheme";
 import { hasMediaBlocks, textContent } from "@/api/tauri";
-import { elapsedMsOf, messageKind, messageTpsOf, reasoningElapsedMsOf, textElapsedMsOf, toolCallIdOf, toolCallsOf, turnStatusOf, usageOf, userSourceOf } from "@/api/message";
+import { elapsedMsOf, messageKind, messageTpsOf, reasoningElapsedMsOf, textElapsedMsOf, toolCallIdOf, toolCallsOf, ttftMsOf, turnStatusOf, usageOf, userSourceOf } from "@/api/message";
 import {
   formatMessageTime,
   formatDuration,
@@ -319,7 +319,7 @@ function AgentTurnView({
   const usageSignature = messages
     .map((msg) => {
       const usage = usageOf(msg);
-      return usage ? `${JSON.stringify(usage)}:${messageTpsOf(msg)}:${textElapsedMsOf(msg)}` : "";
+      return usage ? `${JSON.stringify(usage)}:${messageTpsOf(msg)}:${textElapsedMsOf(msg)}:${ttftMsOf(msg)}` : "";
     })
     .join("\u0001");
   const usageMessages = useMemo(
@@ -480,7 +480,8 @@ function AgentTurnView({
                       if (tps == null) return null;
                       const tokens = usageOf(msg)?.completion_tokens;
                       const elapsedMs = textElapsedMsOf(msg);
-                      return tokens != null && elapsedMs != null ? { tokens, elapsedMs } : null;
+                      const ttftMs = ttftMsOf(msg);
+                      return tokens != null && elapsedMs != null ? { tokens, elapsedMs, ttftMs } : null;
                     })()}
                     usageMessages={msg.id === usageAnchorId ? usageMessages : undefined}
                   />
