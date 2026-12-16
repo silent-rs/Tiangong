@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="stars-ui" content="1" />
   <title>定时任务</title>
-  <style>/* 定时任务设置页样式。
+  <style>/* 定时任务设置页样式（繁星 Stars iframe 沙箱，沿用 --host-* 宿主 token 体系）。
  *
- * 与 memory.css / index.css 同一套宿主 token 体系（--host-*），视觉对齐主程序
- * 原版 React 页面（JobPanel / JobFormDialog / RunHistoryDialog）：
+ * 视觉对齐主程序原版 React 页面（JobPanel / JobFormDialog / RunHistoryDialog）：
  * - 列表行：border + card 背景 + hover accent，左侧 Switch，右侧 ghost 按钮
  * - 表单：Label + Input / Select / Textarea，Tabs 切换简单与 Cron 模式
  * - 预览：有效/无效徽章 + 下次触发 + 接下来
@@ -78,7 +78,8 @@ button {
 
 button:disabled,
 input:disabled,
-select:disabled {
+select:disabled,
+textarea:disabled {
   cursor: not-allowed;
   opacity: 0.52;
 }
@@ -259,6 +260,11 @@ select:disabled {
   transform: translateX(20px);
 }
 
+.switch input:disabled + .switch-track {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
 .switch input:focus-visible + .switch-track {
   outline: 2px solid color-mix(in srgb, var(--primary) 28%, transparent);
   outline-offset: 1px;
@@ -333,6 +339,16 @@ select:disabled {
 
 .btn-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--primary) 90%, transparent);
+}
+
+.btn-danger {
+  border: 1px solid var(--danger);
+  background: var(--danger);
+  color: var(--primary-foreground);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, transparent);
 }
 
 .btn-outline {
@@ -551,7 +567,11 @@ button:focus-visible {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.5);
+  background: color-mix(in srgb, var(--text) 42%, transparent);
+}
+
+.modal-overlay.confirm-layer {
+  z-index: 120;
 }
 
 .modal {
@@ -572,6 +592,10 @@ button:focus-visible {
   max-width: 512px;
 }
 
+.modal-confirm {
+  max-width: 440px;
+}
+
 .modal-wide {
   max-width: 672px;
   max-height: 70vh;
@@ -585,7 +609,8 @@ button:focus-visible {
   margin: 0;
   font-size: 18px;
   font-weight: 600;
-  line-height: 1;
+  line-height: 1.2;
+  padding-right: 28px;
 }
 
 .modal-close {
@@ -604,7 +629,7 @@ button:focus-visible {
   opacity: 0.7;
 }
 
-.modal-close:hover {
+.modal-close:hover:not(:disabled) {
   color: var(--text);
   opacity: 1;
 }
@@ -632,6 +657,34 @@ button:focus-visible {
   justify-content: flex-end;
   gap: 8px;
   padding-top: 8px;
+}
+
+.confirm-desc {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.confirm-target {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.confirm-target-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.confirm-target-schedule {
+  color: var(--muted);
+  font-family: var(--host-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
 }
 
 .form-error {
@@ -684,6 +737,25 @@ button:focus-visible {
 
 .nowrap {
   white-space: nowrap;
+}
+
+#toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 200;
+  max-width: 360px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+}
+
+#toast.error {
+  border-color: var(--danger);
+  color: var(--danger);
 }
 
 @keyframes spin {
@@ -779,7 +851,7 @@ button:focus-visible {
     <template id="row-template">
       <div class="job-row">
         <label class="switch">
-          <input type="checkbox" class="toggle-checkbox" />
+          <input type="checkbox" class="toggle-checkbox" data-action="toggle" />
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </label>
         <div class="job-row-info">
@@ -790,10 +862,10 @@ button:focus-visible {
           <p class="job-row-desc"></p>
         </div>
         <div class="job-row-actions">
-          <button class="btn btn-ghost btn-sm trigger-btn" type="button">触发</button>
-          <button class="btn btn-ghost btn-sm runs-btn" type="button">历史</button>
-          <button class="btn btn-ghost btn-sm edit-btn" type="button">编辑</button>
-          <button class="btn btn-ghost btn-sm danger delete-btn" type="button">删除</button>
+          <button class="btn btn-ghost btn-sm trigger-btn" type="button" data-action="trigger">触发</button>
+          <button class="btn btn-ghost btn-sm runs-btn" type="button" data-action="runs">历史</button>
+          <button class="btn btn-ghost btn-sm edit-btn" type="button" data-action="edit">编辑</button>
+          <button class="btn btn-ghost btn-sm danger delete-btn" type="button" data-action="delete">删除</button>
         </div>
       </div>
     </template>
@@ -911,95 +983,133 @@ button:focus-visible {
         </div>
       </div>
     </div>
+
+    <!-- 删除二次确认模态框（繁星沙箱 iframe 不含 allow-modals，window.confirm 会被拦截） -->
+    <div id="delete-modal" class="modal-overlay confirm-layer" hidden>
+      <div class="modal modal-confirm" role="dialog" aria-modal="true" aria-labelledby="delete-title" aria-describedby="delete-desc">
+        <button class="modal-close" type="button" id="delete-close" aria-label="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+        <div class="modal-header">
+          <h3 id="delete-title">删除定时任务</h3>
+        </div>
+        <div class="modal-body">
+          <p id="delete-desc" class="confirm-desc">确定删除该定时任务？删除后调度计划及执行历史将被清除，且无法恢复。</p>
+          <div class="confirm-target">
+            <span id="delete-target-name" class="confirm-target-name"></span>
+            <span id="delete-target-schedule" class="confirm-target-schedule"></span>
+          </div>
+          <p id="delete-error" class="form-error" role="alert" hidden></p>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-outline" id="delete-cancel">取消</button>
+            <button type="button" class="btn btn-danger" id="delete-confirm">删除</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </main>
-  <script>// 定时任务设置页脚本。
-//
-// 与 index.js / memory.js 同构的 host context + callHost 桥接框架。
-// UI 对齐主程序原版 React 页面（JobPanel / JobFormDialog / RunHistoryDialog）。
 
-const HOST_TIMEOUT_MS = 60000;
-let hostChannel = null;
-let hostReadyResolve = null;
-const hostReady = new Promise((resolve) => {
-  hostReadyResolve = resolve;
-});
-let requestSequence = 0;
+  <div id="toast" role="status" aria-live="polite" hidden></div>
 
-function applyHostContext(context) {
-  if (hostChannel && context.channel !== hostChannel) return;
-  hostChannel = context.channel;
-  const root = document.documentElement;
-  root.dataset.theme = context.theme === "dark" ? "dark" : "light";
-  Object.entries(context.tokens || {}).forEach(([name, value]) => {
-    if (typeof value === "string" && value) {
-      root.style.setProperty(`--host-${name}`, value);
-    }
-  });
-  if (typeof context.fontFamily === "string" && context.fontFamily) {
-    root.style.setProperty("--host-font-family", context.fontFamily);
+  <script>(() => {
+"use strict";
+
+// 定时任务设置页脚本（繁星 Stars iframe 沙箱）：
+// 主题与 --host-* 变量由繁星探针自动同步，所有 sidecar 请求走 window.stars.call，
+// 关键操作结果通过宿主命令 host.notify 触发天工原生 Toast 提醒。
+
+// 与 sidecar request_timeout_ms（60s）对齐并预留 IPC 余量。
+const SIDECAR_TIMEOUT_MS = 65000;
+const lifecycleController = new AbortController();
+const { signal } = lifecycleController;
+
+let disposed = false;
+let initialLoaded = false;
+let loadGeneration = 0;
+let runsGeneration = 0;
+let currentJobs = [];
+let deletingJob = null;
+let deletingBusy = false;
+let formSaving = false;
+let lastFormFocus = null;
+let lastRunsFocus = null;
+let lastDeleteFocus = null;
+
+const togglingIds = new Set();
+const triggeringIds = new Set();
+const pendingTimers = new Set();
+let toastTimer = null;
+
+// ── 繁星桥接 ──
+
+function getStarsBridge() {
+  if (!window.stars || typeof window.stars.call !== "function") {
+    throw new Error("未检测到繁星（Stars）桥接环境");
   }
-  hostReadyResolve?.();
-  hostReadyResolve = null;
+  return window.stars;
 }
 
-window.addEventListener("message", (event) => {
-  if (event.source !== window.parent || !event.data) return;
-  if (event.data.type === "tiangong_host_context" && typeof event.data.channel === "string") {
-    applyHostContext(event.data);
-  }
-});
-window.parent.postMessage({ type: "plugin_host_ready" }, "*");
-
-async function callHost(method, payload = "") {
-  if (!hostChannel) await hostReady;
-  return new Promise((resolve, reject) => {
-    const id = `scheduler-${Date.now()}-${++requestSequence}`;
-    const channel = hostChannel;
-    const timeout = window.setTimeout(() => {
-      window.removeEventListener("message", handler);
-      reject(new Error("插件请求超时"));
-    }, HOST_TIMEOUT_MS);
-    const handler = (event) => {
-      if (
-        event.source !== window.parent ||
-        !event.data ||
-        event.data.id !== id ||
-        event.data.channel !== channel
-      )
-        return;
-      window.clearTimeout(timeout);
-      window.removeEventListener("message", handler);
-      if (event.data.error) {
-        reject(new Error(String(event.data.error)));
-      } else {
-        resolve(event.data.result ?? "");
-      }
-    };
-    window.addEventListener("message", handler);
-    window.parent.postMessage(
-      { type: "plugin_call", channel, id, method: `sidecar.${method}`, payload: payload === "" ? "{}" : payload },
-      "*",
-    );
+function callSidecar(operation, payload = {}) {
+  return getStarsBridge().call(`sidecar.${operation}`, payload, {
+    timeoutMs: SIDECAR_TIMEOUT_MS,
   });
 }
 
-function setHostMask(visible) {
-  if (!hostChannel) return;
-  window.parent.postMessage(
-    {
-      type: "plugin_host_mask",
-      channel: hostChannel,
-      visible,
-      ...(visible ? { color: "rgba(0, 0, 0, 0.5)" } : {}),
-    },
-    "*",
-  );
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error || "未知错误");
 }
 
-function syncHostMask() {
-  const formOpen = !document.getElementById("form-modal").hidden;
-  const runsOpen = !document.getElementById("runs-modal").hidden;
-  setHostMask(formOpen || runsOpen);
+function showToast(title, type = "success", detail = "") {
+  if (disposed) return;
+  const notifyType = type === "error"
+    ? "error"
+    : type === "warning"
+      ? "warning"
+      : type === "info"
+        ? "info"
+        : "success";
+  if (window.stars && typeof window.stars.execute === "function") {
+    const args = detail
+      ? { type: notifyType, title, message: detail }
+      : { type: notifyType, title };
+    void window.stars.execute("host.notify", args).catch(() => {});
+    return;
+  }
+  const node = document.getElementById("toast");
+  node.textContent = detail ? `${title}：${detail}` : title;
+  node.className = notifyType === "error" ? "error" : "";
+  node.hidden = false;
+  clearToastTimer();
+  toastTimer = window.setTimeout(() => {
+    toastTimer = null;
+    if (!disposed) node.hidden = true;
+  }, notifyType === "error" ? 5000 : 3000);
+}
+
+function clearToastTimer() {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+}
+
+function scheduleManagedTimeout(fn, delayMs) {
+  const timer = window.setTimeout(() => {
+    pendingTimers.delete(timer);
+    if (!disposed) fn();
+  }, delayMs);
+  pendingTimers.add(timer);
+  return timer;
+}
+
+function clearManagedTimers() {
+  for (const timer of pendingTimers) {
+    window.clearTimeout(timer);
+  }
+  pendingTimers.clear();
 }
 
 // ── Cron 工具（简化版，不依赖外部库）──
@@ -1016,6 +1126,20 @@ const WEEKDAY_OPTIONS = [
   { value: "6", label: "周六", cron: "6" },
   { value: "0", label: "周日", cron: "0" },
 ];
+
+const CRON_FIELD_SPECS = [
+  { label: "秒", min: 0, max: 59, allowWrap: false },
+  { label: "分", min: 0, max: 59, allowWrap: false },
+  { label: "时", min: 0, max: 23, allowWrap: false },
+  { label: "日", min: 1, max: 31, allowWrap: false },
+  { label: "月", min: 1, max: 12, allowWrap: false },
+  { label: "周", min: 0, max: 7, allowWrap: true },
+];
+
+function clamp(n, min, max) {
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
 
 function buildSimpleSchedule(minute, hour, weekdayValue) {
   const weekdayCron = WEEKDAY_OPTIONS.find((o) => o.value === weekdayValue)?.cron ?? "*";
@@ -1040,9 +1164,59 @@ function tryParseToSimple(expr) {
   return { minute, hour, weekday };
 }
 
-function clamp(n, min, max) {
-  if (!Number.isFinite(n)) return min;
-  return Math.min(max, Math.max(min, Math.trunc(n)));
+function validateCronField(field, spec) {
+  if (!/^[0-9*/,-]+$/.test(field)) {
+    return `${spec.label}字段「${field}」包含非法字符`;
+  }
+  const parts = field.split(",");
+  for (const part of parts) {
+    if (!part) return `${spec.label}字段「${field}」存在空项`;
+    if (part === "*") continue;
+
+    const stepOnly = part.match(/^\*\/(\d+)$/);
+    if (stepOnly) {
+      const step = parseInt(stepOnly[1], 10);
+      if (step < 1) return `${spec.label}字段「${part}」步长必须大于 0`;
+      continue;
+    }
+
+    const rangeStep = part.match(/^(\d+)-(\d+)(?:\/(\d+))?$/);
+    if (rangeStep) {
+      const lo = parseInt(rangeStep[1], 10);
+      const hi = parseInt(rangeStep[2], 10);
+      const step = rangeStep[3] !== undefined ? parseInt(rangeStep[3], 10) : 1;
+      if (lo < spec.min || lo > spec.max || hi < spec.min || hi > spec.max) {
+        return `${spec.label}字段「${part}」超出范围（${spec.min}-${spec.max}）`;
+      }
+      if (!spec.allowWrap && lo > hi) {
+        return `${spec.label}字段「${part}」起止范围无效`;
+      }
+      if (step < 1) return `${spec.label}字段「${part}」步长必须大于 0`;
+      continue;
+    }
+
+    const baseStep = part.match(/^(\d+)\/(\d+)$/);
+    if (baseStep) {
+      const base = parseInt(baseStep[1], 10);
+      const step = parseInt(baseStep[2], 10);
+      if (base < spec.min || base > spec.max) {
+        return `${spec.label}字段「${part}」超出范围（${spec.min}-${spec.max}）`;
+      }
+      if (step < 1) return `${spec.label}字段「${part}」步长必须大于 0`;
+      continue;
+    }
+
+    if (/^\d+$/.test(part)) {
+      const num = parseInt(part, 10);
+      if (num < spec.min || num > spec.max) {
+        return `${spec.label}字段「${part}」超出范围（${spec.min}-${spec.max}）`;
+      }
+      continue;
+    }
+
+    return `${spec.label}字段「${part}」格式无效`;
+  }
+  return null;
 }
 
 /** 校验 6 字段 cron 表达式。返回 { ok, error? }。 */
@@ -1056,10 +1230,9 @@ function validateCron(expr) {
   if (fields.length > 6) {
     return { ok: false, error: "应为 6 个字段（秒 分 时 日 月 周）；带年的 7 字段请直接保存由后端校验" };
   }
-  for (const f of fields) {
-    if (!/^[0-9*/,-]+$/.test(f)) {
-      return { ok: false, error: `字段「${f}」包含非法字符` };
-    }
+  for (let i = 0; i < fields.length; i += 1) {
+    const fieldError = validateCronField(fields[i], CRON_FIELD_SPECS[i]);
+    if (fieldError) return { ok: false, error: fieldError };
   }
   return { ok: true };
 }
@@ -1089,7 +1262,7 @@ function nextRuns(expr, count) {
   const maxIterations = stepMs === 60000 ? 600000 : 500000;
 
   while (results.length < count && iterations < maxIterations) {
-    iterations++;
+    iterations += 1;
     if (matchField(sec, cursor.getSeconds()) &&
         matchField(min, cursor.getMinutes()) &&
         matchField(hour, cursor.getHours()) &&
@@ -1116,7 +1289,14 @@ function matchPart(part, value) {
   const stepMatch = part.match(/^\*\/(\d+)$/);
   if (stepMatch) {
     const step = parseInt(stepMatch[1], 10);
-    return value % step === 0;
+    return step > 0 && value % step === 0;
+  }
+  const rangeStepMatch = part.match(/^(\d+)-(\d+)\/(\d+)$/);
+  if (rangeStepMatch) {
+    const lo = parseInt(rangeStepMatch[1], 10);
+    const hi = parseInt(rangeStepMatch[2], 10);
+    const step = parseInt(rangeStepMatch[3], 10);
+    return step > 0 && value >= lo && value <= hi && (value - lo) % step === 0;
   }
   const rangeMatch = part.match(/^(\d+)-(\d+)$/);
   if (rangeMatch) {
@@ -1128,7 +1308,7 @@ function matchPart(part, value) {
   if (slashMatch) {
     const base = parseInt(slashMatch[1], 10);
     const step = parseInt(slashMatch[2], 10);
-    return value >= base && (value - base) % step === 0;
+    return step > 0 && value >= base && (value - base) % step === 0;
   }
   const num = parseInt(part, 10);
   return num === value;
@@ -1139,16 +1319,35 @@ function matchDow(dowField, jsDay) {
   if (dowField === "*") return true;
   const normalize = (v) => (v === 7 ? 0 : v);
   for (const part of dowField.split(",")) {
-    if (part.includes("-")) {
-      const [lo, hi] = part.split("-").map((s) => normalize(parseInt(s, 10)));
-      if (lo <= hi) {
-        if (jsDay >= lo && jsDay <= hi) return true;
-      } else {
-        if (jsDay >= lo || jsDay <= hi) return true;
-      }
-    } else {
-      if (normalize(parseInt(part, 10)) === jsDay) return true;
+    const stepOnly = part.match(/^\*\/(\d+)$/);
+    if (stepOnly) {
+      const step = parseInt(stepOnly[1], 10);
+      if (step > 0 && jsDay % step === 0) return true;
+      continue;
     }
+    const rangeMatch = part.match(/^(\d+)-(\d+)(?:\/(\d+))?$/);
+    if (rangeMatch) {
+      const lo = normalize(parseInt(rangeMatch[1], 10));
+      const hi = normalize(parseInt(rangeMatch[2], 10));
+      const step = rangeMatch[3] !== undefined ? parseInt(rangeMatch[3], 10) : 1;
+      if (step < 1) continue;
+      if (lo <= hi) {
+        if (jsDay >= lo && jsDay <= hi && (jsDay - lo) % step === 0) return true;
+      } else {
+        const span = 7 - lo + hi;
+        const offset = jsDay >= lo ? jsDay - lo : (jsDay <= hi ? 7 - lo + jsDay : -1);
+        if (offset >= 0 && offset <= span && offset % step === 0) return true;
+      }
+      continue;
+    }
+    const baseStep = part.match(/^(\d+)\/(\d+)$/);
+    if (baseStep) {
+      const base = normalize(parseInt(baseStep[1], 10));
+      const step = parseInt(baseStep[2], 10);
+      if (step > 0 && jsDay >= base && (jsDay - base) % step === 0) return true;
+      continue;
+    }
+    if (normalize(parseInt(part, 10)) === jsDay) return true;
   }
   return false;
 }
@@ -1178,6 +1377,15 @@ function humanizeCron(expr) {
   return weekday ? `${weekday} ${hour}:${minute}` : null;
 }
 
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
 // ── DOM 引用 ──
 
 const listEl = document.getElementById("list");
@@ -1188,66 +1396,12 @@ const emptyState = document.getElementById("empty-state");
 const countEl = document.getElementById("job-count-num");
 const refreshBtn = document.getElementById("refresh-btn");
 const refreshIcon = document.getElementById("refresh-icon");
+const createBtn = document.getElementById("create-btn");
 const rowTemplate = document.getElementById("row-template");
 
-function setStatus(text, isError = false) {
-  statusEl.textContent = text;
-  statusEl.classList.toggle("error", isError);
-  statusEl.hidden = !text;
-}
-
-// ── 任务列表 ──
-
-async function loadJobs(manual = false) {
-  refreshBtn.disabled = true;
-  refreshIcon.classList.add("spinning");
-  if (manual) setStatus("正在刷新…");
-  try {
-    const raw = await callHost("list_jobs", "{}");
-    const data = raw ? JSON.parse(raw) : { jobs: [] };
-    renderList(data.jobs || []);
-    if (manual) setStatus("已刷新");
-  } catch (e) {
-    renderList([]);
-    setStatus(`加载任务列表失败：${e.message || e}`, true);
-  } finally {
-    loadingState.hidden = true;
-    jobContent.hidden = false;
-    refreshBtn.disabled = false;
-    refreshIcon.classList.remove("spinning");
-  }
-}
-
-function renderList(jobs) {
-  listEl.innerHTML = "";
-  emptyState.hidden = jobs.length !== 0;
-  listEl.hidden = jobs.length === 0;
-  countEl.textContent = String(jobs.length);
-  for (const job of jobs) {
-    const node = rowTemplate.content.firstElementChild.cloneNode(true);
-    node.querySelector(".job-row-name").textContent = job.name || job.id;
-    node.querySelector(".job-row-name").title = job.name || job.id;
-    node.querySelector(".job-row-schedule").textContent = job.schedule || "—";
-    node.querySelector(".job-row-desc").textContent = job.description || "";
-
-    const checkbox = node.querySelector(".toggle-checkbox");
-    checkbox.checked = job.enabled !== false;
-    checkbox.addEventListener("change", () => toggleJob(job, checkbox.checked, checkbox));
-
-    const triggerBtn = node.querySelector(".trigger-btn");
-    const deleteBtn = node.querySelector(".delete-btn");
-    triggerBtn.addEventListener("click", () => triggerJob(job, triggerBtn));
-    node.querySelector(".runs-btn").addEventListener("click", () => showRuns(job.id));
-    node.querySelector(".edit-btn").addEventListener("click", () => openEditForm(job));
-    deleteBtn.addEventListener("click", () => deleteJob(job, deleteBtn));
-
-    listEl.appendChild(node);
-  }
-}
-
-// ── 创建/编辑表单 ──
-
 const formModal = document.getElementById("form-modal");
+const formClose = document.getElementById("form-close");
+const formCancel = document.getElementById("form-cancel");
 const formTitle = document.getElementById("form-title");
 const jobForm = document.getElementById("job-form");
 const fieldId = document.getElementById("field-id");
@@ -1257,10 +1411,130 @@ const fieldPayload = document.getElementById("field-payload");
 const fieldSession = document.getElementById("field-session");
 const formSubmit = document.getElementById("form-submit");
 const formError = document.getElementById("form-error");
-let formSaving = false;
-
-// 填充星期下拉
 const weekdaySelect = document.getElementById("simple-weekday");
+const simpleMinute = document.getElementById("simple-minute");
+const simpleHour = document.getElementById("simple-hour");
+const fieldCron = document.getElementById("field-cron");
+const simplePreview = document.getElementById("simple-preview");
+
+const runsModal = document.getElementById("runs-modal");
+const runsClose = document.getElementById("runs-close");
+const runsTitle = document.getElementById("runs-title");
+const runsTable = document.getElementById("runs-table");
+const runsTbody = document.getElementById("runs-tbody");
+const runsLoading = document.getElementById("runs-loading");
+const runsEmpty = document.getElementById("runs-empty");
+
+const deleteModal = document.getElementById("delete-modal");
+const deleteClose = document.getElementById("delete-close");
+const deleteCancel = document.getElementById("delete-cancel");
+const deleteConfirm = document.getElementById("delete-confirm");
+const deleteTargetName = document.getElementById("delete-target-name");
+const deleteTargetSchedule = document.getElementById("delete-target-schedule");
+const deleteError = document.getElementById("delete-error");
+
+function setStatus(text, isError = false) {
+  if (disposed) return;
+  statusEl.textContent = text;
+  statusEl.classList.toggle("error", isError);
+  statusEl.hidden = !text;
+}
+
+function findJob(id) {
+  return currentJobs.find((item) => item.id === id) || null;
+}
+
+// ── 任务列表 ──
+
+async function loadJobs(manual = false) {
+  if (disposed) return false;
+  const gen = ++loadGeneration;
+  refreshBtn.disabled = true;
+  refreshIcon.classList.add("spinning");
+  if (manual) setStatus("正在刷新…");
+  try {
+    const data = await callSidecar("list_jobs", {});
+    if (disposed || gen !== loadGeneration) return false;
+    const jobs = data && typeof data === "object" && Array.isArray(data.jobs) ? data.jobs : [];
+    currentJobs = jobs;
+    initialLoaded = true;
+    renderList(currentJobs);
+    if (manual) {
+      setStatus("已刷新");
+      showToast("定时任务列表已刷新", "success");
+    } else if (statusEl.classList.contains("error")) {
+      setStatus("");
+    }
+    return true;
+  } catch (error) {
+    if (disposed || gen !== loadGeneration) return false;
+    const msg = errorText(error);
+    if (!initialLoaded) {
+      currentJobs = [];
+      renderList([]);
+    }
+    setStatus(`加载任务列表失败：${msg}`, true);
+    if (manual) showToast("刷新定时任务失败", "error", msg);
+    return false;
+  } finally {
+    if (!disposed && gen === loadGeneration) {
+      loadingState.hidden = true;
+      jobContent.hidden = false;
+      refreshBtn.disabled = false;
+      refreshIcon.classList.remove("spinning");
+    }
+  }
+}
+
+function renderList(jobs) {
+  if (disposed) return;
+  listEl.replaceChildren();
+  emptyState.hidden = jobs.length !== 0;
+  listEl.hidden = jobs.length === 0;
+  countEl.textContent = String(jobs.length);
+  for (const job of jobs) {
+    const node = rowTemplate.content.firstElementChild.cloneNode(true);
+    const toggling = togglingIds.has(job.id);
+    const triggering = triggeringIds.has(job.id);
+    const deleting = deletingBusy && deletingJob?.id === job.id;
+    const rowBusy = toggling || deleting;
+
+    node.dataset.jobId = job.id;
+    const nameEl = node.querySelector(".job-row-name");
+    nameEl.textContent = job.name || job.id;
+    nameEl.title = job.name || job.id;
+    node.querySelector(".job-row-schedule").textContent = job.schedule || "—";
+    node.querySelector(".job-row-desc").textContent = job.description || "";
+
+    const checkbox = node.querySelector(".toggle-checkbox");
+    checkbox.checked = job.enabled !== false;
+    checkbox.disabled = rowBusy;
+    checkbox.dataset.jobId = job.id;
+    checkbox.setAttribute("aria-label", `${job.enabled !== false ? "停用" : "启用"} ${job.name || job.id}`);
+
+    const triggerBtn = node.querySelector(".trigger-btn");
+    triggerBtn.dataset.jobId = job.id;
+    triggerBtn.disabled = triggering || deleting;
+    triggerBtn.textContent = triggering ? "触发中…" : "触发";
+
+    const runsBtn = node.querySelector(".runs-btn");
+    runsBtn.dataset.jobId = job.id;
+    runsBtn.disabled = deleting;
+
+    const editBtn = node.querySelector(".edit-btn");
+    editBtn.dataset.jobId = job.id;
+    editBtn.disabled = rowBusy;
+
+    const deleteBtn = node.querySelector(".delete-btn");
+    deleteBtn.dataset.jobId = job.id;
+    deleteBtn.disabled = rowBusy;
+
+    listEl.appendChild(node);
+  }
+}
+
+// ── 创建/编辑表单 ──
+
 WEEKDAY_OPTIONS.forEach((o) => {
   const opt = document.createElement("option");
   opt.value = o.value;
@@ -1270,40 +1544,15 @@ WEEKDAY_OPTIONS.forEach((o) => {
 
 let currentMode = "simple";
 
-// Tab 切换
-document.querySelectorAll(".tab").forEach((tab) => {
-  tab.addEventListener("click", () => {
-    currentMode = tab.dataset.mode;
-    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
-    document.getElementById("panel-simple").hidden = currentMode !== "simple";
-    document.getElementById("panel-cron").hidden = currentMode !== "cron";
-    updateSchedulePreview();
+function setScheduleMode(mode) {
+  currentMode = mode === "cron" ? "cron" : "simple";
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.classList.toggle("active", t.dataset.mode === currentMode);
   });
-});
-
-const simpleMinute = document.getElementById("simple-minute");
-const simpleHour = document.getElementById("simple-hour");
-const fieldCron = document.getElementById("field-cron");
-const simplePreview = document.getElementById("simple-preview");
-
-[simpleMinute, simpleHour, weekdaySelect].forEach((el) => {
-  el.addEventListener("input", () => {
-    simplePreview.textContent = buildSimpleSchedule(
-      parseInt(simpleMinute.value, 10),
-      parseInt(simpleHour.value, 10),
-      weekdaySelect.value,
-    );
-    updateSchedulePreview();
-  });
-});
-
-fieldCron.addEventListener("input", updateSchedulePreview);
-[fieldName, fieldDescription, fieldPayload].forEach((field) => {
-  field.addEventListener("input", () => {
-    setFormError("");
-    syncFormValidity();
-  });
-});
+  document.getElementById("panel-simple").hidden = currentMode !== "simple";
+  document.getElementById("panel-cron").hidden = currentMode !== "cron";
+  updateSchedulePreview();
+}
 
 function getCurrentSchedule() {
   if (currentMode === "simple") {
@@ -1331,10 +1580,10 @@ function updateSchedulePreview() {
   const human = humanizeCron(schedule);
   let html = `<div class="preview-box"><div class="preview-row"><span class="badge badge-running">有效</span>${human ? `<span class="preview-label">${escapeHtml(human)}</span>` : ""}</div>`;
   if (runs && runs.length > 0) {
-    html += `<div class="preview-row"><span class="preview-label">下次触发：${formatLocal(runs[0])}</span></div>`;
+    html += `<div class="preview-row"><span class="preview-label">下次触发：${escapeHtml(formatLocal(runs[0]))}</span></div>`;
     if (runs.length > 1) {
       const rest = runs.slice(1).map((d, i) => (i > 0 ? "、" : "") + relativeFromNow(d, runs[0])).join("");
-      html += `<div class="preview-row"><span class="preview-label">接下来：${rest}</span></div>`;
+      html += `<div class="preview-row"><span class="preview-label">接下来：${escapeHtml(rest)}</span></div>`;
     }
   }
   html += `</div>`;
@@ -1356,21 +1605,27 @@ function syncFormValidity() {
     || !valid;
 }
 
-function escapeHtml(s) {
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+function setFormBusy(busy) {
+  formSaving = busy;
+  formClose.disabled = busy;
+  formCancel.disabled = busy;
+  fieldName.disabled = busy;
+  fieldDescription.disabled = busy;
+  fieldPayload.disabled = busy;
+  fieldSession.disabled = busy;
+  fieldCron.disabled = busy;
+  simpleMinute.disabled = busy;
+  simpleHour.disabled = busy;
+  weekdaySelect.disabled = busy;
+  document.querySelectorAll(".tab").forEach((tab) => {
+    tab.disabled = busy;
+  });
+  formSubmit.textContent = busy ? "保存中…" : (fieldId.value ? "更新" : "创建");
+  syncFormValidity();
 }
 
-document.getElementById("create-btn").addEventListener("click", () => openCreateForm());
-refreshBtn.addEventListener("click", () => loadJobs(true));
-document.getElementById("form-close").addEventListener("click", closeForm);
-document.getElementById("form-cancel").addEventListener("click", closeForm);
-
 function loadSessions(selectedId) {
-  fieldSession.innerHTML = "";
+  fieldSession.replaceChildren();
   const option = document.createElement("option");
   if (selectedId) {
     option.value = selectedId;
@@ -1383,32 +1638,30 @@ function loadSessions(selectedId) {
   fieldSession.value = option.value;
 }
 
-function openCreateForm() {
+function openCreateForm(trigger = null) {
+  if (disposed) return;
   formTitle.textContent = "创建定时任务";
-  formSubmit.textContent = "创建";
   fieldId.value = "";
   fieldName.value = "";
   fieldDescription.value = "";
   fieldPayload.value = "";
   setFormError("");
-  // 默认简单模式
-  currentMode = "simple";
-  document.querySelector(".tab-simple").click();
   simpleMinute.value = "0";
   simpleHour.value = "9";
   weekdaySelect.value = "*";
   fieldCron.value = "0 0 9 * * *";
   simplePreview.textContent = buildSimpleSchedule(0, 9, "*");
   loadSessions("");
-  updateSchedulePreview();
+  setScheduleMode("simple");
+  setFormBusy(false);
+  lastFormFocus = trigger || document.activeElement;
   formModal.hidden = false;
-  syncHostMask();
   fieldName.focus();
 }
 
-function openEditForm(job) {
+function openEditForm(job, trigger = null) {
+  if (disposed || !job) return;
   formTitle.textContent = "编辑定时任务";
-  formSubmit.textContent = "更新";
   fieldId.value = job.id;
   fieldName.value = job.name || "";
   fieldDescription.value = job.description || "";
@@ -1416,36 +1669,38 @@ function openEditForm(job) {
   fieldCron.value = job.schedule || "0 0 9 * * *";
   setFormError("");
 
-  // 尝试回填到简单模式
   const simple = tryParseToSimple(job.schedule);
   if (simple) {
-    currentMode = "simple";
-    document.querySelector(".tab-simple").click();
-    simpleMinute.value = simple.minute;
-    simpleHour.value = simple.hour;
+    simpleMinute.value = String(simple.minute);
+    simpleHour.value = String(simple.hour);
     weekdaySelect.value = simple.weekday;
     simplePreview.textContent = buildSimpleSchedule(simple.minute, simple.hour, simple.weekday);
+    setScheduleMode("simple");
   } else {
-    currentMode = "cron";
-    document.querySelector(".tab-cron").click();
+    simplePreview.textContent = buildSimpleSchedule(0, 9, "*");
+    setScheduleMode("cron");
   }
 
-  // 会话
   loadSessions(job.session_id || "");
-
-  updateSchedulePreview();
+  setFormBusy(false);
+  lastFormFocus = trigger || document.activeElement;
   formModal.hidden = false;
-  syncHostMask();
   fieldName.focus();
 }
 
-function closeForm() {
+function closeForm({ force = false, restoreFocus = true } = {}) {
+  if (!force && formSaving) return;
   formModal.hidden = true;
   setFormError("");
-  syncHostMask();
+  const target = lastFormFocus;
+  lastFormFocus = null;
+  if (restoreFocus && !disposed && target && target.isConnected) {
+    target.focus?.();
+  }
 }
 
 async function submitJobForm() {
+  if (disposed || formSaving) return;
   const schedule = getCurrentSchedule();
   const valid = validateCron(schedule);
   if (!valid.ok) {
@@ -1460,138 +1715,212 @@ async function submitJobForm() {
     return;
   }
   const sessionId = fieldSession.value || null;
+  const id = fieldId.value;
   setFormError("");
-  formSaving = true;
-  syncFormValidity();
-  formSubmit.textContent = "保存中…";
+  setFormBusy(true);
   try {
-    const id = fieldId.value;
-    let successMessage = "已创建";
     if (id) {
-      await callHost("update_job", JSON.stringify({
+      await callSidecar("update_job", {
         id,
         name,
         description,
         schedule,
         session_id: sessionId,
         payload,
-      }));
-      successMessage = "已更新";
+      });
     } else {
-      await callHost("create_job", JSON.stringify({
+      await callSidecar("create_job", {
         name,
         description,
         schedule,
         session_id: sessionId,
         payload,
         enabled: true,
-      }));
+      });
     }
-    closeForm();
-    setStatus(successMessage);
+    if (disposed) return;
+    setFormBusy(false);
+    closeForm({ force: true, restoreFocus: false });
+    const title = id ? `已更新任务「${name}」` : `已创建任务「${name}」`;
+    setStatus(title);
+    showToast(title, "success");
     await loadJobs();
-  } catch (err) {
-    setFormError(`保存失败：${err.message || err}`);
-  } finally {
-    formSaving = false;
-    formSubmit.textContent = fieldId.value ? "更新" : "创建";
-    syncFormValidity();
+  } catch (error) {
+    if (disposed) return;
+    const msg = errorText(error);
+    setFormBusy(false);
+    setFormError(`保存失败：${msg}`);
+    showToast(`保存任务「${name}」失败`, "error", msg);
   }
 }
-
-formSubmit.addEventListener("click", submitJobForm);
-jobForm.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" || event.target.tagName === "TEXTAREA" || formSubmit.disabled) return;
-  event.preventDefault();
-  submitJobForm();
-});
 
 // ── 启用/停用 ──
 
 async function toggleJob(job, enabled, checkbox) {
-  checkbox.disabled = true;
+  if (disposed || !job || togglingIds.has(job.id)) return;
+  togglingIds.add(job.id);
+  renderList(currentJobs);
+  const label = job.name || job.id;
   try {
-    await callHost("update_job", JSON.stringify({ id: job.id, enabled }));
-    setStatus(enabled ? "已启用" : "已停用");
-    await loadJobs();
-  } catch (e) {
-    setStatus(`操作失败：${e.message || e}`, true);
-    await loadJobs();
-  } finally {
-    checkbox.disabled = false;
+    await callSidecar("update_job", { id: job.id, enabled });
+    if (disposed) return;
+    const msg = enabled ? `已启用「${label}」` : `已停用「${label}」`;
+    setStatus(msg);
+    showToast(msg, "success");
+  } catch (error) {
+    if (disposed) return;
+    if (checkbox && checkbox.isConnected) checkbox.checked = !enabled;
+    const msg = errorText(error);
+    setStatus(`操作失败：${msg}`, true);
+    showToast(`${enabled ? "启用" : "停用"}「${label}」失败`, "error", msg);
+  }
+  if (!disposed) {
+    try {
+      await loadJobs();
+    } finally {
+      togglingIds.delete(job.id);
+      if (!disposed) renderList(currentJobs);
+    }
+  } else {
+    togglingIds.delete(job.id);
   }
 }
 
-// ── 删除 ──
+// ── 删除确认 ──
 
-async function deleteJob(job, button) {
-  button.disabled = true;
-  setStatus("删除中…");
-  try {
-    await callHost("delete_job", JSON.stringify({ id: job.id }));
-    setStatus("已删除");
-    await loadJobs();
-  } catch (e) {
-    setStatus(`删除失败：${e.message || e}`, true);
-  } finally {
-    button.disabled = false;
+function setDeleteBusy(busy) {
+  deletingBusy = busy;
+  deleteClose.disabled = busy;
+  deleteCancel.disabled = busy;
+  deleteConfirm.disabled = busy;
+  deleteConfirm.textContent = busy ? "删除中…" : "删除";
+  renderList(currentJobs);
+}
+
+function openDeleteModal(job, trigger = null) {
+  if (disposed || !job || deletingBusy) return;
+  deletingJob = job;
+  deleteTargetName.textContent = job.name || job.id;
+  deleteTargetSchedule.textContent = job.schedule || "—";
+  deleteError.textContent = "";
+  deleteError.hidden = true;
+  setDeleteBusy(false);
+  lastDeleteFocus = trigger || document.activeElement;
+  deleteModal.hidden = false;
+  deleteCancel.focus();
+}
+
+function closeDeleteModal({ force = false, restoreFocus = true } = {}) {
+  if (!force && deletingBusy) return;
+  deleteModal.hidden = true;
+  deletingJob = null;
+  deleteError.textContent = "";
+  deleteError.hidden = true;
+  const target = lastDeleteFocus;
+  lastDeleteFocus = null;
+  if (restoreFocus && !disposed && target && target.isConnected) {
+    target.focus?.();
   }
 }
 
-// ── 触发 ──
-
-async function triggerJob(job, button) {
-  button.disabled = true;
-  setStatus(`正在触发「${job.name || job.id}」…`);
+async function confirmDeleteJob() {
+  if (disposed || deletingBusy || !deletingJob) return;
+  const target = deletingJob;
+  const label = target.name || target.id;
+  deleteError.textContent = "";
+  deleteError.hidden = true;
+  setDeleteBusy(true);
   try {
-    await callHost("trigger_job", JSON.stringify({ id: job.id }));
-    setStatus(`已触发「${job.name || job.id}」，执行中`);
-    setTimeout(loadJobs, 2000);
-  } catch (e) {
-    setStatus(`触发失败：${e.message || e}`, true);
+    await callSidecar("delete_job", { id: target.id });
+    if (disposed) return;
+    setDeleteBusy(false);
+    closeDeleteModal({ force: true, restoreFocus: false });
+    setStatus(`已删除「${label}」`);
+    showToast(`已删除任务「${label}」`, "success");
+    await loadJobs();
+  } catch (error) {
+    if (disposed) return;
+    const msg = errorText(error);
+    setDeleteBusy(false);
+    deleteError.textContent = `删除失败：${msg}`;
+    deleteError.hidden = false;
+    showToast(`删除任务「${label}」失败`, "error", msg);
+  }
+}
+
+// ── 手动触发 ──
+
+async function triggerJob(job) {
+  if (disposed || !job || triggeringIds.has(job.id)) return;
+  triggeringIds.add(job.id);
+  renderList(currentJobs);
+  const label = job.name || job.id;
+  setStatus(`正在触发「${label}」…`);
+  try {
+    await callSidecar("trigger_job", { id: job.id });
+    if (disposed) return;
+    setStatus(`已触发「${label}」，执行中`);
+    showToast(`已触发任务「${label}」`, "info", "后台异步执行中，可在执行历史查看结果");
+    scheduleManagedTimeout(() => void loadJobs(), 2000);
+  } catch (error) {
+    if (disposed) return;
+    const msg = errorText(error);
+    setStatus(`触发失败：${msg}`, true);
+    showToast(`触发任务「${label}」失败`, "error", msg);
   } finally {
-    button.disabled = false;
+    triggeringIds.delete(job.id);
+    if (!disposed) renderList(currentJobs);
   }
 }
 
 // ── 执行历史 ──
 
-const runsModal = document.getElementById("runs-modal");
-const runsTable = document.getElementById("runs-table");
-const runsTbody = document.getElementById("runs-tbody");
-const runsLoading = document.getElementById("runs-loading");
-const runsEmpty = document.getElementById("runs-empty");
-
-document.getElementById("runs-close").addEventListener("click", () => {
-  runsModal.hidden = true;
-  syncHostMask();
-});
-
 const STATUS_LABELS = { succeeded: "成功", failed: "失败", running: "运行中" };
 
 function statusBadge(status) {
-  const label = STATUS_LABELS[status] || status;
-  const cls = status === "succeeded" ? "badge-success" : status === "failed" ? "badge-failed" : status === "running" ? "badge-running" : "badge-neutral";
+  const label = STATUS_LABELS[status] || String(status || "未知");
+  const cls = status === "succeeded"
+    ? "badge-success"
+    : status === "failed"
+      ? "badge-failed"
+      : status === "running"
+        ? "badge-running"
+        : "badge-neutral";
   return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
 }
 
-async function showRuns(jobId) {
-  runsModal.hidden = false;
-  syncHostMask();
+function closeRunsModal({ restoreFocus = true } = {}) {
+  runsGeneration += 1;
+  runsModal.hidden = true;
+  const target = lastRunsFocus;
+  lastRunsFocus = null;
+  if (restoreFocus && !disposed && target && target.isConnected) {
+    target.focus?.();
+  }
+}
+
+async function showRuns(job, trigger = null) {
+  if (disposed || !job) return;
+  const gen = ++runsGeneration;
+  runsTitle.textContent = `任务执行历史 · ${job.name || job.id}`;
   runsTable.hidden = true;
   runsEmpty.hidden = true;
   runsEmpty.textContent = "暂无执行记录";
   runsLoading.hidden = false;
+  runsTbody.replaceChildren();
+  lastRunsFocus = trigger || document.activeElement;
+  runsModal.hidden = false;
+  runsClose.focus();
   try {
-    const raw = await callHost("get_job_runs", JSON.stringify({ id: jobId, limit: 50 }));
-    const data = raw ? JSON.parse(raw) : { runs: [] };
-    const runs = data.runs || [];
+    const data = await callSidecar("get_job_runs", { id: job.id, limit: 50 });
+    if (disposed || gen !== runsGeneration) return;
+    const runs = data && typeof data === "object" && Array.isArray(data.runs) ? data.runs : [];
     runsLoading.hidden = true;
     if (runs.length === 0) {
       runsEmpty.hidden = false;
       return;
     }
-    runsTbody.innerHTML = "";
+    runsTbody.replaceChildren();
     for (const run of runs) {
       const tr = document.createElement("tr");
       const summary = run.result_summary || "-";
@@ -1599,15 +1928,114 @@ async function showRuns(jobId) {
       runsTbody.appendChild(tr);
     }
     runsTable.hidden = false;
-  } catch (e) {
+  } catch (error) {
+    if (disposed || gen !== runsGeneration) return;
     runsLoading.hidden = true;
-    runsEmpty.textContent = `加载历史失败：${e.message || e}`;
+    runsEmpty.textContent = `加载历史失败：${errorText(error)}`;
     runsEmpty.hidden = false;
   }
 }
 
+// ── 事件绑定与卸载清理 ──
+
+listEl.addEventListener("change", (event) => {
+  const checkbox = event.target instanceof HTMLInputElement
+    ? event.target.closest('input[data-action="toggle"][data-job-id]')
+    : null;
+  if (!checkbox) return;
+  const job = findJob(checkbox.dataset.jobId);
+  if (job) void toggleJob(job, checkbox.checked, checkbox);
+}, { signal });
+
+listEl.addEventListener("click", (event) => {
+  const button = event.target instanceof Element
+    ? event.target.closest("button[data-action][data-job-id]")
+    : null;
+  if (!button || button.disabled) return;
+  const job = findJob(button.dataset.jobId);
+  if (!job) return;
+  const action = button.dataset.action;
+  if (action === "trigger") void triggerJob(job);
+  else if (action === "runs") void showRuns(job, button);
+  else if (action === "edit") openEditForm(job, button);
+  else if (action === "delete") openDeleteModal(job, button);
+}, { signal });
+
+document.querySelectorAll(".tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    if (!formSaving) setScheduleMode(tab.dataset.mode);
+  }, { signal });
+});
+
+[simpleMinute, simpleHour, weekdaySelect].forEach((node) => {
+  node.addEventListener("input", () => {
+    simplePreview.textContent = buildSimpleSchedule(
+      parseInt(simpleMinute.value, 10),
+      parseInt(simpleHour.value, 10),
+      weekdaySelect.value,
+    );
+    updateSchedulePreview();
+  }, { signal });
+});
+
+fieldCron.addEventListener("input", updateSchedulePreview, { signal });
+[fieldName, fieldDescription, fieldPayload].forEach((field) => {
+  field.addEventListener("input", () => {
+    setFormError("");
+    syncFormValidity();
+  }, { signal });
+});
+
+createBtn.addEventListener("click", () => openCreateForm(createBtn), { signal });
+refreshBtn.addEventListener("click", () => void loadJobs(true), { signal });
+formClose.addEventListener("click", () => closeForm(), { signal });
+formCancel.addEventListener("click", () => closeForm(), { signal });
+formSubmit.addEventListener("click", () => void submitJobForm(), { signal });
+jobForm.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.target.tagName === "TEXTAREA" || formSubmit.disabled) return;
+  event.preventDefault();
+  void submitJobForm();
+}, { signal });
+
+runsClose.addEventListener("click", () => closeRunsModal(), { signal });
+deleteClose.addEventListener("click", () => closeDeleteModal(), { signal });
+deleteCancel.addEventListener("click", () => closeDeleteModal(), { signal });
+deleteConfirm.addEventListener("click", () => void confirmDeleteJob(), { signal });
+
+formModal.addEventListener("click", (event) => {
+  if (event.target === formModal) closeForm();
+}, { signal });
+runsModal.addEventListener("click", (event) => {
+  if (event.target === runsModal) closeRunsModal();
+}, { signal });
+deleteModal.addEventListener("click", (event) => {
+  if (event.target === deleteModal) closeDeleteModal();
+}, { signal });
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (!deleteModal.hidden) {
+    event.preventDefault();
+    closeDeleteModal();
+  } else if (!formModal.hidden) {
+    event.preventDefault();
+    closeForm();
+  } else if (!runsModal.hidden) {
+    event.preventDefault();
+    closeRunsModal();
+  }
+}, { signal });
+
+window.addEventListener("pagehide", () => {
+  disposed = true;
+  clearManagedTimers();
+  clearToastTimer();
+  lifecycleController.abort();
+}, { once: true });
+
 // 挂载即加载列表。
-loadJobs();
+void loadJobs();
+})();
 </script>
 </body>
 </html>
