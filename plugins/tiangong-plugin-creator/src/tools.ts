@@ -34,7 +34,14 @@ export interface InstallResult {
 export interface DevkitResult {
   ok: boolean;
   error?: string;
+  failed_step?: string;
   log_tail?: string;
+  hint?: string;
+  duration_ms?: number;
+  release_dir?: string;
+  files?: number;
+  path?: string;
+  lines?: string[];
   [key: string]: unknown;
 }
 

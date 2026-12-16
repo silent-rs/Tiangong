@@ -1,17 +1,38 @@
 <script setup lang="ts">
-// 插件创作页（外置化形态）：宿主通道只做安装与只读查询；开发操作
-//（init/validate/build/run/logs）由 Agent 经命令通道执行 devkit，页面
-// 提供命令速查与项目看板。
-import { onMounted, onBeforeUnmount, ref } from 'vue';
+// 插件创作页（繁星 Shadow 原位视图，兼容旧容器降级路径）：
+// - 宿主受限通道（plugin-dev.*）负责项目列表与安装/导入；
+// - 按需 node sidecar（sidecar.devkit.*）负责构建、日志与工具链；
+// - 同步订阅 tool.requested / tool.closed / plugins.changed 承接 Agent 工具调用与实时刷新。
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   createTiangongBridge,
   createToolProvider,
   getShadowHostRuntime,
   pluginStorage,
   type HostBridge,
+  type ToolClosed,
   type ToolInvocation,
 } from '@tiangong/plugin-sdk';
-import { devkitCommand, handleAgentTool, pluginDev, type ProjectEntry } from './tools';
+import {
+  readHostContext,
+  shouldHandleInvocation,
+  shouldRefreshOnContextChange,
+  type PluginCreatorHostContext,
+} from './host-context';
+import { createInvocationGuard, isAlreadyClosedError } from './invocation-guard';
+import { devkitCommand, handleAgentTool, pluginDev, type DevkitResult, type ProjectEntry } from './tools';
+
+interface Props {
+  /** 繁星 Shadow 注入的 AnchorContext 或旧容器的 tiangong_host_context。 */
+  initialHostContext?: unknown;
+  /** 宿主上下文变化订阅；返回取消函数。 */
+  subscribeHostContext?: (handler: (context: unknown) => void) => () => void;
+}
+const props = defineProps<Props>();
+
+interface StarsHostBridge extends HostBridge {
+  execute?: (commandId: string, args?: unknown) => Promise<unknown>;
+}
 
 type OutputKind = 'info' | 'success' | 'error';
 interface OutputPanel {
@@ -20,21 +41,60 @@ interface OutputPanel {
   body: string;
 }
 
+type BusyKind = 'build' | 'install' | 'logs';
+interface BusyAction {
+  kind: BusyKind;
+  projectId: string;
+}
+
+interface ActiveToolTask {
+  invocationId: string;
+  action: string;
+  targetId: string;
+}
+
 const TEMPLATES = [
   { id: 'ui-app', title: '纯 UI 插件', description: '零构建单页面插件（看板、仪表盘类）。' },
   { id: 'ts-tool', title: 'TS 工具插件', description: '页面 + 向 Agent 提供工具（需要 Node 与 yarn）。' },
   { id: 'ts-npx', title: 'npx 脚本插件', description: '命令行脚本 + 能力说明书，Agent 经命令通道执行。' },
 ] as const;
 
-const bridge = ref<HostBridge | null>(null);
+const REFRESH_TRIGGER_ACTIONS = new Set(['init', 'validate', 'build', 'add', 'run', 'install']);
+const ACTION_LABELS: Record<string, string> = {
+  init: '初始化',
+  validate: '校验',
+  build: '构建',
+  add: '添加依赖',
+  run: '试运行',
+  logs: '读取日志',
+  install: '安装',
+};
+
+const initialRawContext = props.initialHostContext ?? getShadowHostRuntime()?.context;
+const hostContext = ref<PluginCreatorHostContext>(readHostContext(initialRawContext));
+const bridge = ref<StarsHostBridge | null>(null);
 const connected = ref('正在连接宿主桥接…');
 const projects = ref<ProjectEntry[]>([]);
-const busy = ref(false);
+const busyAction = ref<BusyAction | null>(null);
+const busy = computed(() => busyAction.value !== null);
+const activeToolTasks = ref<ActiveToolTask[]>([]);
 const output = ref<OutputPanel | null>(null);
 const newName = ref('');
 const selectedTemplate = ref<string>('ui-app');
 const sending = ref(false);
 
+const activeToolSummary = computed(() => {
+  const latest = activeToolTasks.value[0];
+  if (!latest) return '';
+  const label = ACTION_LABELS[latest.action] ?? (latest.action || '处理');
+  return latest.targetId ? `Agent 正在${label} ${latest.targetId}…` : `Agent 正在${label}…`;
+});
+
+const invocationGuard = createInvocationGuard();
+let disposed = false;
+let contextReady = false;
+let refreshGeneration = 0;
+let refreshPending = false;
 let providerStop: (() => void) | null = null;
 let closedStop: (() => void) | null = null;
 let pluginsChangedStop: (() => void) | null = null;
@@ -44,19 +104,75 @@ function show(kind: OutputKind, title: string, body: string) {
   output.value = { kind, title, body };
 }
 
+function notifyHost(type: OutputKind, title: string, message?: string) {
+  const activeBridge = bridge.value;
+  if (!activeBridge || typeof activeBridge.execute !== 'function') return;
+  void activeBridge.execute('host.notify', { type, title, message }).catch(() => {});
+}
+
+function formatDuration(durationMs?: number): string {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return '';
+  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+  return `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+function formatBuildFailure(result: DevkitResult): string {
+  const lines: string[] = [];
+  const stepPrefix = result.failed_step ? `[${result.failed_step}] ` : '';
+  lines.push(`${stepPrefix}${result.error ?? '未知错误'}`);
+  if (result.log_tail && result.log_tail.trim()) {
+    lines.push('', '--- 构建日志尾部 ---', result.log_tail.trim());
+  } else {
+    lines.push('（可点击「日志」或让 Agent 用 plugin_creator 的 action=logs 读完整日志）');
+  }
+  return lines.join('\n');
+}
+
+function isActionBusy(kind: BusyKind, projectId: string): boolean {
+  return busyAction.value?.kind === kind && busyAction.value?.projectId === projectId;
+}
+
+function removeActiveToolTask(invocationId: string) {
+  activeToolTasks.value = activeToolTasks.value.filter(
+    (item) => item.invocationId !== invocationId,
+  );
+}
+
 async function refreshProjects() {
-  if (!bridge.value) return;
+  const activeBridge = bridge.value;
+  if (!activeBridge || disposed) return;
+  if (!hostContext.value.visible) {
+    refreshPending = true;
+    return;
+  }
+  refreshPending = false;
+  const generation = ++refreshGeneration;
   try {
-    projects.value = await pluginDev.list(bridge.value);
+    const nextProjects = await pluginDev.list(activeBridge);
+    if (disposed || generation !== refreshGeneration) return;
+    projects.value = nextProjects;
   } catch (error) {
+    if (disposed || generation !== refreshGeneration) return;
     show('error', '项目列表读取失败', error instanceof Error ? error.message : String(error));
+  }
+}
+
+function applyHostContext(raw: unknown) {
+  if (disposed) return;
+  const previous = hostContext.value;
+  const next = readHostContext(raw);
+  hostContext.value = next;
+  if (!contextReady) return;
+  if (shouldRefreshOnContextChange(previous, next) || (next.visible && refreshPending)) {
+    void refreshProjects();
   }
 }
 
 /** 开始创建：把需求（名称 + 模板）直接交给当前会话的 Agent 处理——
  *  Agent 依名称起合适的插件 id 并执行 devkit init，后续流程在对话中完成。 */
 async function startCreation() {
-  if (!bridge.value || sending.value) return;
+  const activeBridge = bridge.value;
+  if (!activeBridge || sending.value) return;
   const name = newName.value.trim();
   if (!name) {
     show('error', '缺少插件名称', '请填写插件名称（如「番茄钟」），插件 ID 由 Agent 依名称拟定。');
@@ -74,52 +190,101 @@ async function startCreation() {
     '请用 plugin creator 的 devkit 开始：为它起一个合适的英文插件 id（小写字母数字与 - _ .），执行 init 生成骨架后浏览模板结构，然后向我确认需求要点，再继续实现、validate、build，完成后用 plugin_creator 工具 action=install 安装。',
   ].join('\n');
   try {
-    await pluginDev.sendToAgent(bridge.value, instruction);
+    await pluginDev.sendToAgent(activeBridge, instruction);
+    if (disposed) return;
     show('success', '已发送给 Agent', `创建「${name}」的请求已交给当前会话的 Agent 处理，请查看对话进展。`);
+    notifyHost('success', '已发送给 Agent', `已委派创建「${name}」`);
     newName.value = '';
   } catch (error) {
-    show('error', '发送失败', error instanceof Error ? error.message : String(error));
+    if (disposed) return;
+    const detail = error instanceof Error ? error.message : String(error);
+    show('error', '发送失败', detail);
+    notifyHost('error', '发送失败', detail);
   } finally {
-    sending.value = false;
+    if (!disposed) sending.value = false;
   }
 }
 
 /** 页面直连按需 sidecar 构建（与 Agent 工具同一后端）。 */
 async function buildProject(entry: ProjectEntry) {
-  if (!bridge.value || busy.value) return;
-  busy.value = true;
+  const activeBridge = bridge.value;
+  if (!activeBridge || busy.value) return;
+  busyAction.value = { kind: 'build', projectId: entry.id };
+  show('info', `正在构建 ${entry.id}…`, '正在经 devkit 执行构建，请稍候…');
   try {
-    const result = await devkitCommand(bridge.value, 'build', [entry.id]);
+    const result = await devkitCommand(activeBridge, 'build', [entry.id]);
+    if (disposed) return;
     if (result.ok) {
-      show('success', `${entry.id} 构建完成`, '产物在项目 release/ 目录，可直接安装。');
+      const duration = formatDuration(result.duration_ms);
+      const summaryParts = [
+        '产物在项目 release/ 目录，可直接安装。',
+        duration ? `耗时 ${duration}` : null,
+        typeof result.files === 'number' ? `共 ${result.files} 个文件` : null,
+      ].filter(Boolean);
+      const summary = summaryParts.join(' · ');
+      show('success', `${entry.id} 构建完成`, summary);
+      notifyHost('success', `${entry.id} 构建完成`, duration ? `耗时 ${duration}` : undefined);
       await recordHistory(`构建 ${entry.id}`);
     } else {
-      show('error', `${entry.id} 构建失败`, `${result.error ?? '未知错误'}（可让 Agent 用 plugin_creator 的 action=logs 读完整日志）`);
+      show('error', `${entry.id} 构建失败`, formatBuildFailure(result));
+      notifyHost('error', `${entry.id} 构建失败`, result.error ?? '未知错误');
     }
     await refreshProjects();
   } catch (error) {
-    show('error', `${entry.id} 构建失败`, error instanceof Error ? error.message : String(error));
+    if (disposed) return;
+    const detail = error instanceof Error ? error.message : String(error);
+    show('error', `${entry.id} 构建失败`, detail);
+    notifyHost('error', `${entry.id} 构建失败`, detail);
   } finally {
-    busy.value = false;
+    if (!disposed) busyAction.value = null;
+  }
+}
+
+/** 读取指定开发项目的最新构建/运行日志尾部（sidecar.devkit.logs）。 */
+async function viewProjectLogs(entry: ProjectEntry) {
+  const activeBridge = bridge.value;
+  if (!activeBridge || busy.value) return;
+  busyAction.value = { kind: 'logs', projectId: entry.id };
+  try {
+    const result = await devkitCommand(activeBridge, 'logs', [`dev:${entry.id}`]);
+    if (disposed) return;
+    if (result.ok) {
+      const lines = Array.isArray(result.lines) ? result.lines : [];
+      const header = result.path ? `日志文件：${result.path}` : '';
+      const body = [header, lines.length > 0 ? lines.join('\n') : '（日志为空）']
+        .filter(Boolean)
+        .join('\n\n');
+      show('info', `${entry.id} 构建日志`, body);
+    } else {
+      show('info', `${entry.id} 暂无日志`, result.error ?? '暂无日志');
+    }
+  } catch (error) {
+    if (disposed) return;
+    show('error', `${entry.id} 日志读取失败`, error instanceof Error ? error.message : String(error));
+  } finally {
+    if (!disposed) busyAction.value = null;
   }
 }
 
 async function installProject(entry: ProjectEntry) {
-  if (!bridge.value || busy.value) return;
-  busy.value = true;
+  const activeBridge = bridge.value;
+  if (!activeBridge || busy.value) return;
+  busyAction.value = { kind: 'install', projectId: entry.id };
   try {
-    const result = await pluginDev.install(bridge.value, entry.id);
-    show(
-      'success',
-      `${result.plugin_id} v${result.version} 已安装`,
-      `状态：${result.state}${result.enabled ? '（已启用）' : ''}。含 extension.tab 贡献时可在拓展区打开。`,
-    );
+    const result = await pluginDev.install(activeBridge, entry.id);
+    if (disposed) return;
+    const detail = `状态：${result.state}${result.enabled ? '（已启用）' : ''}。含 extension.tab 贡献时可在拓展区打开。`;
+    show('success', `${result.plugin_id} v${result.version} 已安装`, detail);
+    notifyHost('success', `${result.plugin_id} v${result.version} 已安装`, result.enabled ? '已启用' : undefined);
     await recordHistory(`安装 ${result.plugin_id} v${result.version}`);
     await refreshProjects();
   } catch (error) {
-    show('error', `${entry.id} 安装失败`, error instanceof Error ? error.message : String(error));
+    if (disposed) return;
+    const detail = error instanceof Error ? error.message : String(error);
+    show('error', `${entry.id} 安装失败`, detail);
+    notifyHost('error', `${entry.id} 安装失败`, detail);
   } finally {
-    busy.value = false;
+    if (!disposed) busyAction.value = null;
   }
 }
 
@@ -134,65 +299,104 @@ function versionLabel(entry: ProjectEntry): string {
 
 onMounted(async () => {
   try {
-    bridge.value = await createTiangongBridge();
+    const activeBridge = (await createTiangongBridge()) as StarsHostBridge;
+    if (disposed) return;
+    bridge.value = activeBridge;
     connected.value = '已连接';
-    const provider = createToolProvider(bridge.value);
+
+    // 先同步宿主上下文（首次注册可能同步回投最新可见性与会话 ID），
+    // 确保随后的 tool.requested 重放拿到准确的会话归属，且不重复触发首屏拉取。
+    const subscribeContext = props.subscribeHostContext ?? getShadowHostRuntime()?.onContextChange;
+    contextChangeStop = subscribeContext?.(applyHostContext) ?? null;
+
+    const provider = createToolProvider(activeBridge);
+    closedStop = provider.onClosed((closed: ToolClosed) => {
+      invocationGuard.markClosed(closed.invocation_id);
+      if (!disposed) removeActiveToolTask(closed.invocation_id);
+    });
     providerStop = provider.onRequested(async (invocation: ToolInvocation) => {
-      const result = await handleAgentTool(
-        bridge.value!,
-        invocation.name,
-        invocation.arguments as Record<string, unknown>,
-      );
-      // 本页执行的开发操作（init/build/add 等）改变了项目集，立即刷新——
-      // 这是 Agent 创建插件时项目列表的主刷新路径。
-      const action = String(
-        (invocation.arguments as Record<string, unknown> | null)?.action ?? '',
-      );
-      if (['init', 'validate', 'build', 'add', 'run'].includes(action)) {
-        void refreshProjects();
-      }
+      if (disposed || !shouldHandleInvocation(hostContext.value, invocation.session_id)) return;
+      const invocationId = invocation.invocation_id;
+      if (!invocationGuard.tryClaim(invocationId)) return;
+
+      const args = (invocation.arguments && typeof invocation.arguments === 'object'
+        && !Array.isArray(invocation.arguments))
+        ? (invocation.arguments as Record<string, unknown>)
+        : {};
+      const action = String(args.action ?? '');
+      const targetId = String(args.id ?? '');
+      activeToolTasks.value = [
+        { invocationId, action, targetId },
+        ...activeToolTasks.value.filter((item) => item.invocationId !== invocationId),
+      ];
+
       try {
-        await provider.resolve({
-          invocation_id: invocation.invocation_id,
-          status: 'answered',
-          result,
-        });
-      } catch (error) {
-        console.warn('tool.resolve 失败', error);
+        const result = await handleAgentTool(activeBridge, invocation.name, args);
+        if (!disposed && !invocationGuard.isClosed(invocationId)) {
+          try {
+            await provider.resolve({
+              invocation_id: invocationId,
+              status: 'answered',
+              result,
+            });
+            invocationGuard.markSettled(invocationId);
+          } catch (error) {
+            invocationGuard.markSettled(invocationId);
+            if (!isAlreadyClosedError(error)) {
+              console.warn('tool.resolve 失败', error);
+            }
+          }
+        }
+        if (!disposed && REFRESH_TRIGGER_ACTIONS.has(action)) {
+          void refreshProjects();
+        }
+      } finally {
+        if (!disposed) removeActiveToolTask(invocationId);
       }
     });
-    closedStop = provider.onClosed(() => undefined);
-    // 插件集变更（Agent 在对话里完成 init/build/install 等）经桥接订阅实时
-    // 刷新项目列表——页面无需手动刷新 tab。
-    pluginsChangedStop = bridge.value.on('plugins.changed', () => {
+
+    // 插件集变更（Agent 在对话里完成 install 或用户启停插件）经桥接订阅实时
+    // 刷新项目列表；视图处于隐藏态时标记待刷新，切回前台时立即补拉。
+    pluginsChangedStop = activeBridge.on('plugins.changed', () => {
       void refreshProjects();
     });
-    // 兜底：页面切回可见（上下文变化）时刷新，覆盖尚未触发插件变更事件的
-    // 中间状态（如 Agent 刚 init 完还没 install）。
-    contextChangeStop = getShadowHostRuntime()?.onContextChange(() => {
-      void refreshProjects();
-    }) ?? null;
-    await refreshProjects();
+
+    contextReady = true;
+    if (hostContext.value.visible) {
+      await refreshProjects();
+    } else {
+      refreshPending = true;
+    }
   } catch (error) {
+    if (disposed) return;
     connected.value = `桥接连接失败：${error instanceof Error ? error.message : String(error)}`;
   }
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   providerStop?.();
+  providerStop = null;
   closedStop?.();
+  closedStop = null;
   pluginsChangedStop?.();
+  pluginsChangedStop = null;
   contextChangeStop?.();
+  contextChangeStop = null;
+  invocationGuard.releaseOwned();
+  activeToolTasks.value = [];
 });
 
 // 安装历史落插件私有存储（storage.private 权限的实际消费），供追溯。
 async function recordHistory(text: string) {
-  if (!bridge.value) return;
+  const activeBridge = bridge.value;
+  if (!activeBridge || disposed) return;
   try {
-    const raw = await pluginStorage.get(bridge.value, 'install_history');
+    const raw = await pluginStorage.get(activeBridge, 'install_history');
+    if (disposed) return;
     const history = raw ? (JSON.parse(raw) as string[]) : [];
     history.unshift(`${new Date().toISOString().slice(0, 19).replace('T', ' ')} ${text}`);
-    await pluginStorage.set(bridge.value, 'install_history', JSON.stringify(history.slice(0, 50)));
+    await pluginStorage.set(activeBridge, 'install_history', JSON.stringify(history.slice(0, 50)));
   } catch {
     // 历史记录是尽力而为的辅助信息，失败不影响主流程。
   }
@@ -204,6 +408,7 @@ async function recordHistory(text: string) {
     <header class="head">
       <h2>插件创作</h2>
       <span class="status" :data-ok="connected === '已连接'">{{ connected }}</span>
+      <span v-if="activeToolSummary" class="activity">{{ activeToolSummary }}</span>
     </header>
 
     <section class="card">
@@ -247,8 +452,29 @@ async function recordHistory(text: string) {
             <span class="versions">{{ versionLabel(entry) }}</span>
           </div>
           <div class="actions">
-            <button type="button" class="ghost" :disabled="busy" @click="buildProject(entry)">构建</button>
-            <button type="button" :disabled="busy" @click="installProject(entry)">安装</button>
+            <button
+              type="button"
+              class="ghost"
+              :disabled="busy"
+              @click="viewProjectLogs(entry)"
+            >
+              {{ isActionBusy('logs', entry.id) ? '读取中…' : '日志' }}
+            </button>
+            <button
+              type="button"
+              class="ghost"
+              :disabled="busy"
+              @click="buildProject(entry)"
+            >
+              {{ isActionBusy('build', entry.id) ? '构建中…' : '构建' }}
+            </button>
+            <button
+              type="button"
+              :disabled="busy"
+              @click="installProject(entry)"
+            >
+              {{ isActionBusy('install', entry.id) ? '安装中…' : '安装' }}
+            </button>
           </div>
         </li>
       </ul>
@@ -264,7 +490,7 @@ async function recordHistory(text: string) {
 <style scoped>
 * { box-sizing: border-box; }
 .app {
-  min-height: 100%;
+  height: 100%;
   padding: 14px;
   font-family: inherit;
   font-size: 13px;
@@ -272,10 +498,17 @@ async function recordHistory(text: string) {
   color: hsl(var(--foreground, 222.2 47.4% 11.2%));
   overflow: auto;
 }
-.head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+.head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .head h2 { margin: 0; font-size: 15px; }
 .status { font-size: 11px; color: hsl(var(--muted-foreground, 215.4 16.3% 46.9%)); }
 .status[data-ok='true'] { color: hsl(var(--green, 142.1 76.2% 36.3%)); }
+.activity {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid hsl(var(--border, 214.3 31.8% 91.4%));
+  color: hsl(var(--muted-foreground, 215.4 16.3% 46.9%));
+}
 .card {
   border: 1px solid hsl(var(--border, 214.3 31.8% 91.4%));
   border-radius: var(--radius, 0.5rem);
