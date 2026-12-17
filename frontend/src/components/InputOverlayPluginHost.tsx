@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { StarAnchorElement } from 'stars-ui';
 import { api } from '@/api/tauri';
 import { useStore } from '@/store/useStore';
 import { useSlotContributions } from '@/hooks/useSlotContributions';
@@ -72,9 +73,8 @@ export function InputOverlayPluginHost({
     onVisibilityChange?.(false, null);
   }, [onVisibilityChange]);
 
-  // 显示时把焦点交给插件内容（Shadow 容器内首个可聚焦元素 / iframe），
-  // 插件内的键盘交互（如空格按住说话）才能生效；找不到时聚焦外层容器。
-  // 显隐切换当帧插件内容可能尚不可聚焦，按帧重试直至焦点落入覆盖层。
+  // 显示时把焦点交给插件内容：繁星视图经 `<star-anchor>.focusContent()` 由繁星内部统一转发
+  // （不穿透内部 Shadow/iframe 结构），旧容器保持原有兜底；异步挂载当帧按帧重试直至聚焦成功。
   useEffect(() => {
     if (!visible) return;
     const container = containerRef.current;
@@ -82,6 +82,18 @@ export function InputOverlayPluginHost({
     let frame = 0;
     let attempts = 0;
     const focusInner = () => {
+      const starAnchor = container.querySelector<StarAnchorElement>('star-anchor');
+      if (starAnchor && typeof starAnchor.focusContent === 'function') {
+        const focused = starAnchor.focusContent({ preventScroll: true });
+        if (!focused && attempts >= 9) {
+          container.focus({ preventScroll: true });
+          return;
+        }
+        attempts += 1;
+        if (!focused && attempts < 10) frame = window.requestAnimationFrame(focusInner);
+        return;
+      }
+
       const shadowHost = container.querySelector('[data-plugin-shadow-host]');
       const shadowRoot = shadowHost?.shadowRoot;
       const inner = shadowRoot?.querySelector<HTMLElement>('[tabindex], button, input, textarea');
@@ -113,6 +125,7 @@ export function InputOverlayPluginHost({
         sandbox={handler.sandbox}
         html={handler.html}
         sessionId={currentSessionId}
+        visible={visible}
         className="block h-full min-h-0 w-full overflow-hidden"
       />
     </div>

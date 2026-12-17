@@ -89,7 +89,7 @@ impl VolcengineOperation for GenerateVideo {
 impl VolcengineOperation for GetConfig {
     const NAME: &'static str = GET_CONFIG_OPERATION;
     type Request = Empty;
-    type Response = VolcengineConfig;
+    type Response = VolcengineConfigView;
 }
 
 impl VolcengineOperation for SetConfig {
@@ -185,8 +185,8 @@ pub struct Ack {}
 /// 插件持久化配置（存于插件 data 目录下 `config.json`）。
 ///
 /// 仅对接 Agent Plan：接口地址固定为 Agent Plan 专属地址，不再单独配置。
-/// API Key 支持 `${ENV_VAR}` 形式的环境变量引用；旧版的 Access Key、
-/// 套餐版本等字段读取时忽略、保存时丢弃。
+/// API Key 支持 `${ENV_VAR}` 形式的环境变量引用；保存时留空表示保留磁盘中
+/// 已保存的原密钥；旧版的 Access Key、套餐版本等字段读取时忽略、保存时丢弃。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolcengineConfig {
     /// Agent Plan 专属 API Key（图片 / 视频 / 语音共用）。
@@ -213,6 +213,56 @@ pub struct VolcengineConfig {
     /// 语音识别模型（如 `doubao-seed-asr-2.0`）。
     #[serde(default = "default_asr_model")]
     pub asr_model: String,
+}
+
+/// 设置页展示用的脱敏配置视图：不回传明文 `api_key`，仅以 `has_api_key` 标识是否已保存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolcengineConfigView {
+    /// 当前是否已保存 Agent Plan API Key。
+    #[serde(default)]
+    pub has_api_key: bool,
+    /// 图片生成模型，留空则不提供生图。
+    #[serde(default)]
+    pub image_model: String,
+    /// 视频生成模型，留空则不提供生视频。
+    #[serde(default)]
+    pub video_model: String,
+    /// 是否添加 AI 生成水印。
+    #[serde(default)]
+    pub watermark: bool,
+    /// 视频任务轮询上限（秒）。
+    #[serde(default = "default_video_poll_timeout_secs")]
+    pub video_poll_timeout_secs: u64,
+    /// 语音合成模型（如 `doubao-seed-tts-2.0`）。
+    #[serde(default = "default_tts_model")]
+    pub tts_model: String,
+    /// 默认音色（发音人 ID）。
+    #[serde(default = "default_tts_speaker")]
+    pub tts_speaker: String,
+    /// 语音识别模型（如 `doubao-seed-asr-2.0`）。
+    #[serde(default = "default_asr_model")]
+    pub asr_model: String,
+}
+
+impl Default for VolcengineConfigView {
+    fn default() -> Self {
+        Self::from(&VolcengineConfig::default())
+    }
+}
+
+impl From<&VolcengineConfig> for VolcengineConfigView {
+    fn from(config: &VolcengineConfig) -> Self {
+        Self {
+            has_api_key: !config.api_key.trim().is_empty(),
+            image_model: config.image_model.clone(),
+            video_model: config.video_model.clone(),
+            watermark: config.watermark,
+            video_poll_timeout_secs: config.video_poll_timeout_secs,
+            tts_model: config.tts_model.clone(),
+            tts_speaker: config.tts_speaker.clone(),
+            asr_model: config.asr_model.clone(),
+        }
+    }
 }
 
 fn default_video_poll_timeout_secs() -> u64 {
@@ -607,5 +657,39 @@ mod tests {
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["kind"], "succeeded");
         assert_eq!(serde_json::from_value::<VideoStatus>(json).unwrap(), status);
+    }
+
+    #[test]
+    fn config_view_redacts_api_key() {
+        let saved = VolcengineConfig {
+            api_key: "ark-secret-123".to_string(),
+            image_model: "doubao-seedream-5.0-pro".to_string(),
+            video_model: "doubao-seedance-2.0".to_string(),
+            watermark: true,
+            video_poll_timeout_secs: 180,
+            tts_model: "doubao-seed-tts-2.0".to_string(),
+            tts_speaker: "zh_male_m191_uranus_bigtts".to_string(),
+            asr_model: "doubao-seed-asr-2.0".to_string(),
+        };
+        let view = VolcengineConfigView::from(&saved);
+        assert!(view.has_api_key);
+        assert_eq!(view.image_model, saved.image_model);
+        assert_eq!(view.video_model, saved.video_model);
+        assert_eq!(view.watermark, saved.watermark);
+        assert_eq!(view.video_poll_timeout_secs, saved.video_poll_timeout_secs);
+        assert_eq!(view.tts_model, saved.tts_model);
+        assert_eq!(view.tts_speaker, saved.tts_speaker);
+        assert_eq!(view.asr_model, saved.asr_model);
+
+        let serialized = serde_json::to_value(&view).unwrap();
+        assert!(serialized.get("api_key").is_none());
+        assert_eq!(serialized["has_api_key"], true);
+        assert!(!serialized.to_string().contains("ark-secret-123"));
+
+        let blank_view = VolcengineConfigView::from(&VolcengineConfig {
+            api_key: "   ".to_string(),
+            ..VolcengineConfig::default()
+        });
+        assert!(!blank_view.has_api_key);
     }
 }

@@ -1,7 +1,8 @@
 <!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <meta name="stars-ui" content="1" data-stars-inline="true" />
   <title>朗读</title>
   <style>
     /* all: initial 隔离宿主样式，但 visibility / pointer-events 必须继承宿主容器，
@@ -17,6 +18,7 @@
       transition: background-color 120ms ease, color 120ms ease;
     }
     .rd-btn:hover { background: hsl(var(--accent, 210 40% 96.1%)); color: hsl(var(--foreground, 222.2 47.4% 11.2%)); }
+    .rd-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 2px hsl(var(--ring, 222.2 47.4% 11.2%)); }
     .rd-spin { animation: rd-spin 1s linear infinite; }
     @keyframes rd-spin { to { transform: rotate(360deg); } }
     svg { width: 14px; height: 14px; display: block; }
@@ -26,8 +28,12 @@
   <div class="rd-root">
     <button class="rd-btn" id="rd-btn" type="button" title="朗读" aria-label="朗读"></button>
   </div>
-  <script>
-    // 消息操作区的朗读按钮（session.message-action）：朗读当前消息文本（首次边合成边播放，之后直接播放已生成的音频）。
+  <script>(() => {
+    'use strict';
+
+    // 消息操作区的朗读按钮（session.message-action 原位繁星 Shadow 视图）：
+    // 朗读当前消息文本（首次边合成边播放并缓存，之后直接播放已生成的音频）。
+    const PLAYBACK_OWNER_KEY = Symbol.for('tiangong.volcengine.playback-owner');
     const uiRoot = typeof pluginRoot !== 'undefined' && pluginRoot ? pluginRoot : document;
     const button = uiRoot.getElementById('rd-btn');
     const ICONS = {
@@ -35,19 +41,62 @@
       loading: '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>',
       playing: '<rect width="14" height="14" x="5" y="5" rx="2"/>',
     };
+
+    const lifecycleController = new AbortController();
+    const { signal } = lifecycleController;
+    const instanceKey = `rd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    let disposed = false;
     let phase = 'idle';
-    let text = (typeof hostContext !== 'undefined' && hostContext && hostContext.message && hostContext.message.text) || '';
-    if (typeof onHostContextChange === 'function') {
-      onHostContextChange((context) => {
-        text = (context && context.message && context.message.text) || '';
-      });
+    let playGeneration = 0;
+    let activeOwnerId = null;
+    let pollTimer = null;
+    let pollResolve = null;
+
+    function getPlaybackRegistry() {
+      return (window[PLAYBACK_OWNER_KEY] ||= { active: null });
     }
 
-    function render() {
-      const title = phase === 'playing' ? '停止播放' : phase === 'loading' ? '合成中' : '朗读';
-      button.title = title;
-      button.setAttribute('aria-label', title);
-      button.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="${phase === 'loading' ? 'rd-spin' : ''}">${ICONS[phase]}</svg>`;
+    function claimPlayback(id, onPreempt) {
+      const registry = getPlaybackRegistry();
+      const prev = registry.active;
+      if (prev && prev.id !== id) {
+        registry.active = null;
+        try { prev.onPreempt(); } catch (_) { /* 忽略 */ }
+      }
+      registry.active = { id, onPreempt };
+    }
+
+    function isPlaybackOwner(id) {
+      return Boolean(id) && getPlaybackRegistry().active?.id === id;
+    }
+
+    function releasePlayback(id) {
+      if (!id) return;
+      const registry = getPlaybackRegistry();
+      if (registry.active?.id === id) {
+        registry.active = null;
+      }
+    }
+
+    function readMessage(context) {
+      return (context && context.data && context.data.message)
+        || (context && context.message)
+        || {};
+    }
+
+    const initialMsg = readMessage(typeof hostContext !== 'undefined' ? hostContext : null);
+    let currentMessageId = typeof initialMsg.id === 'string' ? initialMsg.id : '';
+    let text = typeof initialMsg.text === 'string' ? initialMsg.text : '';
+
+    function notifyHost(type, title, message) {
+      if (disposed || typeof bridge?.execute !== 'function') return;
+      const args = message ? { type, title, message } : { type, title };
+      void bridge.execute('host.notify', args).catch(() => {});
+    }
+
+    function errorText(error) {
+      return error instanceof Error ? error.message : String(error || '未知错误');
     }
 
     async function call(method, payload) {
@@ -55,40 +104,143 @@
       return raw ? JSON.parse(raw) : null;
     }
 
-    async function waitPlayback() {
+    function cancelPollWait() {
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (pollResolve !== null) {
+        const resolve = pollResolve;
+        pollResolve = null;
+        resolve();
+      }
+    }
+
+    function waitPoll(ms) {
+      cancelPollWait();
+      return new Promise((resolve) => {
+        pollResolve = resolve;
+        pollTimer = window.setTimeout(() => {
+          pollTimer = null;
+          pollResolve = null;
+          resolve();
+        }, ms);
+      });
+    }
+
+    function render() {
+      if (disposed) return;
+      const title = phase === 'playing' ? '停止播放' : phase === 'loading' ? '合成中' : '朗读';
+      button.title = title;
+      button.dataset.phase = phase;
+      button.dataset.messageId = currentMessageId;
+      button.setAttribute('aria-label', title);
+      button.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="${phase === 'loading' ? 'rd-spin' : ''}">${ICONS[phase]}</svg>`;
+    }
+
+    function stopLocalPlayback(stopSidecar) {
+      const ownerId = activeOwnerId;
+      const owns = isPlaybackOwner(ownerId);
+      playGeneration += 1;
+      phase = 'idle';
+      activeOwnerId = null;
+      cancelPollWait();
+      if (owns) releasePlayback(ownerId);
+      if (!disposed) render();
+      if (stopSidecar && owns) {
+        call('sidecar.stop', {}).catch(() => {});
+      }
+    }
+
+    const stopContext = typeof onHostContextChange === 'function'
+      ? onHostContextChange((context) => {
+          if (disposed) return;
+          const msg = readMessage(context);
+          const nextId = typeof msg.id === 'string' ? msg.id : '';
+          if (currentMessageId && nextId && nextId !== currentMessageId && phase !== 'idle') {
+            stopLocalPlayback(true);
+          }
+          currentMessageId = nextId;
+          text = typeof msg.text === 'string' ? msg.text : '';
+          button.dataset.messageId = currentMessageId;
+        })
+      : null;
+
+    async function waitPlayback(gen) {
       for (;;) {
         const status = await call('sidecar.play_status', {});
+        if (disposed || gen !== playGeneration) return;
         if (status && status.error) throw new Error(status.error);
         if (!status || !status.playing || phase !== 'playing') return;
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await waitPoll(200);
+        if (disposed || gen !== playGeneration) return;
       }
     }
 
     button.addEventListener('click', async () => {
+      if (disposed) return;
       if (phase === 'playing' || phase === 'loading') {
-        phase = 'idle';
-        render();
-        await call('sidecar.stop', {}).catch(() => {});
+        stopLocalPlayback(true);
         return;
       }
       if (!text.trim()) return;
+      const gen = ++playGeneration;
+      const ownerId = `${instanceKey}:${gen}`;
+      cancelPollWait();
       phase = 'loading';
+      activeOwnerId = ownerId;
+      claimPlayback(ownerId, () => {
+        if (activeOwnerId !== ownerId) return;
+        playGeneration += 1;
+        phase = 'idle';
+        activeOwnerId = null;
+        cancelPollWait();
+        if (!disposed) render();
+      });
       render();
       try {
         // speak：已生成过的直接播放音频文件；否则边合成边流式播放（同时缓存）。
         await call('sidecar.speak', { text });
-        if (phase !== 'loading') return;
+        if (disposed || gen !== playGeneration || phase !== 'loading') return;
         phase = 'playing';
         render();
-        await waitPlayback();
+        await waitPlayback(gen);
       } catch (error) {
-        window.alert(`语音播放失败：${(error && error.message) || error}`);
+        if (!disposed && gen === playGeneration) {
+          notifyHost('error', '语音播放失败', errorText(error));
+        }
       } finally {
-        phase = 'idle';
-        render();
+        if (gen === playGeneration) {
+          if (activeOwnerId === ownerId) {
+            releasePlayback(ownerId);
+            activeOwnerId = null;
+          }
+          phase = 'idle';
+          if (!disposed) render();
+        }
       }
-    });
+    }, { signal });
+
+    if (typeof registerCleanup === 'function') {
+      registerCleanup(() => {
+        const ownerId = activeOwnerId;
+        const owns = isPlaybackOwner(ownerId);
+        disposed = true;
+        playGeneration += 1;
+        phase = 'idle';
+        activeOwnerId = null;
+        cancelPollWait();
+        stopContext?.();
+        lifecycleController.abort();
+        if (owns) {
+          releasePlayback(ownerId);
+          call('sidecar.stop', {}).catch(() => {});
+        }
+      });
+    }
+
     render();
+  })();
   </script>
 </body>
 </html>

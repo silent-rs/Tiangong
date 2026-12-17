@@ -7,6 +7,7 @@ import type {
   TrustLevel,
 } from '../types';
 import type { ManagedRuntimeBridgeClient, StarsEngine } from '../core/engine';
+import { focusFirstInRoot } from './focus';
 import type { MountedSandboxHandle } from './iframe-host';
 
 export type ShadowRenderSpec = Extract<StarRenderSpec, { kind: 'shadow' }>;
@@ -51,6 +52,9 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
     return {
       updateContext() {},
       setVisible() {},
+      focus() {
+        return false;
+      },
       dispose() {},
     };
   }
@@ -194,6 +198,10 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
     },
     setVisible(nextVisible: boolean) {
       bridge.setVisible(nextVisible);
+    },
+    focus(focusOptions?: FocusOptions): boolean {
+      if (disposed || !hostEl.isConnected) return false;
+      return focusFirstInRoot(shadow, focusOptions);
     },
     dispose() {
       if (disposed) return;

@@ -47,9 +47,9 @@
 
 按配置、录音和朗读分别迁移。新旧入口并存期间，重点检查停止录音、切换会话和停用插件时的清理。
 
-- [ ] `volcengine` · `settings.plugin-page` — 保存并回读语音配置。
-- [ ] `volcengine` · `session.input-action` — 验证录音启动与停止。
-- [ ] `volcengine` · `session.input-overlay` — 覆盖层跟随录音状态出现和消失。
-- [ ] `volcengine` · `session.message-item` — 语音气泡对应正确消息。
-- [ ] `volcengine` · `session.message-action` — 验证逐条朗读与停止。
-- [ ] `volcengine` · `global.status-item` — 自动朗读开关与实际播放状态一致。
+- [x] `volcengine` · `settings.plugin-page` — 接入繁星原位全铺满 iframe 视图，移除手写 `postMessage` 样板并改用 `window.stars.call`（65s 超时）、`host.notify` 提醒与 `host.openExternal` 外链打开；protocol/sidecar 新增 `VolcengineConfigView` 脱敏回传（仅返回 `has_api_key`、不回传明文 `api_key`），`set_config` 留空保留原密钥并原子落盘，前端补齐显隐切换、刷新代际防乱序、保存锁定与 `pagehide` 卸载清理。
+- [x] `volcengine` · `session.input-action` — 接入繁星原位内联 Shadow 视图（`data-stars-inline="true"`），适配 `context.data.session.id` 上下文读取与 `onHostContextChange`/`registerCleanup` 退订清理，替换阻塞式 `window.alert` 为 `host.notify` 并防连击重复打开覆盖层。
+- [x] `volcengine` · `session.input-overlay` — 接入繁星原位全铺满 Shadow 视图（`data-stars-auto-size="none"`），繁星 `<star-anchor>` 新增显式 `focusContent()` 能力（避免全局 `delegatesFocus` 误抢焦点且保留正常 `Tab` 导航），宿主 `InputOverlayPluginHost` 改经 `focusContent()` 聚焦并透传 `visible`；补齐代际/录音 ID 防乱序守卫、启动态取消竞态保护、覆盖层隐藏/失焦/切会话/停用清理及 `transcribing` 跨会话防串投。
+- [x] `volcengine` · `session.message-item` — 接入繁星原位 Shadow 视图，适配 `context.data.message` 上下文读取与 `registerCleanup` 退订清理，替换 `window.alert` 为 `host.notify`，补齐播放轮询代际守卫、跨视图播放归属协调、复制反馈态与卸载停播清理。
+- [x] `volcengine` · `session.message-action` — 接入繁星原位内联 Shadow 视图（`data-stars-inline="true"`），适配 `context.data.message` 读取、跨消息朗读互斥与 `host.notify` 错误提醒，补齐 `registerCleanup` 在切会话与停用插件时及时停止播放。
+- [x] `volcengine` · `global.status-item` — 接入繁星原位内联 Shadow 视图（`data-stars-inline="true"`），适配 `context.data.session.id` 读取与 `localStorage` 容错，联动跨视图播放归属协调保证自动朗读开关、播放态与实际底层音频状态一致，并在关闭开关、切换会话或停用插件时立即退订与停播。

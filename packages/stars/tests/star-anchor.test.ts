@@ -289,4 +289,120 @@ describe('<star-anchor> 原生 Web Component 端到端行为', () => {
     portal.dispose();
     playground.dispose();
   });
+
+  it('focusContent() 支持按 Shadow / Iframe / Element 显式聚焦（优先 autofocus、跳过禁用与隐藏控件、保持 Tab 序无阻断）', async () => {
+    const runtime = bootstrapStars();
+    const { engine } = runtime;
+
+    document.body.innerHTML = `
+      <star-anchor id="shadow-a" name="focus.shadow"></star-anchor>
+      <star-anchor id="shadow-b" name="focus.autofocus"></star-anchor>
+      <star-anchor id="iframe-a" name="focus.iframe"></star-anchor>
+      <star-anchor id="element-a" name="focus.element"></star-anchor>
+      <star-anchor id="default-a" name="focus.default"><button id="default-btn">默认按钮</button></star-anchor>
+    `;
+
+    engine.mount({
+      id: 'shadow.form',
+      ownerId: 'p1',
+      anchor: 'focus.shadow',
+      op: 'replace',
+      trust: 'trusted',
+      render: {
+        kind: 'shadow',
+        html: `
+          <div tabindex="-1" id="wrap">
+            <button disabled id="disabled-btn">禁用</button>
+            <input hidden id="hidden-input" />
+            <input type="text" id="first-input" />
+            <button id="submit-btn">提交</button>
+          </div>
+        `,
+      },
+    });
+
+    engine.mount({
+      id: 'shadow.autofocus',
+      ownerId: 'p1',
+      anchor: 'focus.autofocus',
+      op: 'replace',
+      trust: 'trusted',
+      render: {
+        kind: 'shadow',
+        html: `
+          <button id="btn-first">前置按钮</button>
+          <input type="text" id="auto-input" autofocus />
+        `,
+      },
+    });
+
+    engine.mount({
+      id: 'iframe.view',
+      ownerId: 'p1',
+      anchor: 'focus.iframe',
+      op: 'replace',
+      trust: 'sandboxed',
+      render: {
+        kind: 'iframe',
+        html: '<input type="text" />',
+        renderTimeoutMs: 0,
+      },
+    });
+
+    engine.mount({
+      id: 'element.view',
+      ownerId: 'p1',
+      anchor: 'focus.element',
+      op: 'replace',
+      trust: 'trusted',
+      render: {
+        kind: 'element',
+        render() {
+          const input = document.createElement('input');
+          input.id = 'el-input';
+          return input;
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Shadow 表单视图：跳过 tabindex=-1 / disabled / hidden，聚焦首个可用输入框；宿主不设负 tabindex 也不开 delegatesFocus。
+    const shadowA = document.getElementById('shadow-a') as StarAnchorElement;
+    expect(shadowA.getAttribute('tabindex')).toBeNull();
+    const shadowHostA = shadowA.shadowRoot!.querySelector('[data-star-shadow-host]') as HTMLElement;
+    expect(shadowHostA.getAttribute('tabindex')).toBeNull();
+    expect(shadowA.focusContent({ preventScroll: true })).toBe(true);
+    expect(shadowHostA.shadowRoot!.activeElement).toBe(
+      shadowHostA.shadowRoot!.getElementById('first-input'),
+    );
+
+    // 2. Shadow 视图含 autofocus 时优先聚焦 autofocus 控件。
+    const shadowB = document.getElementById('shadow-b') as StarAnchorElement;
+    const shadowHostB = shadowB.shadowRoot!.querySelector('[data-star-shadow-host]') as HTMLElement;
+    expect(shadowB.focusContent({ preventScroll: true })).toBe(true);
+    expect(shadowHostB.shadowRoot!.activeElement).toBe(
+      shadowHostB.shadowRoot!.getElementById('auto-input'),
+    );
+
+    // 3. Iframe 视图：聚焦内部 iframe 元素。
+    const iframeA = document.getElementById('iframe-a') as StarAnchorElement;
+    const iframeEl = iframeA.shadowRoot!.querySelector('iframe[data-star-iframe]');
+    expect(iframeA.focusContent({ preventScroll: true })).toBe(true);
+    expect(iframeA.shadowRoot!.activeElement).toBe(iframeEl);
+
+    // 4. Element 视图：聚焦渲染出的输入控件。
+    const elementA = document.getElementById('element-a') as StarAnchorElement;
+    expect(elementA.focusContent({ preventScroll: true })).toBe(true);
+    expect(elementA.shadowRoot!.activeElement).toBe(
+      elementA.shadowRoot!.getElementById('el-input'),
+    );
+
+    // 5. 无挂载视图时回落到可见的 Light DOM 默认槽内容。
+    const defaultA = document.getElementById('default-a') as StarAnchorElement;
+    expect(defaultA.focusContent({ preventScroll: true })).toBe(true);
+    expect(document.activeElement).toBe(document.getElementById('default-btn'));
+
+    runtime.dispose();
+  });
 });
