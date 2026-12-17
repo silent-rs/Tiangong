@@ -256,6 +256,13 @@ fn run_gui() {
                                 tiangong_app::plugin_popout::return_matching(&app, |key| key.plugin_id == plugin_id);
                             });
                         }
+                        if matches!(event.kind, Disabled | Uninstalled) {
+                            if let Some(host) = state_handle
+                                .try_state::<tiangong_app::webview_host::WebviewHostState>()
+                            {
+                                host.registry.destroy_plugin(&event.plugin_id);
+                            }
+                        }
                         let _ = emitter_handle.emit("plugins_changed", &());
                         let app_state = state_handle.state::<tiangong_app::TiangongApp>();
                         app_state.mark_all_sessions_for_plugin_change(&event.fingerprint);
@@ -498,6 +505,21 @@ fn run_gui() {
                 ));
             }
 
+            {
+                let handle = app.handle().clone();
+                tiangong_plugin_runtime::register_bridge_namespace(
+                    tiangong_plugin_runtime::BridgeNamespace {
+                        prefix: "window-anchor.",
+                        permission: "app.use",
+                        description: "获取应用标签的原生窗口锚点",
+                    },
+                    Arc::new(move |_, method, payload| {
+                        anyhow::ensure!(method == "window-anchor.sample", "未知窗口锚点操作");
+                        tiangong_app::plugin_window_anchor::sample(&handle, payload)
+                    }),
+                )?;
+            }
+
             // app.* 原语：打开/关闭声明 extension.tab 贡献的插件 App（前端
             // open-plugin / close-plugin 通道执行）。工具调用无插件 UI 接应
             // 时宿主内部经同一处理器拉起实例（官方与三方插件一致）；插件
@@ -629,9 +651,10 @@ fn run_gui() {
                             summary.permissions.join(", ")
                         };
                         let message = format!(
-                            "即将从收件箱导入并安装插件：\n\n{}\t{}\n来源：{}\n规模：{} 个文件 / {:.1} KB\n声明权限：{}\n\n安装后该插件的工具与提示将进入会话，是否允许？",
+                            "即将从收件箱导入并安装插件：\n\n{}\t{}\n发布者：{}\n来源：{}\n规模：{} 个文件 / {:.1} KB\n声明权限：{}\n\n安装后该插件的工具与提示将进入会话，是否允许？",
                             summary.plugin_id,
                             summary.version,
+                            summary.publisher.as_deref().unwrap_or("未签名，将使用本机签名"),
                             summary.source.display(),
                             summary.file_count,
                             summary.total_bytes as f64 / 1024.0,

@@ -1,8 +1,12 @@
 import { registerPluginBeforeClose, type ShadowBeforeClose } from '../plugin-host/pluginBeforeClose';
 import { useContext, useEffect, useMemo, useRef } from 'react';
 import { api, type SandboxKind } from '../api/tauri';
+import { isDesktopHost } from '../api/host';
 import { useResolvedTheme } from '../hooks/useTheme';
 import { PluginIframe } from './PluginIframe';
+import { bindTabPresentation, tabPresentationKey } from './tabPresentation';
+import { visibleTabRect } from './tabAnchor';
+import type { TabAnchor, TabPresentationHandler, TabPresentationStatus } from '../../../plugins/sdk/src/index';
 import { StarsRuntimeContext } from '../plugin-host/tiangongStars';
 import { parseStarsPluginMeta, StarsSlotView } from '../plugin-host/StarsSlotView';
 import {
@@ -10,6 +14,10 @@ import {
   type HostMessageContext,
   type PluginHostContext,
 } from './pluginHostContext';
+
+type RegisterTabPresentation = (
+  handler: TabPresentationHandler,
+) => (presentation: TabPresentationStatus) => void;
 
 /**
  * 标准 Slot 沙箱容器：按贡献声明的 sandbox 级别分发渲染。
@@ -292,6 +300,29 @@ function ShadowContainer({
       if (!cancelled && instanceId) registerCleanup(registerPluginBeforeClose(instanceId, handler));
     };
 
+    let tabBinding: ReturnType<typeof bindTabPresentation> | undefined;
+    const registerTabPresentation: RegisterTabPresentation | undefined =
+      isDesktopHost() && instanceId && typeof visible === 'boolean'
+        ? (handler) => {
+            if (cancelled) return () => {};
+            tabBinding?.dispose();
+            const key = tabPresentationKey(pluginId, contributionId, currentContext.session?.id, instanceId);
+            const binding = bindTabPresentation(key, handler);
+            tabBinding = binding;
+            return binding.report;
+          }
+        : undefined;
+    const sampleTabAnchor: (() => Promise<TabAnchor>) | undefined = registerTabPresentation
+      ? async () => {
+          const rect = visibleTabRect(host, !cancelled && currentContext.app?.visible === true);
+          if (!rect) return { state: 'hidden' };
+          const result = await bridge.call('window-anchor.sample', JSON.stringify(rect));
+          return cancelled || !currentContext.app?.visible
+            ? { state: 'hidden' }
+            : (JSON.parse(result) as TabAnchor);
+        }
+      : undefined;
+
     const onHostContextChange = (handler: HostContextHandler) => {
       if (cancelled) return () => {};
       contextHandlers.add(handler);
@@ -326,12 +357,15 @@ function ShadowContainer({
       onHostContextChange,
       registerCleanup,
       registerBeforeClose,
+      registerTabPresentation,
+      sampleTabAnchor,
       () => cancelled,
     );
 
     return () => {
       cancelled = true;
       if (runtimeRef.current === runtime) runtimeRef.current = null;
+      tabBinding?.dispose();
       for (const cleanup of cleanups.reverse()) runCleanup(cleanup);
       contextHandlers.clear();
       bridge.dispose();
@@ -386,6 +420,8 @@ async function mountShadowContent(
   onHostContextChange: (handler: HostContextHandler) => () => void,
   registerCleanup: (cleanup: ShadowCleanup) => void,
   registerBeforeClose: (handler: ShadowBeforeClose) => void,
+  registerTabPresentation: RegisterTabPresentation | undefined,
+  sampleTabAnchor: (() => Promise<TabAnchor>) | undefined,
   isCancelled: () => boolean,
 ) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -449,6 +485,8 @@ async function mountShadowContent(
       'onHostContextChange',
       'registerCleanup',
       'registerBeforeClose',
+      'registerTabPresentation',
+      'sampleTabAnchor',
       `"use strict";\n${combined}`,
     );
     const returnedCleanup = runner.call(
@@ -459,6 +497,8 @@ async function mountShadowContent(
       onHostContextChange,
       registerCleanup,
       registerBeforeClose,
+      registerTabPresentation,
+      sampleTabAnchor,
     );
     if (typeof returnedCleanup === 'function') registerCleanup(returnedCleanup as ShadowCleanup);
   } catch (error) {

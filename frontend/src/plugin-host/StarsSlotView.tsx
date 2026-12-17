@@ -1,8 +1,12 @@
 import { useEffect, useId, useMemo, useRef } from 'react';
 import type { AutoSizeMode, InsertPosition, LayerKind, StarMount, StarAnchorElement } from 'stars-ui';
-import type { SandboxKind } from '@/api/tauri';
+import { api, type SandboxKind } from '@/api/tauri';
+import { isDesktopHost } from '@/api/host';
 import type { TiangongRuntime } from './tiangongStars';
 import type { HostMessageContext } from '@/components/pluginHostContext';
+import { bindTabPresentation, tabPresentationKey } from '@/components/tabPresentation';
+import { visibleTabRect } from '@/components/tabAnchor';
+import type { TabAnchor, TabPresentationHandler } from '../../../plugins/sdk/src/index';
 import { entryResourceResolver } from './tiangongBridgeAdapter';
 import { registerPluginBeforeClose } from './pluginBeforeClose';
 
@@ -134,6 +138,11 @@ export interface BuildStarsMountOptions {
   defaultAutoSize?: AutoSizeMode;
   sessionId?: string | null;
   title?: string;
+  registerTabPresentation?: (handler: TabPresentationHandler) => {
+    report: (presentation: 'docked' | 'window' | 'window-hidden') => void;
+    dispose: () => void;
+  };
+  sampleTabAnchor?: () => Promise<TabAnchor>;
 }
 
 /**
@@ -177,6 +186,8 @@ export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount 
           registerBeforeClose: options.instanceId
             ? (handler: () => void | Promise<void>) => registerPluginBeforeClose(options.instanceId!, handler)
             : undefined,
+          registerTabPresentation: options.registerTabPresentation,
+          sampleTabAnchor: options.sampleTabAnchor,
         }
       : {
           kind: 'iframe' as const,
@@ -256,6 +267,11 @@ export function StarsSlotView({
   const isInline = meta.inline ?? meta.autoSize === 'both';
   const effectiveAutoSize = meta.autoSize ?? (className ? 'both' : 'none');
   const isFullBleed = !isInline && effectiveAutoSize === 'none';
+  const desktopTabControls = isDesktopHost() && Boolean(instanceId) && typeof visible === 'boolean';
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
   const mountSpec = useMemo<StarMount>(
     () =>
@@ -270,8 +286,44 @@ export function StarsSlotView({
         fallbackAnchor: localAnchorName,
         defaultAutoSize: className ? 'both' : 'none',
         sessionId,
+        registerTabPresentation: desktopTabControls && instanceId
+          ? (handler) => bindTabPresentation(
+              tabPresentationKey(pluginId, contributionId, sessionIdRef.current, instanceId),
+              handler,
+            )
+          : undefined,
+        sampleTabAnchor: desktopTabControls && instanceId
+          ? async () => {
+              const host = anchorRef.current;
+              const rect = host ? visibleTabRect(host, visibleRef.current === true) : null;
+              if (!rect) return { state: 'hidden' };
+              const sid = sessionIdRef.current ?? undefined;
+              const result = await api.bridgeCall(
+                pluginId,
+                'window-anchor.sample',
+                JSON.stringify(rect),
+                sid,
+                instanceId,
+              );
+              return visibleRef.current === true
+                ? (JSON.parse(result) as TabAnchor)
+                : { state: 'hidden' };
+            }
+          : undefined,
       }),
-    [className, contributionId, html, instanceId, localAnchorName, meta, mountId, pluginId, sandbox, sessionId],
+    [
+      className,
+      contributionId,
+      desktopTabControls,
+      html,
+      instanceId,
+      localAnchorName,
+      meta,
+      mountId,
+      pluginId,
+      sandbox,
+      sessionId,
+    ],
   );
 
   // 只传递调用方已授予此 Slot 的上下文。不能从选择器推断消息或从全局 Store 补路径。

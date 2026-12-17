@@ -171,6 +171,15 @@ export type StarRenderSpec =
       resolveResource?: (path: string) => Promise<string>;
       /** 接入业务实例的保存钩子，视图销毁时仅注销。 */
       registerBeforeClose?: (handler: () => void | Promise<void>) => () => void;
+      /** 桌面端原生窗口型 Tab 注册弹出/收回回调，视图销毁或重复注册时自动释放。 */
+      registerTabPresentation?: (
+        handler: (presentation: 'docked' | 'window') => Promise<void>,
+      ) => {
+        report: (presentation: 'docked' | 'window' | 'window-hidden') => void;
+        dispose: () => void;
+      };
+      /** 采样当前挂载槽位对应的桌面原生窗口锚点几何。 */
+      sampleTabAnchor?: () => Promise<unknown>;
     }
   | {
       kind: 'element';

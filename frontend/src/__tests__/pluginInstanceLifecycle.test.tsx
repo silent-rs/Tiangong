@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppTabCommand } from '@/components/TabsContainer';
+import { bindTabPresentation, tabPresentationKey } from '@/components/tabPresentation';
 import type {
   PluginPopoutClosed,
   PluginPopoutDragHover,
@@ -178,6 +179,43 @@ describe('插件实例生命周期（TabsContainer）', () => {
     expect(mocks.api.pluginInstancesReconcile).toHaveBeenCalledWith('session-a', [
       { plugin_id: 'terminal', instance_id: 'tty-a' },
     ]);
+  });
+
+  it('顶部呈现操作只交给当前 Tab，切到其他 Tab 不沿用旧动作', async () => {
+    const secondEntry = { ...terminalEntry, instance_id: 'tty-b', title: '另一个终端' };
+    mocks.api.pluginInstancesList.mockResolvedValue([terminalEntry, secondEntry]);
+    useStore.setState({ activeSessionId: 'session-present' });
+    const first = vi.fn(async () => {});
+    const second = vi.fn(async () => {});
+    const bindingA = bindTabPresentation(tabPresentationKey('terminal', 'terminal', 'session-present', 'tty-a'), first);
+    const bindingB = bindTabPresentation(tabPresentationKey('terminal', 'terminal', 'session-present', 'tty-b'), second);
+    const wrongSession = vi.fn(async () => {});
+    const wrongPlugin = vi.fn(async () => {});
+    const unrelatedSession = bindTabPresentation(tabPresentationKey('terminal', 'terminal', 'other-session', 'tty-a'), wrongSession);
+    const unrelatedPlugin = bindTabPresentation(tabPresentationKey('another-plugin', 'terminal', 'session-present', 'tty-a'), wrongPlugin);
+    try {
+      await render();
+      const selectTab = (id: string) => container!.querySelector<HTMLButtonElement>(`[data-tab-id="${id}"] button`)!;
+      const pop = () => container!.querySelector<HTMLButtonElement>('[aria-label="弹出标签页"]')!;
+      await act(async () => selectTab('tty-a').click());
+      await act(async () => pop().click());
+      expect(first).toHaveBeenCalledWith('window');
+      expect(second).not.toHaveBeenCalled();
+      await act(async () => selectTab('tty-b').click());
+      await act(async () => pop().click());
+      expect(second).toHaveBeenCalledWith('window');
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(wrongSession).not.toHaveBeenCalled();
+      expect(wrongPlugin).not.toHaveBeenCalled();
+      expect(mocks.api.pluginInstanceClosed).not.toHaveBeenCalled();
+    } finally {
+      act(() => {
+        bindingA.dispose();
+        bindingB.dispose();
+        unrelatedSession.dispose();
+        unrelatedPlugin.dispose();
+      });
+    }
   });
 
   it('关闭资源标签：先 beforeClose，移除标签后发出 instanceClosed', async () => {

@@ -1,5 +1,18 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react';
 import { ExternalLink, PanelRightClose } from 'lucide-react';
+import type {
+  TabPresentation,
+  TabPresentationHandler,
+  TabPresentationStatus,
+} from '../../../plugins/sdk/src/index';
 import {
   api,
   type PluginPopoutDragHover,
@@ -9,6 +22,125 @@ import {
 } from '@/api/tauri';
 import { isDesktopHost } from '@/api/host';
 import { Button } from './ui/button';
+
+export interface RegisteredTabPresentationEntry {
+  handler: TabPresentationHandler;
+  presentation: TabPresentationStatus;
+}
+
+const registeredEntries = new Map<string, RegisteredTabPresentationEntry>();
+let registeredSnapshot: ReadonlyMap<string, RegisteredTabPresentationEntry> = new Map();
+const registeredListeners = new Set<() => void>();
+
+function notifyRegistered() {
+  registeredSnapshot = new Map(registeredEntries);
+  registeredListeners.forEach((listener) => listener());
+}
+
+function subscribeRegistered(listener: () => void) {
+  registeredListeners.add(listener);
+  return () => {
+    registeredListeners.delete(listener);
+  };
+}
+
+export function tabPresentationKey(
+  pluginId: string,
+  contributionId: string,
+  sessionId: string | null | undefined,
+  instanceId: string,
+) {
+  return JSON.stringify([pluginId, contributionId, sessionId || '__global__', instanceId]);
+}
+
+/** Owned by one mounted plugin tab. Late responses cannot change a replacement registration. */
+export function bindTabPresentation(key: string, handler: TabPresentationHandler) {
+  let entry: RegisteredTabPresentationEntry = { handler, presentation: 'docked' };
+  registeredEntries.set(key, entry);
+  notifyRegistered();
+  return {
+    report(presentation: TabPresentationStatus) {
+      if (registeredEntries.get(key) !== entry || entry.presentation === presentation) return;
+      entry = { handler, presentation };
+      registeredEntries.set(key, entry);
+      notifyRegistered();
+    },
+    dispose() {
+      if (registeredEntries.get(key) !== entry) return;
+      registeredEntries.delete(key);
+      notifyRegistered();
+    },
+  };
+}
+
+export function useRegisteredTabPresentations(): ReadonlyMap<string, RegisteredTabPresentationEntry> {
+  return useSyncExternalStore(subscribeRegistered, () => registeredSnapshot);
+}
+
+export function useRegisteredTabPresentation(
+  key: string | null,
+): RegisteredTabPresentationEntry | undefined {
+  return useSyncExternalStore(
+    subscribeRegistered,
+    () => (key ? registeredEntries.get(key) : undefined),
+  );
+}
+
+export function RegisteredTabPresentationButton({
+  presentationKey,
+}: {
+  presentationKey: string;
+}) {
+  const entry = useRegisteredTabPresentation(presentationKey);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  if (!entry) return null;
+  const popped = entry.presentation !== 'docked';
+  const label = popped ? '收回标签页' : '弹出标签页';
+  async function request(presentation: TabPresentation, action: string) {
+    if (!entry || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await entry.handler(presentation);
+    } catch (cause) {
+      setError(`${action}失败：${String(cause)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="h-7 w-7 p-0"
+        aria-label={label}
+        title={error || label}
+        disabled={busy}
+        onClick={() => void request(popped ? 'docked' : 'window', label)}
+      >
+        {popped ? <PanelRightClose className="h-3.5 w-3.5" /> : <ExternalLink className="h-3.5 w-3.5" />}
+      </Button>
+      {entry.presentation === 'window-hidden' && (
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-7 w-7 p-0"
+          aria-label="显示独立窗口"
+          title="显示独立窗口"
+          disabled={busy}
+          onClick={() => void request('window', '显示独立窗口')}
+        >
+          <ExternalLink className="h-3.5 w-3.5" />
+        </Button>
+      )}
+      {error && <span className="sr-only" role="alert">{error}</span>}
+    </>
+  );
+}
 
 export function useTabPopouts(
   sessionId: string,

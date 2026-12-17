@@ -7,7 +7,7 @@ const _require = eval('require') as NodeRequire;
 const { readFileSync } = _require('fs') as typeof import('fs');
 const { resolve } = _require('path') as typeof import('path');
 
-const BRIDGE_PATH = resolve(__dirname, '../../../src-tauri/src/webview_host/js/bridge.js');
+const BRIDGE_PATH = resolve(__dirname, '../../../plugins/tiangong-plugin-browser/sidecar/src/page-bridge.js');
 
 function loadBridge() {
   const code = readFileSync(BRIDGE_PATH, 'utf-8');
@@ -147,6 +147,60 @@ describe('locateElement', () => {
   it('空输入返回 null', () => {
     expect(getBridge().locateElement('')).toBeNull();
     expect(getBridge().locateElement('  ')).toBeNull();
+  });
+});
+
+describe('browser sidecar page bridge', () => {
+  beforeEach(() => {
+    const fixture = resolve(__dirname, '../../../plugins/tiangong-plugin-browser/sidecar/src/preview-fixture.html');
+    setupDOM(readFileSync(fixture, 'utf-8'));
+  });
+
+  it('returns serializable locator metadata and retains candidates on ambiguity', () => {
+    const bridge = getBridge();
+    const found = JSON.parse(JSON.stringify(bridge.locateElementInfo('#demo-action')));
+    expect(found).toMatchObject({ ok: true, selector: '#demo-action', candidates: [] });
+    expect(found).not.toHaveProperty('element');
+    expect(bridge.locateElement('#demo-action')).toBe(document.getElementById('demo-action'));
+    const other = document.createElement('button');
+    other.id = 'other-action';
+    document.querySelector('form')!.append(other);
+    const ambiguous = bridge.locateElementInfo('form button');
+    expect(ambiguous).toMatchObject({ ok: false, ambiguous: true });
+    expect(ambiguous.candidates.map((candidate: { selector: string }) => candidate.selector))
+      .toEqual(['#demo-action', '#other-action']);
+  });
+
+  it('fills a supported UI component without treating its container as a text field', () => {
+    document.querySelector('form')!.insertAdjacentHTML('beforeend', `
+      <div id="demo-date" class="ant-picker"><input aria-label="Date"></div>
+    `);
+    const input = document.querySelector<HTMLInputElement>('#demo-date input')!;
+    const events: string[] = [];
+    // The shared setup stubs Element.dispatchEvent for MouseEvent-based legacy tests.
+    input.dispatchEvent = EventTarget.prototype.dispatchEvent;
+    input.addEventListener('input', () => events.push(input.value));
+    expect(getBridge().fillToolField('#demo-date', '2026-12-01', 'auto'))
+      .toMatchObject({ ok: true, strategy: 'antd-datepicker' });
+    expect(input.value).toBe('2026-12-01');
+    expect(events).toEqual(['2026-12-01']);
+  });
+
+  it('extracts text and form metadata and reflects filling and clicking in the same DOM', () => {
+    const bridge = getBridge();
+    const name = document.getElementById('demo-name') as HTMLInputElement;
+    const button = document.getElementById('demo-action')!;
+    const outcome = document.getElementById('demo-result')!;
+    button.addEventListener('click', () => { outcome.textContent = `clicked: ${name.value}`; });
+    expect(bridge.getFullText(1000).text).toContain('preview marker');
+    expect(bridge.pageText(0, 100, 'PREVIEW MARKER')).toMatchObject({ match_count: 1 });
+    expect(bridge.pageText(0, 8, '')).toMatchObject({ offset: 0, end: 8, has_more: true });
+    expect(bridge.queryDom('#demo-action', 1)).toMatchObject({ returned: 1, elements: [{ selector: '#demo-action' }] });
+    expect(bridge.extractForms().forms[0].fields[0]).toMatchObject({ id: 'demo-name', label: 'Test name' });
+    expect(bridge.fillToolField('#demo-name', 'tool suite', 'paste'))
+      .toMatchObject({ ok: true, strategy: 'direct-assign', currentValue: 'tool suite' });
+    expect(bridge.clickElement('#demo-action')).toMatchObject({ ok: true });
+    expect(outcome.textContent).toBe('clicked: tool suite');
   });
 });
 
