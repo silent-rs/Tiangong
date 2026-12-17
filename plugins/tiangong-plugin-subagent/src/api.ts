@@ -1,10 +1,14 @@
-// sidecar 通信封装：bridge.call("sidecar.<op>") + subagent.event 通知订阅。
+// sidecar 通信封装：bridge.call("sidecar.<op>") + subagent.event 通知订阅 + 宿主通知。
 import { createTiangongBridge, type HostBridge } from '@tiangong/plugin-sdk';
 
-let bridgePromise: Promise<HostBridge> | null = null;
+export interface StarsHostBridge extends HostBridge {
+  execute?: (commandId: string, args?: unknown) => Promise<unknown>;
+}
 
-export function getBridge(): Promise<HostBridge> {
-  bridgePromise ??= createTiangongBridge();
+let bridgePromise: Promise<StarsHostBridge> | null = null;
+
+export function getBridge(): Promise<StarsHostBridge> {
+  bridgePromise ??= createTiangongBridge() as Promise<StarsHostBridge>;
   return bridgePromise;
 }
 
@@ -14,11 +18,26 @@ export async function sidecarCall<T = Record<string, unknown>>(
 ): Promise<T> {
   const bridge = await getBridge();
   const raw = await bridge.call(`sidecar.${operation}`, JSON.stringify(payload ?? {}));
-  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const parsed = (raw ? JSON.parse(raw) : {}) as Record<string, unknown>;
   if (parsed.ok === false) {
     throw new Error(String(parsed.summary ?? '操作失败'));
   }
   return parsed as T;
+}
+
+export async function notifyHost(
+  type: 'info' | 'success' | 'warning' | 'error',
+  title: string,
+  message?: string,
+): Promise<void> {
+  try {
+    const bridge = await getBridge();
+    if (typeof bridge.execute !== 'function') return;
+    const args = message ? { type, title, message } : { type, title };
+    await bridge.execute('host.notify', args);
+  } catch {
+    // 宿主不支持或已卸载时静默忽略
+  }
 }
 
 export interface SubagentNotification {

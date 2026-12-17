@@ -11379,7 +11379,7 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-subagent-protocol"
-version = "0.2.46"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -11387,7 +11387,7 @@ dependencies = [
 
 [[package]]
 name = "tiangong-plugin-subagent-sidecar"
-version = "0.2.46"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
