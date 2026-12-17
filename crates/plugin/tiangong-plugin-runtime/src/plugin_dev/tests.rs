@@ -3,6 +3,64 @@ use crate::test_support;
 use serde_json::json;
 use std::sync::Arc;
 
+#[test]
+#[serial_test::serial]
+fn inbox_preserves_verified_signatures_and_requires_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    tiangong_config::registry::init_from_dir(&config);
+    let source = crate::storage_layout::StorageLayout::new(root.path()).inbox_plugin("inbox-test");
+    std::fs::create_dir_all(source.join("app")).unwrap();
+    std::fs::write(source.join("app/index.html"), "<p>fixture</p>").unwrap();
+    std::fs::write(
+        source.join("plugin.json"),
+        r#"{"schema_version":2,"id":"inbox-test","version":"0.1.0","permissions":[],"ui":{"contributions":[{"slot":"extension.tab","id":"app","entry":"app/index.html"}]}}"#,
+    )
+    .unwrap();
+    test_support::write_content_manifest(&source);
+    let staged = crate::artifacts::stage_local_plugin(root.path(), &source).unwrap();
+    let dir = staged.path();
+    let manifest = PluginManifest::load(&dir.join("plugin.json")).unwrap();
+    assert_eq!(inbox_publisher(dir, &manifest).unwrap(), None);
+    sign_staged_with_user_key(root.path(), &source, &manifest).unwrap();
+    let signature = source.join(crate::signature::SIGNATURE_FILE);
+    let original = std::fs::read(&signature).unwrap();
+    let destination = root.path().join("plugins/inbox-test");
+    assert!(import_confirmed_inbox(root.path(), "inbox-test", |_| bail!("拒绝安装")).is_err());
+    assert!(!destination.exists());
+    std::fs::write(source.join("app/index.html"), "<p>changed</p>").unwrap();
+    assert!(
+        import_confirmed_inbox(root.path(), "inbox-test", |_| panic!(
+            "签名不符不能请求确认"
+        ))
+        .is_err()
+    );
+    std::fs::write(source.join("app/index.html"), "<p>fixture</p>").unwrap();
+    std::fs::remove_file(&signature).unwrap();
+    assert!(
+        import_confirmed_inbox(root.path(), "inbox-test", |_| panic!(
+            "签名缺失不能请求确认"
+        ))
+        .is_err()
+    );
+    assert!(!destination.exists());
+    std::fs::write(&signature, &original).unwrap();
+    let result = import_confirmed_inbox(root.path(), "inbox-test", |summary| {
+        assert_eq!(
+            summary.publisher.as_deref(),
+            Some(crate::trust::LOCAL_PUBLISHER)
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(result.plugin_id, "inbox-test");
+    assert_eq!(
+        std::fs::read(destination.join(crate::signature::SIGNATURE_FILE)).unwrap(),
+        original
+    );
+}
+
 /// 当前环境无法应用原生沙箱时的跳过原因（None 表示可用）。
 ///
 /// 天工终端/受限 CI 等外层 Seatbelt 环境内跑测试时，Launcher 无法

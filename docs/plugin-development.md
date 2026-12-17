@@ -62,6 +62,31 @@ cargo run -p xtask -- build-plugin <id>
 - 桥接调用（storage / plugin.*）与主题跟随正常；
 - 修改代码后重新 `yarn package`，对已装插件热加载或重新导入新版本。
 
+#### 本地测试包准备脚本
+
+从仓库根运行，明确指定插件项目目录和已有的天工根。这是开发者在自己的 shell 中使用的工具：
+需要签名私钥和该根目录的写权限，不经过宿主的原生确认框。
+
+```sh
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> [--key <签名私钥文件>]
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> --package <已有官方签名包目录>
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> --reuse
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> --status
+```
+
+默认调用项目的 `yarn package --output <临时目录>`；签名私钥取 `--key`，否则取
+`TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PATH`（密码经 `TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD`）。
+请只对信任的本地项目使用。打包脚本不支持 `--output` 时，请先按项目说明打包，再用 `--package` 指定产物。
+`--reuse` 安装收件箱 `plugins/.inbox/<插件 ID>` 中的已有包，不重新构建，也不比较最新源码。
+
+脚本仅接受官方签名包：包先复制到 `plugins/.transactions/` 下的暂存副本，`xtask verify-official-release`
+官方公钥验签与全部制品哈希校验通过后，才原子改名到 `<天工根>/plugins/<插件 ID>`；验签不过不落盘。
+已存在同 ID 插件时按宿主升级协议替换：旧目录整体移入 `plugins/.rollback/<插件 ID>`，`runtime`、
+`logs`、`data` 与停用标记由新版本接管，`.verifications` 记录随之失效（宿主启动后补验证 sidecar 能力）；
+新版本不得低于已安装版本，卸载后只剩 `data/` 的目录按全新安装接管，其他异常残留拒绝处理；任一步失败
+恢复原目录。安装不是热加载：正在使用该根目录的天工实例需重启才会加载新版本。`--status` 只读复核正式
+目录中的版本、启用状态、签名与制品哈希，未就绪时返回非零。
+
 ### 5. 分发（后续）
 
 CI 打包（GitHub Actions）与 OSS 目录发布属后续发布流程，开发期不涉及；
