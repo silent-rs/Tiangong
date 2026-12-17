@@ -64,6 +64,9 @@ const LEASE: Duration = Duration::from_millis(1800);
 const TICK: Duration = Duration::from_millis(100);
 const TRACKING_TICK: Duration = Duration::from_millis(16);
 const DRAG_TRACKING_TICK: Duration = Duration::from_millis(8);
+/// 隐藏宽限：应用激活切换与锚点采样的瞬时失败都会让前后台判定闪一下，
+/// 一帧误判就 `orderOut` 再 `orderFront` 正是用户看到的屏闪，因此隐藏统一延后。
+const HIDE_GRACE: Duration = Duration::from_millis(180);
 
 fn tracking_interval(native_follow: bool, left_button_down: impl FnOnce() -> bool) -> Duration {
     if !native_follow {
@@ -161,6 +164,7 @@ fn tracking_foreground(host_pid: u32) -> bool {
         .and_then(|app| u32::try_from(app.processIdentifier()).ok())
         .is_some_and(|pid| pid == host_pid || pid == std::process::id())
 }
+
 fn tracking_placement(
     expired: bool,
     foreground: bool,
@@ -187,11 +191,29 @@ struct TrackedAnchor {
     rect: NSRect,
     host_frame: Option<NSRect>,
 }
+/// 隐藏宽限期：返回 true 表示现在还不能隐藏，到点后需要再检查一次。
+///
+/// 激活切换、锚点采样瞬时失败、窗口服务器读数整点量化都会让单帧得到 Hidden；
+/// 立刻 `orderOut` 再 `orderFront` 正是屏闪。只有持续超过 `HIDE_GRACE` 才真正隐藏。
+fn suppress_hide(pending: &mut bool, until: &mut Option<Instant>, now: Instant) -> bool {
+    if !*pending {
+        *pending = true;
+        *until = Some(now + HIDE_GRACE);
+        return true;
+    }
+    now < until.unwrap_or(now)
+}
+
 impl TrackedAnchor {
-    fn placement(self, host_pid: u32, reorder: bool) -> Option<Placement> {
+    fn placement(self, host_pid: u32, browser_window: isize) -> Option<Placement> {
+        let frame = self.frame(|number| window_tracking::host_frame(number, host_pid))?;
+        // 点击宿主本体时 macOS 会激活宿主应用，把它的窗口抬到本进程窗口之上，
+        // 浏览器于是被盖住再抬回——就是用户看到的屏闪。因此每帧都校验叠放，
+        // 但只有真的被破坏时才 orderWindow，避免出栈入栈带来的持续闪烁。
+        let reorder = !window_tracking::immediately_above(browser_window, self.number);
         Some(Placement::Tracked {
             number: self.number,
-            frame: self.frame(|number| window_tracking::host_frame(number, host_pid))?,
+            frame,
             reorder,
         })
     }
@@ -225,8 +247,11 @@ impl TrackedAnchor {
             return Some(self.rect);
         };
         let current = sample(self.number)?;
-        // After a resize, the host still supplies the authoritative layout.
-        Some(window_tracking::translate(self.rect, sampled, current).unwrap_or(self.rect))
+        // 宿主缩放期间旧布局不再适用，但也不能跳回陈旧的绝对矩形：继续按平移
+        // 跟随，等新锚点到达再对齐尺寸。
+        Some(window_tracking::translate_unchecked(
+            self.rect, sampled, current,
+        ))
     }
 }
 #[derive(Clone, Copy)]
@@ -246,6 +271,10 @@ struct Tab {
     toolbar_height: f64,
     theme: Option<Theme>,
     anchor: Option<AnchorLease>,
+    /// 已决定隐藏，但仍在宽限期内保持现状。
+    pending_hide: bool,
+    /// 宽限期结束时刻；到点仍未恢复可见才真正隐藏。
+    hide_after: Option<Instant>,
     floating_frame: NSRect,
     floating_style: NSWindowStyleMask,
     url: String,
@@ -332,6 +361,8 @@ impl Tab {
             toolbar_height: DEFAULT_TOOLBAR_HEIGHT,
             theme: None,
             anchor: None,
+            pending_hide: false,
+            hide_after: None,
             floating_frame,
             floating_style,
             url: "about:blank".into(),
@@ -381,6 +412,30 @@ impl Tab {
         Ok(())
     }
 
+    /// 呈现目标位置。隐藏统一走宽限期：激活切换、锚点采样瞬时失败和窗口
+    /// 服务器读数整点量化都会短暂得到 Hidden，立刻 `orderOut` 再 `orderFront`
+    /// 就是用户看到的屏闪。
+    fn apply(&mut self, placement: Placement) {
+        if matches!(placement, Placement::Hidden) {
+            if self.mode == Mode::Hidden {
+                self.pending_hide = false;
+                self.hide_after = None;
+                return;
+            }
+            if suppress_hide(&mut self.pending_hide, &mut self.hide_after, Instant::now()) {
+                return;
+            }
+        }
+        self.pending_hide = false;
+        self.hide_after = None;
+        self.present(placement);
+    }
+
+    /// 宽限期内仍需一次唤醒，否则窗口会一直停在“已决定隐藏”却不上不下。
+    fn hide_deadline(&self) -> Option<Instant> {
+        self.hide_after.filter(|_| self.pending_hide)
+    }
+
     fn present(&mut self, placement: Placement) {
         let mode = placement.mode();
         let previous = self.mode;
@@ -412,23 +467,30 @@ impl Tab {
                 reorder,
             } => {
                 let native = self.native();
-                if previous != mode {
+                let entered = previous != mode;
+                if entered {
                     native.setStyleMask(NSWindowStyleMask::Borderless);
                     native.setHasShadow(false);
                 }
                 let current = native.frame();
-                let resized = current.size != frame.size;
-                if resized {
-                    native.setFrame_display(frame, true);
-                } else if current.origin != frame.origin {
-                    native.setFrameOrigin(frame.origin);
-                }
-                if resized || previous != mode {
-                    self.rects();
-                }
-                // Normal window level, never orderFrontRegardless/always-on-top.
-                if reorder || previous != mode {
+                let resized = !same_size(current.size, frame.size);
+                if previous == Mode::Hidden {
+                    // 隐藏态定帧不会上屏，先落到目标位置再抬起，省掉旧位置的一帧。
+                    move_tracked(native, frame, resized);
+                    if resized || entered {
+                        self.rects();
+                    }
                     native.orderWindow_relativeTo(NSWindowOrderingMode::Above, number);
+                } else {
+                    // 先插进宿主上方的层级再挪位置。顺序反过来时新位置的首帧
+                    // 会画在旧层级上，被宿主内容盖住再抬起，就是拖动时的闪烁。
+                    if reorder || entered {
+                        native.orderWindow_relativeTo(NSWindowOrderingMode::Above, number);
+                    }
+                    move_tracked(native, frame, resized);
+                    if resized || entered {
+                        self.rects();
+                    }
                 }
             }
         }
@@ -438,20 +500,21 @@ impl Tab {
     }
 
     fn set_presentation(&mut self, presentation: Presentation, host_pid: u32) -> Result<()> {
+        let browser = self.native().windowNumber();
         match presentation {
             Presentation::Window => {
                 self.follow = false;
-                self.present(Placement::Floating { focus: true });
+                self.apply(Placement::Floating { focus: true });
             }
             Presentation::Docked => {
                 let placement = self
                     .anchor
                     .filter(|lease| lease.until > Instant::now() && tracking_foreground(host_pid))
                     .and_then(|lease| lease.target)
-                    .and_then(|target| target.placement(host_pid, true))
+                    .and_then(|target| target.placement(host_pid, browser))
                     .context("当前拓展区不能停靠，请回到可见的普通天工窗口后重试")?;
                 self.follow = true;
-                self.present(placement);
+                self.apply(placement);
             }
         }
         self.toolbar();
@@ -463,7 +526,7 @@ impl Tab {
             Anchor::Hidden => {
                 self.anchor = None;
                 if self.follow {
-                    self.present(Placement::Hidden);
+                    self.apply(Placement::Hidden);
                 }
             }
             Anchor::Unavailable => {
@@ -472,7 +535,7 @@ impl Tab {
                     until: Instant::now() + LEASE,
                 });
                 if self.follow {
-                    self.refresh_tracking(host_pid, true);
+                    self.refresh_tracking(host_pid);
                 }
             }
             Anchor::Tracked {
@@ -494,7 +557,8 @@ impl Tab {
                     until: Instant::now() + LEASE,
                 });
                 if self.follow {
-                    self.refresh_tracking(host_pid, true);
+                    // 插件每 400ms 会重发同一份布局；叠放由逐帧刷新负责，这里只对齐位置。
+                    self.refresh_tracking(host_pid);
                 }
             }
         }
@@ -509,7 +573,9 @@ impl Tab {
                 .and_then(|lease| lease.target)
                 .is_some_and(|target| target.host_frame.is_some())
     }
-    fn refresh_tracking(&mut self, host_pid: u32, reorder: bool) {
+    /// `refresh_tracking` 每帧都校验窗口叠放：宿主被点击后 macOS 会把它抬到
+    /// 本进程窗口之上，必须立即把浏览器重新插回宿主正上方，否则会被遮住再露出。
+    fn refresh_tracking(&mut self, host_pid: u32) {
         if !self.follow {
             return;
         }
@@ -521,16 +587,79 @@ impl Tab {
         if expired {
             self.anchor = None;
         }
+        let browser = self.native().windowNumber();
         let placement = tracking_placement(
             expired,
             front,
             self.mode == Mode::Tracked,
             lease.target,
-            |target| target.placement(host_pid, reorder),
-            |target| target.background_placement(host_pid, self.native().windowNumber()),
+            |target| target.placement(host_pid, browser),
+            |target| target.background_placement(host_pid, browser),
         );
-        self.present(placement);
+        self.apply(placement);
     }
+}
+
+/// 拖动期间的显示时钟。AppKit 在移动事件的跟踪循环里独占主线程，Tao 的
+/// 事件循环这段时间收不到唤醒；而 display link 回调由窗口服务器直接投递到
+/// 主运行循环，因此它才是拖动中唯一稳定的帧来源，不能每帧重建或丢弃。
+struct DragClock {
+    window: Option<WindowId>,
+    clock: Option<DisplayClock>,
+}
+
+impl DragClock {
+    fn tick(&self, window: Option<WindowId>, dragging: bool, now: Instant) -> FrameTick {
+        if !dragging || self.window != window {
+            return FrameTick::default();
+        }
+        match &self.clock {
+            Some(clock) => clock.take(now),
+            // 节流重试：系统不支持 display link 时不能每帧都建一次。
+            None => FrameTick {
+                retry: true,
+                ..FrameTick::default()
+            },
+        }
+    }
+
+    /// 复用同一窗口的 display link，只在窗口开始原生跟随时创建一次，
+    /// 这样拖动的第一帧就有帧信号；窗口换人或停止跟随时释放。
+    fn retain(&mut self, tab: &mut Tab) {
+        let id = tab.window.id();
+        if self.window != Some(id) {
+            self.clock = None;
+            self.window = Some(id);
+        }
+        if self.clock.is_none() {
+            self.clock = DisplayClock::new(tab.native());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.clock = None;
+        self.window = None;
+    }
+}
+
+fn move_tracked(native: &NSWindow, frame: NSRect, resized: bool) {
+    if resized {
+        // 不要 display:YES：强制同步显示会让 WKWebView 内容来不及重绘而闪白，
+        // 让 AppKit 按正常节拍重绘即可。
+        native.setFrame_display(frame, false);
+    } else if !same_origin(native.frame().origin, frame.origin) {
+        native.setFrameOrigin(frame.origin);
+    }
+}
+
+/// AppKit 会把坐标换算成二进制小数，`600.0` 与 `600.0000000000001` 直接比较会
+/// 判定为“尺寸变了”，于是每帧都强制重绘，表现为持续闪烁。统一用半像素容差。
+fn same_size(a: NSSize, b: NSSize) -> bool {
+    (a.width - b.width).abs() < 0.5 && (a.height - b.height).abs() < 0.5
+}
+
+fn same_origin(a: NSPoint, b: NSPoint) -> bool {
+    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
 }
 
 fn bounds(y: f64, width: f64, height: f64) -> Rect {
@@ -867,20 +996,22 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         proxy: event_loop.create_proxy(),
     };
     let mut next = Instant::now() + TICK;
-    let mut next_order = next;
-    let mut display_clock: Option<(WindowId, Option<DisplayClock>)> = None;
+    let mut drag = DragClock {
+        window: None,
+        clock: None,
+    };
     event_loop.run(move |event, target, flow| {
         *flow = ControlFlow::WaitUntil(next);
         #[cfg(feature = "dev-preview")]
         if let Some(preview) = options.preview.as_ref()
             && preview.handle(&event, target, &mut state, flow)
         {
-            display_clock = None;
+            drag.clock = None;
             return;
         }
         match event {
             Event::UserEvent(Message::Stop(code)) => {
-                display_clock = None;
+                drag.clock = None;
                 state.tabs.clear();
                 *flow = ControlFlow::ExitWithCode(code);
             }
@@ -946,46 +1077,50 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
             }
             Event::MainEventsCleared => {
                 let now = Instant::now();
-                let native_tab = state.tabs.values().find(|tab| tab.tracks_native_position());
+                let follow_window = state
+                    .tabs
+                    .values()
+                    .find(|tab| tab.tracks_native_position())
+                    .map(|tab| tab.window.id());
                 // Read only the current left-button bit; no global event monitor.
-                let dragging = native_tab.is_some() && NSEvent::pressedMouseButtons() & 1 != 0;
-                if let Some(tab) = native_tab.filter(|_| dragging) {
-                    let id = tab.window.id();
-                    if display_clock.as_ref().map(|(id, _)| *id) != Some(id) {
-                        display_clock = Some((id, DisplayClock::new(tab.native())));
-                    }
-                } else {
-                    display_clock = None;
-                }
-                let tick = display_clock
-                    .as_ref()
-                    .and_then(|(_, clock)| clock.as_ref())
-                    .map_or_else(FrameTick::default, |clock| clock.take(now));
+                let dragging = follow_window.is_some() && NSEvent::pressedMouseButtons() & 1 != 0;
+                let tick = drag.tick(follow_window, dragging, now);
                 let refresh = tick.ready || now >= next;
                 if refresh {
-                    let reorder = now >= next_order;
-                    if reorder {
-                        next_order = now + TICK;
-                    }
                     for tab in state.tabs.values_mut() {
-                        tab.refresh_tracking(host_pid, reorder);
+                        tab.refresh_tracking(host_pid);
                     }
+                }
+                match follow_window {
+                    Some(id) => {
+                        if let Some(tab) = state.tabs.values_mut().find(|tab| tab.window.id() == id)
+                        {
+                            drag.retain(tab);
+                        }
+                    }
+                    None => drag.reset(),
                 }
                 let native_follow = state.tabs.values().any(Tab::tracks_native_position);
-                if !native_follow {
-                    display_clock = None;
-                }
-                if let Some(deadline) = tick.deadline.filter(|_| native_follow) {
-                    // A live display link drives movement, not a second independent timer.
-                    // Keep a deadline so an off-screen or stalled link cannot strand a lease.
-                    next = deadline;
-                } else {
-                    let wake = now + tracking_interval(native_follow, || dragging);
-                    next = if refresh { wake } else { next.min(wake) };
+                let wake = now
+                    + if tick.retry {
+                        TRACKING_TICK
+                    } else {
+                        tracking_interval(native_follow, || dragging)
+                    };
+                // 显示帧信号只用来提前唤醒；自身仍保留兜底节拍，避免帧信号缺失时
+                // 拖动跟不上（此前只依赖 deadline，信号一断就退回 100ms）。
+                next = match tick.deadline {
+                    Some(deadline) => deadline.min(wake),
+                    None if refresh => wake,
+                    None => next.min(wake),
+                };
+                // 宽限期内的待隐藏窗口必须再唤醒一次，否则它会一直停在不上不下的状态。
+                if let Some(deadline) = state.tabs.values().filter_map(Tab::hide_deadline).min() {
+                    next = next.min(deadline);
                 }
                 *flow = ControlFlow::WaitUntil(next);
             }
-            Event::LoopDestroyed => display_clock = None,
+            Event::LoopDestroyed => drag.reset(),
             _ => {}
         }
     });
@@ -1089,7 +1224,7 @@ mod tests {
                     assert_eq!(id, 42);
                     Some(moved)
                 },
-                |id| id == 42
+                |id| id == 42,
             ),
             Some(NSRect::new(NSPoint::new(-50.0, 130.0), anchor.rect.size))
         );
@@ -1180,9 +1315,70 @@ mod tests {
             }),
             Some(NSRect::new(NSPoint::new(140.0, 130.0), rect.size))
         );
+        // 宿主缩放期间没有新布局，仍按平移跟随，不再跳回旧的绝对位置。
         let resized = NSRect::new(moved.origin, NSSize::new(900.0, 500.0));
-        assert_eq!(anchor.frame(|_| Some(resized)), Some(rect));
+        assert_eq!(
+            anchor.frame(|_| Some(resized)),
+            Some(NSRect::new(NSPoint::new(140.0, 130.0), rect.size))
+        );
         assert_eq!(anchor.frame(|_| None), None);
+    }
+
+    #[test]
+    fn binary_fraction_noise_is_not_a_resize() {
+        // AppKit 坐标换算会留下浮点噪声；把它当成 resize 会导致每帧强制重绘而闪烁。
+        let exact = NSSize::new(600.0, 640.0);
+        assert!(same_size(
+            exact,
+            NSSize::new(600.0000000000001, 639.9999999999999)
+        ));
+        assert!(same_size(exact, NSSize::new(600.4, 640.4)));
+        assert!(!same_size(exact, NSSize::new(600.6, 640.0)));
+        assert!(!same_size(exact, NSSize::new(600.0, 639.4)));
+        let origin = NSPoint::new(140.0, 130.0);
+        assert!(same_origin(
+            origin,
+            NSPoint::new(140.0000000000001, 129.9999999999999)
+        ));
+        assert!(same_origin(origin, NSPoint::new(140.4, 130.4)));
+        assert!(!same_origin(origin, NSPoint::new(141.0, 130.0)));
+    }
+
+    #[test]
+    fn dragging_without_a_display_link_falls_back_to_throttled_retries() {
+        let drag = DragClock {
+            window: None,
+            clock: None,
+        };
+        let now = Instant::now();
+        // 未拖动时既不刷新也不重试。
+        let idle = drag.tick(None, false, now);
+        assert!(!idle.ready && !idle.retry && idle.deadline.is_none());
+        // 拖动中且没有 display link：交给节流重试，避免每帧新建。
+        let fallback = drag.tick(None, true, now);
+        assert!(!fallback.ready && fallback.retry && fallback.deadline.is_none());
+    }
+
+    #[test]
+    fn a_single_hidden_frame_never_blinks_the_docked_window() {
+        let start = Instant::now();
+        let mut pending = false;
+        let mut until = None;
+        // 第一帧要求隐藏：先保留，并给出到点唤醒时间。
+        assert!(suppress_hide(&mut pending, &mut until, start));
+        assert_eq!(until, Some(start + HIDE_GRACE));
+        assert!(suppress_hide(
+            &mut pending,
+            &mut until,
+            start + HIDE_GRACE / 2
+        ));
+        // 持续超过宽限期才真正隐藏。
+        assert!(!suppress_hide(&mut pending, &mut until, start + HIDE_GRACE));
+        // 误判恢复后必须重置，否则下一次真实隐藏会被立刻执行。
+        pending = false;
+        until = None;
+        assert!(suppress_hide(&mut pending, &mut until, start));
+        assert_eq!(until, Some(start + HIDE_GRACE));
     }
 
     #[test]

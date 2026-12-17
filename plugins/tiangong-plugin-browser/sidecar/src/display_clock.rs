@@ -1,4 +1,8 @@
 //! Main-thread display timing for one docked browser window.
+//!
+//! AppKit 在移动/缩放事件的跟踪循环里独占主线程，Tao 事件循环无法在拖动中
+//! 按时唤醒；display link 回调由窗口服务器直接投递到主运行循环，是拖动期间
+//! 唯一稳定的逐帧信号。回调只记录显示时间戳，布局在 `MainEventsCleared` 统一完成。
 use std::{
     cell::Cell,
     time::{Duration, Instant},
@@ -9,31 +13,34 @@ use objc2::{
 };
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
-use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink};
 
+/// 超过这个时长仍未收到回调，说明帧信号已失效，改用定时器兜底。
 const FRAME_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct FrameSignal {
-    latest: Option<Instant>,
+    /// 最近一次回调携带的显示时间戳（秒）；0 表示还没收到过。
+    latest: f64,
     pending: bool,
 }
 
 impl FrameSignal {
-    fn record(&mut self, now: Instant) {
-        self.latest = Some(now);
+    fn record(&mut self, timestamp: f64) {
+        self.latest = timestamp;
         self.pending = true;
     }
 
-    fn take(&mut self, now: Instant) -> FrameTick {
+    fn take(&mut self, now: Instant, now_timestamp: f64) -> FrameTick {
         let pending = std::mem::take(&mut self.pending);
-        let deadline = self
-            .latest
-            .map(|last| last + FRAME_TIMEOUT)
-            .filter(|deadline| now < *deadline);
+        // 用回调自带的显示时间戳判断新鲜度，避免积压的旧回调触发多余的布局。
+        let age = now_timestamp - self.latest;
+        let fresh =
+            pending && self.latest > 0.0 && (0.0..=FRAME_TIMEOUT.as_secs_f64()).contains(&age);
         FrameTick {
-            ready: pending && deadline.is_some(),
-            deadline,
+            ready: fresh,
+            deadline: fresh.then(|| now + FRAME_TIMEOUT),
+            retry: false,
         }
     }
 }
@@ -42,6 +49,8 @@ impl FrameSignal {
 pub(super) struct FrameTick {
     pub ready: bool,
     pub deadline: Option<Instant>,
+    /// 拖动中但没有可用的 display link：调用方需要节流重试，不能每帧新建。
+    pub retry: bool,
 }
 
 define_class!(
@@ -54,11 +63,11 @@ define_class!(
 
     impl DisplayTarget {
         #[unsafe(method(tiangongDisplayFrame:))]
-        fn on_frame(&self, _link: &CADisplayLink) {
+        fn on_frame(&self, link: &CADisplayLink) {
             // Do not mutate Tao state here. The run-loop observer consumes the most recent
             // signal before waiting, without a queued event or a second dispatch hop.
             let mut signal = self.ivars().take();
-            signal.record(Instant::now());
+            signal.record(link.timestamp());
             self.ivars().set(signal);
         }
     }
@@ -91,7 +100,7 @@ impl DisplayClock {
 
     pub fn take(&self, now: Instant) -> FrameTick {
         let mut signal = self.target.ivars().take();
-        let tick = signal.take(now);
+        let tick = signal.take(now, CACurrentMediaTime());
         self.target.ivars().set(signal);
         tick
     }
@@ -107,30 +116,43 @@ impl Drop for DisplayClock {
 mod tests {
     use super::*;
 
+    const T0: f64 = 1000.0;
+
     #[test]
-    fn frame_signals_coalesce_and_watchdog_uses_the_newest_callback() {
+    fn frame_signals_coalesce_and_stale_callbacks_do_not_trigger_layout() {
         let mut signal = FrameSignal::default();
         let start = Instant::now();
-        assert!(signal.take(start).deadline.is_none());
-        signal.record(start);
-        let latest = start + Duration::from_millis(8);
-        signal.record(latest);
-        let tick = signal.take(latest);
+        assert!(!signal.take(start, T0).ready);
+        // 只有最新一次回调生效。
+        signal.record(T0);
+        signal.record(T0 + 0.008);
+        let tick = signal.take(start + Duration::from_millis(8), T0 + 0.008);
         assert!(tick.ready);
-        assert_eq!(tick.deadline, Some(latest + FRAME_TIMEOUT));
-        assert!(!signal.take(latest).ready);
-        assert!(signal.take(latest + FRAME_TIMEOUT).deadline.is_none());
-        signal.record(latest + FRAME_TIMEOUT);
-        assert!(signal.take(latest + FRAME_TIMEOUT).ready);
+        assert_eq!(
+            tick.deadline,
+            Some(start + Duration::from_millis(8) + FRAME_TIMEOUT)
+        );
+        // 已消费的信号不会重复触发。
+        assert!(
+            !signal
+                .take(start + Duration::from_millis(8), T0 + 0.008)
+                .ready
+        );
+        // 回调时间戳过旧（如窗口被遮挡后积压）时视为失效，交回定时器兜底。
+        signal.record(T0);
+        let stale = signal.take(
+            start + Duration::from_millis(100),
+            T0 + FRAME_TIMEOUT.as_secs_f64() + 0.001,
+        );
+        assert!(!stale.ready);
+        assert!(stale.deadline.is_none());
     }
 
     #[test]
-    fn an_old_unconsumed_callback_does_not_replace_the_timer() {
+    fn a_callback_without_a_timestamp_never_claims_a_frame() {
         let mut signal = FrameSignal::default();
         let start = Instant::now();
-        signal.record(start);
-        let tick = signal.take(start + FRAME_TIMEOUT);
-        assert!(!tick.ready);
-        assert!(tick.deadline.is_none());
+        signal.record(0.0);
+        assert!(!signal.take(start, T0).ready);
     }
 }

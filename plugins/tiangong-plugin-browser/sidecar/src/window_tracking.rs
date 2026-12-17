@@ -107,9 +107,21 @@ pub(super) fn translate(slot: NSRect, sampled: NSRect, current: NSRect) -> Optio
     {
         return None;
     }
-    let x = slot.origin.x + current.origin.x - sampled.origin.x;
-    let y = slot.origin.y + current.origin.y - sampled.origin.y;
-    Some(NSRect::new(NSPoint::new(x, y), slot.size))
+    Some(translate_unchecked(slot, sampled, current))
+}
+
+/// 忽略尺寸变化的平移，供宿主缩放后由新布局重新对齐前保持跟随。
+///
+/// 窗口服务器读数整点量化，而宿主给出的 `sampled` 是亚像素的 AppKit 采样。两者
+/// 直接相减会得到每帧在 ±1pt 内来回跳的小数增量，浏览器窗口便跟着抖动闪烁。
+/// 把增量取整后按整点平移：`slot` 自身的小数部分保持恒定，位移成为单调的整点。
+pub(super) fn translate_unchecked(slot: NSRect, sampled: NSRect, current: NSRect) -> NSRect {
+    let dx = (current.origin.x - sampled.origin.x).round();
+    let dy = (current.origin.y - sampled.origin.y).round();
+    NSRect::new(
+        NSPoint::new(slot.origin.x + dx, slot.origin.y + dy),
+        slot.size,
+    )
 }
 
 #[cfg(test)]
@@ -171,5 +183,40 @@ mod tests {
             Some(ns(650.0, -180.0, 600.0, 640.0))
         );
         assert!(translate(slot, sampled, ns(400.0, -200.0, 890.0, 700.0)).is_none());
+    }
+
+    #[test]
+    fn fractional_appkit_samples_never_shrink_the_offset_below_a_point() {
+        // 宿主给出亚像素 AppKit 采样，窗口服务器只回报整点：差额不是真实位移。
+        let sampled = ns(-800.4, 100.6, 900.0, 700.0);
+        let slot = ns(-550.0, 120.0, 600.0, 640.0);
+        let mut previous = f64::NEG_INFINITY;
+        for current_x in [399.5, 400.0, 400.4, 400.6, 401.0, 401.4] {
+            let current = ns(current_x, -200.0, 900.0, 700.0);
+            let frame = translate_unchecked(slot, sampled, current);
+            // 平移量为整点，`slot` 自身的小数部分不会逐帧漂移。
+            assert_eq!(frame.origin.y.fract(), slot.origin.y.fract());
+            assert_eq!(frame.origin.x.fract(), slot.origin.x.fract());
+            // 采样单调前进时窗口位置也单调前进，不会来回跳。
+            assert!(frame.origin.x >= previous, "current_x={current_x}");
+            previous = frame.origin.x;
+        }
+    }
+
+    #[test]
+    fn unchecked_translation_keeps_following_while_the_host_resizes() {
+        let sampled = ns(-800.0, 100.0, 900.0, 700.0);
+        let slot = ns(-550.0, 120.0, 600.0, 640.0);
+        let resized = ns(400.0, -200.0, 980.0, 700.0);
+        assert_eq!(
+            translate_unchecked(slot, sampled, resized),
+            ns(650.0, -180.0, 600.0, 640.0)
+        );
+        // 高度变化同样只平移，不缩放，也不回退到旧绝对坐标。
+        let taller = ns(400.0, -260.0, 900.0, 760.0);
+        assert_eq!(
+            translate_unchecked(slot, sampled, taller),
+            ns(650.0, -240.0, 600.0, 640.0)
+        );
     }
 }

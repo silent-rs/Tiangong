@@ -3936,11 +3936,14 @@ pub async fn webhook_list_runs(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use super::{
-        cancel_after_session_send_boundary, done_event_keeps_turn_running, normalize_path_list,
+        cached_session_workspace, cancel_after_session_send_boundary,
+        done_event_keeps_turn_running, normalize_path_list, seed_session_workspace,
         validate_editable_message,
     };
 
@@ -3966,6 +3969,28 @@ mod tests {
         assert!(validate_editable_message(&session, "plain", &content).is_ok());
         let error = validate_editable_message(&session, "rendered", &content).unwrap_err();
         assert!(error.to_string().contains("插件渲染"));
+    }
+
+    #[test]
+    fn session_workspace_cache_serves_recent_values_and_expires() {
+        let id = format!("test-cache-{}", scru128::new());
+        let workspace = PathBuf::from("/tmp/workspace");
+        assert_eq!(cached_session_workspace(&id, Instant::now()), None);
+        seed_session_workspace(&id, Some(workspace.clone()), Duration::from_secs(30));
+        // 命中缓存：不读盘就能拿到工作区。
+        assert_eq!(
+            cached_session_workspace(&id, Instant::now()),
+            Some(Some(workspace))
+        );
+        // TTL 之后必须重新读盘（此处用已过期的时间点模拟）。
+        assert_eq!(
+            cached_session_workspace(&id, Instant::now() + Duration::from_secs(31)),
+            None
+        );
+        // 空工作区同样要缓存，否则每个新对话都要重复读盘。
+        let empty = format!("test-cache-empty-{}", scru128::new());
+        seed_session_workspace(&empty, None, Duration::from_secs(30));
+        assert_eq!(cached_session_workspace(&empty, Instant::now()), Some(None));
     }
 
     #[test]
@@ -4764,6 +4789,63 @@ pub async fn reload_plugin(
 // - bridge_call：调用宿主能力（命名空间按接缝任务接入）
 // - bridge_subscribe / bridge_unsubscribe：事件订阅骨架（事件源在事件接缝接入）
 
+/// 会话工作区缓存的有效期。
+///
+/// 浏览器等 sidecar 面板在拖动、跟随时每几百毫秒调用一次 `sidecar.*`，每次都
+/// 重新读盘既浪费又是热点。工作区在会话生命周期内几乎不变，几秒的陈旧窗口
+/// 足够安全；切换工作区时最迟 TTL 后生效。
+const SESSION_WORKSPACE_TTL: Duration = Duration::from_secs(3);
+/// 缓存条目上限，避免长时间运行时按会话数无限增长。
+const SESSION_WORKSPACE_CACHE_LIMIT: usize = 256;
+
+type SessionWorkspaceCache =
+    std::sync::Mutex<std::collections::HashMap<String, (Option<PathBuf>, Instant)>>;
+
+fn session_workspace_cache() -> &'static SessionWorkspaceCache {
+    static CACHE: std::sync::OnceLock<SessionWorkspaceCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// 取会话的权威工作区，命中缓存时不再读盘。
+///
+/// 返回 `Err` 表示会话确实读不出来（未落盘或已损坏），由调用方决定降级方式。
+fn session_workspace(app: &TiangongApp, session_id: &str) -> Result<Option<PathBuf>, String> {
+    let now = Instant::now();
+    if let Some(workspace) = cached_session_workspace(session_id, now) {
+        return Ok(workspace);
+    }
+    let session = app.core_manager.load_session(session_id)?;
+    let cwd = session.cwd.trim();
+    let workspace = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
+    if let Ok(mut cache) = session_workspace_cache().lock() {
+        if cache.len() >= SESSION_WORKSPACE_CACHE_LIMIT {
+            cache.retain(|_, (_, until)| now < *until);
+        }
+        cache.insert(
+            session_id.to_owned(),
+            (workspace.clone(), now + SESSION_WORKSPACE_TTL),
+        );
+    }
+    Ok(workspace)
+}
+
+fn cached_session_workspace(session_id: &str, now: Instant) -> Option<Option<PathBuf>> {
+    let cache = session_workspace_cache().lock().ok()?;
+    cache
+        .get(session_id)
+        .filter(|(_, until)| now < *until)
+        .map(|(workspace, _)| workspace.clone())
+}
+
+/// 测试用：写入一条缓存并返回剩余有效时间（便于断言 TTL 生效）。
+#[cfg(test)]
+fn seed_session_workspace(session_id: &str, workspace: Option<PathBuf>, ttl: Duration) {
+    session_workspace_cache()
+        .lock()
+        .expect("cache lock")
+        .insert(session_id.to_owned(), (workspace, Instant::now() + ttl));
+}
+
 /// 桥接调用：`method` 按命名空间路由。
 ///
 /// `plugin-dev.*` 含构建（可长达数分钟）与安装原生确认（等待用户点击），
@@ -4791,21 +4873,25 @@ pub async fn bridge_call(
     // 走通用可写域——终端等面板在新对话中立即可用，不因会话未就绪被拒。
     let authoritative_workspace = if method.starts_with("sidecar.") {
         match session_id.filter(|id| !id.trim().is_empty()) {
-            Some(session_id) => match state.inner().core_manager.load_session(&session_id) {
-                Ok(session) => {
-                    let cwd = session.cwd.trim();
-                    if cwd.is_empty() {
-                        None
-                    } else {
-                        Some(PathBuf::from(cwd))
-                    }
-                }
+            Some(session_id) => match session_workspace(state.inner(), &session_id) {
+                Ok(workspace) => workspace,
                 Err(error) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        %error,
-                        "sidecar 调用所属会话加载失败，降级为通用可写域"
-                    );
+                    // 新对话在首条消息发出前只有前端本地编号（尚未落盘），这是
+                    // 正常态而非异常：浏览器等 sidecar 的热路径会每几百毫秒调用
+                    // 一次，这里必须降到 debug，否则日志被无意义告警淹没。
+                    if state.inner().core_manager.session_exists(&session_id) {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            %error,
+                            "sidecar 调用所属会话读取失败，降级为通用可写域"
+                        );
+                    } else {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            %error,
+                            "会话尚未落盘，sidecar 调用按无会话处理"
+                        );
+                    }
                     None
                 }
             },
