@@ -47,6 +47,7 @@ members = [
     "plugins/tiangong-plugin-scheduler/protocol",
     "plugins/tiangong-plugin-scheduler/sidecar",
     "plugins/tiangong-plugin-terminal/sidecar",
+    "plugins/tiangong-plugin-browser/sidecar",
     "plugins/tiangong-plugin-workspace-files/sidecar",
     "plugins/tiangong-plugin-bot/sidecar",
     "plugins/tiangong-plugin-subagent/protocol",

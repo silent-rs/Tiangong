@@ -1,7 +1,6 @@
 import { createApp } from 'vue';
-import { getShadowHostRuntime } from '@tiangong/plugin-sdk';
-import App from './App.vue';
-import './shell';
+import { getShadowHostRuntime } from '../../sdk/src/index';
+import App from './TrackedTab.vue';
 
 /**
  * 挂载点必须在宿主注入的 shadow 容器内查找（document 查不到 shadow

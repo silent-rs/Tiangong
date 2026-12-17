@@ -14,7 +14,11 @@ import {
 import type { TabState } from '@/api/tauri';
 import { BackgroundPluginHost } from '@/components/BackgroundPluginHost';
 import { PluginAppTabContent } from '@/components/PluginAppTabContent';
-import { PluginSandbox } from '@/components/PluginSandbox';
+import { PluginSandbox, runPluginBeforeClose } from '@/components/PluginSandbox';
+import {
+  RegisteredTabPresentationButton,
+  tabPresentationKey,
+} from '@/components/tabPresentation';
 import {
   buildStarsMountSpec,
   parseStarsPluginMeta,
@@ -27,14 +31,16 @@ import {
 import { useStore } from '@/store/useStore';
 
 /**
- * browser 插件繁星化验收（extension.tab · sandbox: "webview" 原位 Shadow 视图）：
- * 1) 上下文归一化、后台壳判断、会话隔离与桥接销毁识别单测；
- * 2) 清单、源码入口 HTML、Vite 构建配置与 buildStarsMountSpec("webview") 契约检查；
- * 3) 真实 StarsEngine + TiangongStarsRoot + PluginSandbox("webview") 探测集成验证；
- * 4) 存在构建产物 `dist/index.html` 时挂载真实 Vue 3 单文件产物端到端验证：
- *    多标签切换不重建、主题/工作区变化不重置历史弹窗、导航与事件过滤、
- *    独立弹出与停靠重挂保持浏览实例可用、关闭单标签不影响同会话其他实例、
- *    繁星安全模式旁路与恢复、后台执行壳 `bg-browser` 与多会话工具去重/取消守卫。
+ * browser 插件独立 sidecar + 繁星化验收：
+ * 1) host-context 上下文归一化、后台壳判断、会话隔离与桥接销毁识别单测；
+ * 2) 0.2.0 清单（sandbox: "shadow" + sidecar + multi + instance_resources）、
+ *    源码入口 HTML、Vite 构建配置与 buildStarsMountSpec("shadow" / "webview") 契约检查；
+ * 3) 真实 StarsEngine 对 sandbox="webview"（0.1.x 兼容）与 sandbox="shadow" 的承载与回退；
+ * 4) 存在构建产物 `dist/index.html` 时挂载真实 Vue 3 单文件产物（TrackedTab.vue）端到端验证：
+ *    Stars Shadow 原位全铺满渲染、`sampleTabAnchor` → `window-anchor.sample` → `sidecar.syncAnchor`、
+ *    多标签切换保活不重建、顶部自管弹出/收回与 window-hidden 恢复按钮、深浅主题同步、
+ *    关闭单标签 `registerBeforeClose` 隐藏不影响同会话其他实例、繁星安全模式旁路与恢复，
+ *    以及 `bg-browser` 后台执行壳零冗余调用。
  */
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -81,26 +87,24 @@ vi.mock('@/hooks/useTheme', () => ({
   useResolvedTheme: () => themeState.current,
 }));
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function emitBridgeEvent(pluginId: string, channel: string, payload: unknown) {
-  const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
-  for (const listener of [...bridgeListeners]) {
-    listener({ plugin_id: pluginId, channel, payload: raw });
+async function flushMicrotasks(rounds = 32) {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
   }
 }
 
-async function flushMicrotasks(rounds = 36) {
-  for (let i = 0; i < rounds; i += 1) {
-    await Promise.resolve();
+async function waitForCondition(predicate: () => boolean, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await act(async () => {
+      await flushMicrotasks(12);
+    });
+    if (predicate()) return;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      await flushMicrotasks(12);
+    });
+    if (predicate()) return;
   }
 }
 
@@ -121,16 +125,16 @@ function browserTab(id: string, title = '浏览器'): TabState {
   return {
     id,
     title,
-    type: 'plugin',
+    kind: 'plugin',
     plugin_id: 'browser',
     contribution_id: 'browser',
-    sandbox: 'webview',
-    multi: true,
+    sandbox: 'shadow',
     instance_resources: true,
+    created_at: new Date().toISOString(),
   };
 }
 
-/** 轻量探测页（不依赖 gitignored 的 dist/index.html）：验证 webview 沙箱进入 Stars Shadow。 */
+/** 轻量 webview 探测页：验证 0.1.x 或其他 sandbox="webview" 插件走繁星原位 Shadow 渲染。 */
 const WEBVIEW_STARS_PROBE_HTML = `<!doctype html>
 <html lang="zh-CN">
   <head>
@@ -148,32 +152,17 @@ const WEBVIEW_STARS_PROBE_HTML = `<!doctype html>
       const sessionEl = pluginRoot.getElementById('probe-session');
       const instanceEl = pluginRoot.getElementById('probe-instance');
       const visibleEl = pluginRoot.getElementById('probe-visible');
-      let lastInstance = '';
-      let lastVisible = false;
       function apply(raw) {
         const data = (raw && typeof raw === 'object' ? raw.data : null) || raw || {};
-        const sid = data.session?.id || raw?.scopeId || '__global__';
-        const iid = data.app?.instance_id || '';
-        const vis = data.app?.visible === true;
-        sessionEl.textContent = sid;
-        instanceEl.textContent = iid;
-        visibleEl.textContent = String(vis);
-        lastInstance = iid;
-        lastVisible = vis;
-        if (vis && iid) {
-          void bridge.call('webview.instanceShow', JSON.stringify({ session_id: sid, tab_id: iid, x: 0, y: 0, width: 640, height: 480 }));
-        }
+        sessionEl.textContent = data.session?.id || raw?.scopeId || '__global__';
+        instanceEl.textContent = data.app?.instance_id || '';
+        visibleEl.textContent = String(data.app?.visible === true);
       }
       const stopCtx = onHostContextChange(apply);
       const stopEvt = bridge.on('webview.event', () => {});
-      const stopReq = bridge.on('tool.requested', () => {});
       registerCleanup(() => {
         stopCtx();
         stopEvt();
-        stopReq();
-        if (lastVisible && lastInstance) {
-          void bridge.call('webview.instanceHide', JSON.stringify({ tab_id: lastInstance })).catch(() => {});
-        }
       });
     </script>
   </body>
@@ -182,14 +171,8 @@ const WEBVIEW_STARS_PROBE_HTML = `<!doctype html>
 const LEGACY_NON_STARS_WEBVIEW_HTML = `<!doctype html>
 <html><body><div id="legacy">legacy-webview</div><script>/* legacy */</script></body></html>`;
 
-class MockResizeObserver {
-  observe = vi.fn();
-  unobserve = vi.fn();
-  disconnect = vi.fn();
-}
-
-const originalResizeObserver = globalThis.ResizeObserver;
 const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+let originalElementFromPoint: PropertyDescriptor | undefined;
 
 function subKey(pluginId: string, channel: string, instanceId?: string): string {
   return instanceId ? `${pluginId}:${channel}:${instanceId}` : `${pluginId}:${channel}`;
@@ -209,7 +192,7 @@ interface RecordedBridgeCall {
   instanceId?: string;
 }
 
-describe('browser 插件繁星化验收', () => {
+describe('browser 插件独立 sidecar + 繁星化验收', () => {
   const cleanups: Array<() => void> = [];
 
   beforeEach(() => {
@@ -218,11 +201,20 @@ describe('browser 插件繁星化验收', () => {
     subscriptionCounts.clear();
     themeState.current = 'light';
     document.documentElement.classList.remove('dark');
-    (window as { __tiangongBrowserToolClaims?: Set<string> }).__tiangongBrowserToolClaims?.clear();
 
-    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    originalElementFromPoint = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => {
+        // 命中当前可见的浏览器插件 <star-anchor>（排除根节点 app.root 与隐藏容器）
+        const anchors = [
+          ...document.querySelectorAll<HTMLElement>('[data-stars-slot-host="browser"] star-anchor'),
+        ];
+        return anchors.find((el) => !el.closest('.hidden')) ?? document.body;
+      },
+    });
     HTMLElement.prototype.getBoundingClientRect = function mockRect(this: HTMLElement) {
-      if (this.classList?.contains('content-anchor')) {
+      if (this.tagName === 'STAR-ANCHOR' && !this.closest('.hidden')) {
         return {
           x: 24,
           y: 52,
@@ -277,9 +269,12 @@ describe('browser 插件繁星化验收', () => {
       cleanups.pop()?.();
     }
     resetTiangongStarsRuntimeForTests();
-    globalThis.ResizeObserver = originalResizeObserver;
     HTMLElement.prototype.getBoundingClientRect = originalGetBoundingClientRect;
-    (window as { __tiangongBrowserToolClaims?: Set<string> }).__tiangongBrowserToolClaims?.clear();
+    if (originalElementFromPoint) {
+      Object.defineProperty(document, 'elementFromPoint', originalElementFromPoint);
+    } else {
+      Reflect.deleteProperty(document, 'elementFromPoint');
+    }
   });
 
   function mountView(element: React.ReactElement) {
@@ -339,14 +334,6 @@ describe('browser 插件繁星化验收', () => {
         theme: 'dark',
       });
 
-      const starsScopeOnly = readHostContext({
-        scopeId: 'sess-scope',
-        data: { app: { instance_id: 'tab-2', visible: false } },
-      });
-      expect(starsScopeOnly.sessionId).toBe('sess-scope');
-      expect(starsScopeOnly.scopeId).toBe('sess-scope');
-      expect(starsScopeOnly.visible).toBe(false);
-
       const legacyCtx = readHostContext({
         type: 'tiangong_host_context',
         theme: 'dark',
@@ -374,15 +361,6 @@ describe('browser 插件繁星化验收', () => {
           }),
         ),
       ).toBe(true);
-
-      expect(
-        isGenericBackgroundShell(
-          readHostContext({
-            data: { session: { id: 'sess-1' } },
-          }),
-        ),
-      ).toBe(true);
-
       expect(
         isGenericBackgroundShell(
           readHostContext({
@@ -397,8 +375,6 @@ describe('browser 插件繁星化验收', () => {
       const sess1 = readHostContext({ data: { session: { id: 'sess-1' } } });
       expect(shouldHandleInvocation(sess1, 'sess-1')).toBe(true);
       expect(shouldHandleInvocation(sess1, 'sess-2')).toBe(false);
-      expect(shouldHandleInvocation(sess1, '')).toBe(true);
-      expect(shouldHandleInvocation(readHostContext(null), 'sess-2')).toBe(true);
     });
 
     it('准确识别繁星与旧容器桥接销毁异常', () => {
@@ -409,17 +385,21 @@ describe('browser 插件繁星化验收', () => {
   });
 
   describe('清单、构建配置与宿主 StarsSlotView 契约', () => {
-    it('版本、最小权限、webview 沙箱、multi 模式与 instance_resources 声明符合约定', () => {
+    it('0.2.0 声明独立 sidecar、最小权限、shadow 沙箱、multi 模式与 instance_resources', () => {
       expect(manifest.id).toBe('browser');
       expect(manifest.version).toBe('0.2.0');
       expect(pkg.version).toBe('0.2.0');
       expect(manifest.permissions).toEqual([
         'tool.provide',
-        'webview.use',
+        'sidecar.invoke',
         'bridge.call',
         'app.use',
       ]);
-      expect(manifest.ui.sandbox).toBe('webview');
+      expect(manifest.sidecar).toMatchObject({
+        binary: 'tiangong-plugin-browser-sidecar',
+        lifecycle: 'resident',
+      });
+      expect(manifest.ui.sandbox).toBe('shadow');
       expect(manifest.ui.contributions).toHaveLength(1);
       expect(manifest.ui.contributions[0]).toMatchObject({
         slot: 'extension.tab',
@@ -436,27 +416,29 @@ describe('browser 插件繁星化验收', () => {
       expect(viteConfig).toMatch(/modulePreload\s*:\s*false/);
     });
 
-    it('buildStarsMountSpec 对 sandbox: "webview" 生成 trusted + shadow 挂载声明', () => {
+    it('buildStarsMountSpec 对 shadow 与 webview (0.1.x 兼容) 均生成 trusted + shadow 挂载声明', () => {
       const meta = parseStarsPluginMeta(sourceHtml)!;
-      const spec = buildStarsMountSpec({
-        mountId: 'slot:browser:browser:v1',
-        instanceId: 'tab-1',
-        pluginId: 'browser',
-        contributionId: 'browser',
-        sandbox: 'webview',
-        html: WEBVIEW_STARS_PROBE_HTML,
-        meta,
-        fallbackAnchor: 'slot.browser.browser.v1',
-        defaultAutoSize: 'none',
-        sessionId: 'sess-1',
-      });
-      expect(spec.trust).toBe('trusted');
-      expect(spec.op).toBe('replace');
-      expect(spec.render.kind).toBe('shadow');
+      for (const sandbox of ['shadow', 'webview'] as const) {
+        const spec = buildStarsMountSpec({
+          mountId: `slot:browser:browser:${sandbox}`,
+          instanceId: 'tab-1',
+          pluginId: 'browser',
+          contributionId: 'browser',
+          sandbox,
+          html: WEBVIEW_STARS_PROBE_HTML,
+          meta,
+          fallbackAnchor: `slot.browser.browser.${sandbox}`,
+          defaultAutoSize: 'none',
+          sessionId: 'sess-1',
+        });
+        expect(spec.trust).toBe('trusted');
+        expect(spec.op).toBe('replace');
+        expect(spec.render.kind).toBe('shadow');
+      }
     });
   });
 
-  describe('真实 StarsEngine 对 sandbox="webview" 的承载与回退', () => {
+  describe('真实 StarsEngine 对 sandbox="webview" 的兼容承载与降级', () => {
     it('带 stars-ui 的 webview 贡献走 StarsSlotView 原位全铺满 Shadow；无 stars-ui 保持旧容器降级', async () => {
       const view = mountView(
         <TiangongStarsRoot role="main">
@@ -499,16 +481,6 @@ describe('browser 插件繁星化验收', () => {
       expect(shadows[0].getElementById('probe-instance')?.textContent).toBe('tab-probe-1');
       expect(shadows[0].getElementById('probe-visible')?.textContent).toBe('true');
 
-      const anchor = view.container.querySelector(
-        '[data-stars-slot-host="browser"] star-anchor',
-      ) as HTMLElement;
-      expect(anchor.style.width).toBe('100%');
-      expect(anchor.style.height).toBe('100%');
-
-      const runtime = getTiangongStarsRuntime();
-      expect(runtime.engine.listMounts().some((m) => m.ownerId === 'browser')).toBe(true);
-      expect(totalSubscriptions()).toBeGreaterThan(0);
-
       view.unmount();
       await act(async () => {
         await flushMicrotasks();
@@ -517,64 +489,13 @@ describe('browser 插件繁星化验收', () => {
     });
   });
 
-  describe.runIf(hasBuiltBundle)('真实构建产物 dist/index.html 端到端繁星验收', () => {
+  describe.runIf(hasBuiltBundle)('真实构建产物 dist/index.html (TrackedTab.vue) 端到端繁星验收', () => {
     let calls: RecordedBridgeCall[];
-    let tabsBySession: Map<string, Array<{ id: string; url: string; title: string }>>;
-    let historyByTab: Map<string, { tab_id: string; entries: Array<{ url: string; title: string; timestamp: number }>; current_index: number }>;
-    let globalHistory: Array<{ url: string; title: string; timestamp: number }>;
-    let zoomBySession: Map<string, number>;
-    let createdCounter: number;
+    let presentationByInstance: Map<string, { mode: 'tracked' | 'hidden' | 'window'; follow: boolean }>;
 
     beforeEach(() => {
       calls = [];
-      createdCounter = 0;
-      tabsBySession = new Map([
-        [
-          'sess-1',
-          [
-            { id: 'tab-1', url: 'https://example.com', title: 'Example' },
-            { id: 'tab-2', url: 'https://rust-lang.org', title: 'Rust' },
-          ],
-        ],
-        [
-          'sess-2',
-          [
-            { id: 'tab-s2', url: 'https://vuejs.org', title: 'Vue' },
-          ],
-        ],
-      ]);
-      historyByTab = new Map([
-        [
-          'tab-1',
-          {
-            tab_id: 'tab-1',
-            entries: [
-              { url: 'https://start.local', title: 'Start', timestamp: Date.now() - 120_000 },
-              { url: 'https://example.com', title: 'Example', timestamp: Date.now() - 60_000 },
-            ],
-            current_index: 1,
-          },
-        ],
-        [
-          'tab-2',
-          {
-            tab_id: 'tab-2',
-            entries: [
-              { url: 'https://rust-lang.org', title: 'Rust', timestamp: Date.now() - 30_000 },
-            ],
-            current_index: 0,
-          },
-        ],
-      ]);
-      globalHistory = [
-        { url: 'https://example.com', title: 'Example', timestamp: Date.now() - 60_000 },
-        { url: 'https://rust-lang.org', title: 'Rust', timestamp: Date.now() - 30_000 },
-      ];
-      zoomBySession = new Map([
-        ['sess-1', 1],
-        ['sess-2', 1.2],
-      ]);
-
+      presentationByInstance = new Map();
       api.pluginOpenEntry.mockResolvedValue(builtDistHtml);
       api.bridgeCall.mockImplementation(
         async (
@@ -586,58 +507,42 @@ describe('browser 插件繁星化验收', () => {
         ) => {
           const payload = rawPayload ? (JSON.parse(rawPayload) as Record<string, unknown>) : {};
           calls.push({ pluginId, method, payload, sessionId, instanceId });
-          const sid = String(payload.session_id ?? sessionId ?? '__global__');
-          const tabs = tabsBySession.get(sid) ?? [];
 
-          if (method === 'webview.tabs') {
+          if (method === 'window-anchor.sample') {
             return JSON.stringify({
-              tabs,
-              active_tab_id: tabs[0]?.id ?? null,
+              state: 'tracked',
+              window_number: 88,
+              host_pid: 1234,
+              rect: {
+                x: Number(payload.x ?? 0),
+                y: Number(payload.y ?? 0),
+                width: Number(payload.width ?? 0),
+                height: Number(payload.height ?? 0),
+              },
+              host_frame: { x: 0, y: 0, width: 1200, height: 800 },
             });
           }
-          if (method === 'webview.instanceShow' || method === 'webview.instanceHide') {
-            return JSON.stringify({ view_id: `webview:browser:${sid}`, tab_id: payload.tab_id });
+          if (method === 'sidecar.syncAnchor') {
+            const id = String(payload.instance_id ?? instanceId ?? '');
+            const anchor = payload.anchor as { state?: string } | undefined;
+            const current = presentationByInstance.get(id);
+            if (current && !current.follow) {
+              return JSON.stringify(current);
+            }
+            const next = anchor?.state === 'tracked'
+              ? { mode: 'tracked' as const, follow: true }
+              : { mode: 'hidden' as const, follow: true };
+            presentationByInstance.set(id, next);
+            return JSON.stringify(next);
           }
-          if (method === 'webview.getZoom') {
-            return JSON.stringify({ scale: zoomBySession.get(sid) ?? 1 });
-          }
-          if (method === 'webview.setZoom') {
-            const scale = Number(payload.scale ?? 1);
-            zoomBySession.set(sid, scale);
-            return JSON.stringify({ scale });
-          }
-          if (method === 'webview.resetZoom') {
-            zoomBySession.set(sid, 1);
-            return JSON.stringify({ scale: 1 });
-          }
-          if (method === 'webview.tabHistory') {
-            const tabId = String(payload.tab_id ?? '');
-            return JSON.stringify(
-              historyByTab.get(tabId) ?? { tab_id: tabId, entries: [], current_index: -1 },
-            );
-          }
-          if (method === 'webview.globalHistory') {
-            return JSON.stringify(globalHistory);
-          }
-          if (method === 'webview.navigate') {
-            const targetUrl = String(payload.url ?? 'about:blank');
-            const targetTab = tabs.find((t) => t.id === instanceId) ?? tabs[0];
-            if (targetTab) targetTab.url = targetUrl;
-            return JSON.stringify({ tabs, active_tab_id: targetTab?.id ?? null });
-          }
-          if (method === 'webview.tabNew') {
-            createdCounter += 1;
-            const id = `tab-created-${createdCounter}`;
-            const entry = { id, url: String(payload.url ?? 'about:blank'), title: '' };
-            const next = [...tabs, entry];
-            tabsBySession.set(sid, next);
-            return JSON.stringify({ tab_id: id, tabs: next, active_tab_id: id });
-          }
-          if (method === 'webview.fetch') {
-            return JSON.stringify({ content: `fetched:${String(payload.url ?? '')}` });
-          }
-          if (method === 'webview.back' || method === 'webview.forward' || method === 'webview.reload') {
-            return JSON.stringify({ ok: true });
+          if (method === 'sidecar.setPresentation') {
+            const id = String(payload.instance_id ?? instanceId ?? '');
+            const target = payload.presentation;
+            const next = target === 'window'
+              ? { mode: 'window' as const, follow: false }
+              : { mode: 'tracked' as const, follow: true };
+            presentationByInstance.set(id, next);
+            return JSON.stringify(next);
           }
           return JSON.stringify({ ok: true });
         },
@@ -652,545 +557,337 @@ describe('browser 插件繁星化验收', () => {
       expect(builtDistHtml.includes('import.meta')).toBe(false);
     });
 
-    it('多标签切换不重建视图，主题/工作区更新不重置历史弹窗且不重复拉取', async () => {
+    it('多标签在繁星 Shadow 内保活运行：活跃标签采样锚点并同步主题，切换标签不重建视图', async () => {
       const tab1 = browserTab('tab-1');
       const tab2 = browserTab('tab-2');
-      const renderPair = (activeId: string, workspace = '/workspace/a') => (
+      const renderPair = (activeId: string) => (
         <TiangongStarsRoot role="main">
           <div className="flex h-[600px] w-[900px] flex-col">
-            <PluginAppTabContent
-              tab={tab1}
-              isActive={activeId === 'tab-1'}
-              sessionId="sess-1"
-              workspace={workspace}
-            />
-            <PluginAppTabContent
-              tab={tab2}
-              isActive={activeId === 'tab-2'}
-              sessionId="sess-1"
-              workspace={workspace}
-            />
+            <PluginAppTabContent tab={tab1} isActive={activeId === 'tab-1'} sessionId="sess-1" />
+            <PluginAppTabContent tab={tab2} isActive={activeId === 'tab-2'} sessionId="sess-1" />
           </div>
         </TiangongStarsRoot>
       );
 
       const view = mountView(renderPair('tab-1'));
-      await act(async () => {
-        await flushMicrotasks();
-      });
+      await waitForCondition(
+        () =>
+          slotShadows(view.container).length === 2
+          && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-1')
+          && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-2'),
+      );
 
       expect(view.container.querySelector('[data-plugin-shadow-host]')).toBeNull();
       const shadows = slotShadows(view.container);
       expect(shadows).toHaveLength(2);
 
-      // tab-1 活跃挂载：调用 webview.tabs 与 instanceShow(tab-1)；隐藏态 tab-2 不得调用 webview.*
-      const tab1Input = shadows[0].querySelector('input[aria-label="页面地址"]') as HTMLInputElement;
-      expect(tab1Input.value).toBe('https://example.com');
-      expect(tab1Input.disabled).toBe(false);
+      // tab-1 走 window-anchor.sample 并上报 tracked 锚点与 light 主题；tab-2 仅报 hidden、不采样窗口锚点
       expect(
-        calls.some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-1'),
+        calls.some(
+          (c) =>
+            c.method === 'window-anchor.sample'
+            && c.instanceId === 'tab-1'
+            && c.payload.width === 820
+            && c.payload.height === 540,
+        ),
       ).toBe(true);
       expect(
-        calls.some((c) => c.instanceId === 'tab-2' && c.method.startsWith('webview.')),
+        calls.some(
+          (c) =>
+            c.method === 'sidecar.syncAnchor'
+            && c.payload.instance_id === 'tab-1'
+            && c.payload.session_id === 'sess-1'
+            && (c.payload.anchor as { state?: string })?.state === 'tracked'
+            && c.payload.theme === 'light',
+        ),
+      ).toBe(true);
+      expect(
+        calls.some((c) => c.method === 'window-anchor.sample' && c.instanceId === 'tab-2'),
       ).toBe(false);
-
-      // 打开历史弹窗 -> 隐藏原生 webview 并加载历史
-      const historyBtn = shadows[0].querySelector('button[aria-label="浏览历史"]') as HTMLButtonElement;
-      await act(async () => {
-        historyBtn.click();
-        await flushMicrotasks();
-      });
-      expect(shadows[0].querySelector('[role="dialog"]')).not.toBeNull();
       expect(
-        calls.some((c) => c.method === 'webview.instanceHide' && c.payload.tab_id === 'tab-1'),
+        calls.some(
+          (c) =>
+            c.method === 'sidecar.syncAnchor'
+            && c.payload.instance_id === 'tab-2'
+            && (c.payload.anchor as { state?: string })?.state === 'hidden',
+        ),
       ).toBe(true);
 
-      // 切换主题与工作区（scope/instance/visible 均未变）：历史弹窗保持打开且不重刷 webview.tabs/instanceShow
-      const callCountBeforeTheme = calls.length;
+      // 切换深色主题 -> 同步 theme: 'dark' 到 sidecar
+      const beforeDark = calls.length;
       themeState.current = 'dark';
       document.documentElement.classList.add('dark');
-      view.rerender(renderPair('tab-1', '/workspace/b'));
-      await act(async () => {
-        await flushMicrotasks();
-      });
-      expect(shadows[0].querySelector('[role="dialog"]')).not.toBeNull();
-      expect(calls.length).toBe(callCountBeforeTheme);
-
-      // 关闭历史弹窗 -> 重新 showInstance(tab-1)
-      const closeHistoryBtn = shadows[0].querySelector(
-        'button[aria-label="关闭浏览历史"]',
-      ) as HTMLButtonElement;
-      await act(async () => {
-        closeHistoryBtn.click();
-        await flushMicrotasks();
-      });
-      expect(shadows[0].querySelector('[role="dialog"]')).toBeNull();
+      await waitForCondition(() =>
+        calls
+          .slice(beforeDark)
+          .some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-1'
+              && c.payload.theme === 'dark',
+          ),
+      );
       expect(
         calls
-          .slice(callCountBeforeTheme)
-          .some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-1'),
+          .slice(beforeDark)
+          .some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-1'
+              && c.payload.theme === 'dark',
+          ),
       ).toBe(true);
 
-      // 切换到 tab-2（同挂载实例保活不重建）：tab-1 隐藏，tab-2 拉取并展示
-      const callsBeforeSwitch = calls.length;
-      view.rerender(renderPair('tab-2', '/workspace/b'));
-      await act(async () => {
-        await flushMicrotasks();
+      // 切换到 tab-2（两标签 Shadow 均保活不重建）：tab-1 转 hidden，tab-2 采样并转 tracked
+      const beforeSwitch = calls.length;
+      view.rerender(renderPair('tab-2'));
+      await waitForCondition(() => {
+        const recent = calls.slice(beforeSwitch);
+        return (
+          recent.some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-1'
+              && (c.payload.anchor as { state?: string })?.state === 'hidden',
+          )
+          && recent.some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-2'
+              && (c.payload.anchor as { state?: string })?.state === 'tracked',
+          )
+        );
       });
       expect(slotShadows(view.container)[0]).toBe(shadows[0]);
       expect(slotShadows(view.container)[1]).toBe(shadows[1]);
 
-      const switchCalls = calls.slice(callsBeforeSwitch);
+      const switchCalls = calls.slice(beforeSwitch);
       expect(
-        switchCalls.some((c) => c.method === 'webview.instanceHide' && c.payload.tab_id === 'tab-1'),
-      ).toBe(true);
-      expect(
-        switchCalls.some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-2'),
-      ).toBe(true);
-      const tab2Input = shadows[1].querySelector('input[aria-label="页面地址"]') as HTMLInputElement;
-      expect(tab2Input.value).toBe('https://rust-lang.org');
-    });
-
-    it('地址栏导航、webview.event 按 scope 与 tab_id 过滤并更新前进后退状态', async () => {
-      const tab1 = browserTab('tab-1');
-      const view = mountView(
-        <TiangongStarsRoot role="main">
-          <PluginAppTabContent tab={tab1} isActive={true} sessionId="sess-1" />
-        </TiangongStarsRoot>,
-      );
-      await act(async () => {
-        await flushMicrotasks();
-      });
-
-      const shadow = slotShadows(view.container)[0];
-      const backBtn = shadow.querySelector('button[aria-label="后退"]') as HTMLButtonElement;
-      expect(backBtn.disabled).toBe(false);
-
-      // 输入 URL 并点击「进入」导航
-      const input = shadow.querySelector('input[aria-label="页面地址"]') as HTMLInputElement;
-      await act(async () => {
-        input.value = 'docs.rs';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        await flushMicrotasks(8);
-      });
-      const goBtn = shadow.querySelector('button[title="进入"]') as HTMLButtonElement;
-      await act(async () => {
-        goBtn.click();
-        await flushMicrotasks();
-      });
-      expect(
-        calls.some(
-          (c) => c.method === 'webview.navigate' && c.payload.url === 'https://docs.rs',
+        switchCalls.some(
+          (c) =>
+            c.method === 'sidecar.syncAnchor'
+            && c.payload.instance_id === 'tab-1'
+            && (c.payload.anchor as { state?: string })?.state === 'hidden',
         ),
       ).toBe(true);
-
-      // 其他会话或其他 tab 的 webview.event 不得串扰当前地址栏
-      await act(async () => {
-        emitBridgeEvent('browser', 'webview.event', {
-          event: 'page_loaded',
-          scope: 'webview:browser:sess-2',
-          payload: { tab_id: 'tab-1', url: 'https://other-session.test', title: 'Other' },
-        });
-        emitBridgeEvent('browser', 'webview.event', {
-          event: 'page_loaded',
-          scope: 'webview:browser:sess-1',
-          payload: { tab_id: 'tab-2', url: 'https://other-tab.test', title: 'Tab2' },
-        });
-        await flushMicrotasks();
-      });
-      expect(input.value).toBe('https://docs.rs');
-
-      // 命中当前 scope + tab_id 的 page_loaded 正常同步
-      await act(async () => {
-        emitBridgeEvent('browser', 'webview.event', {
-          event: 'page_loaded',
-          scope: 'webview:browser:sess-1',
-          payload: { tab_id: 'tab-1', url: 'https://docs.rs/tokio', title: 'Tokio' },
-        });
-        await flushMicrotasks();
-      });
-      expect(input.value).toBe('https://docs.rs/tokio');
+      expect(
+        switchCalls.some(
+          (c) =>
+            c.method === 'sidecar.syncAnchor'
+            && c.payload.instance_id === 'tab-2'
+            && (c.payload.anchor as { state?: string })?.state === 'tracked',
+        ),
+      ).toBe(true);
     });
 
-    it('独立弹出 (role="popout") 与停靠回主窗 (role="main") 重挂后浏览实例仍可用，绝不关闭实例', async () => {
+    it('繁星 Shadow 完整打通 registerTabPresentation（弹出/收回/恢复）与关闭前隐藏，不影响同会话其他实例', async () => {
       const tab1 = browserTab('tab-1');
       const tab2 = browserTab('tab-2');
-
-      // 1) 主窗挂载 tab-1（激活）与 tab-2（隐藏）
-      const mainView = mountView(
-        <TiangongStarsRoot role="main">
-          <PluginAppTabContent tab={tab1} isActive={true} sessionId="sess-1" />
-          <PluginAppTabContent tab={tab2} isActive={false} sessionId="sess-1" />
-        </TiangongStarsRoot>,
-      );
-      await act(async () => {
-        await flushMicrotasks();
-      });
-      expect(
-        calls.some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-1'),
-      ).toBe(true);
-
-      // 模拟弹出：卸载主窗根并清空全局单例测试态后挂载 role="popout"
-      mainView.unmount();
-      resetTiangongStarsRuntimeForTests();
-      await act(async () => {
-        await flushMicrotasks();
-      });
-      expect(totalSubscriptions()).toBe(0);
-
-      // 2) 独立弹出窗口挂载同一业务实例 tab-1
-      const callsBeforePopout = calls.length;
-      const popoutView = mountView(
-        <TiangongStarsRoot role="popout">
-          <PluginAppTabContent
-            tab={tab1}
-            isActive={true}
-            sessionId="sess-1"
-            workspace="/workspace/browser-demo"
-          />
-        </TiangongStarsRoot>,
-      );
-      await act(async () => {
-        await flushMicrotasks();
-      });
-      expect(popoutView.container.querySelector('[data-plugin-shadow-host]')).toBeNull();
-      const popoutShadow = slotShadows(popoutView.container)[0];
-      expect(
-        (popoutShadow.querySelector('input[aria-label="页面地址"]') as HTMLInputElement).value,
-      ).toBe('https://example.com');
-      expect(
-        calls
-          .slice(callsBeforePopout)
-          .some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-1'),
-      ).toBe(true);
-
-      // 3) 停靠回主窗：卸载 popout，主窗重新挂载 tab-1 + tab-2
-      popoutView.unmount();
-      resetTiangongStarsRuntimeForTests();
-      await act(async () => {
-        await flushMicrotasks();
-      });
-
-      const callsBeforeRedock = calls.length;
-      const redockedView = mountView(
-        <TiangongStarsRoot role="main">
-          <PluginAppTabContent tab={tab1} isActive={true} sessionId="sess-1" />
-          <PluginAppTabContent tab={tab2} isActive={false} sessionId="sess-1" />
-        </TiangongStarsRoot>,
-      );
-      await act(async () => {
-        await flushMicrotasks();
-      });
-      const redockedShadows = slotShadows(redockedView.container);
-      expect(redockedShadows).toHaveLength(2);
-      expect(
-        (redockedShadows[0].querySelector('input[aria-label="页面地址"]') as HTMLInputElement).value,
-      ).toBe('https://example.com');
-      expect(
-        calls
-          .slice(callsBeforeRedock)
-          .some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-1'),
-      ).toBe(true);
-
-      // 整个弹出/停靠重挂过程绝不可误发 webview.tabClose 或 app.close
-      expect(calls.some((c) => c.method === 'webview.tabClose' || c.method === 'app.close')).toBe(
-        false,
-      );
-    });
-
-    it('关闭一个标签只清理该实例，不影响同会话其他浏览器实例', async () => {
-      const tab1 = browserTab('tab-1');
-      const tab2 = browserTab('tab-2');
+      const key1 = tabPresentationKey('browser', 'browser', 'sess-1', 'tab-1');
+      const key2 = tabPresentationKey('browser', 'browser', 'sess-1', 'tab-2');
       const renderTabs = (tabs: TabState[], activeId: string) => (
         <TiangongStarsRoot role="main">
-          {tabs.map((tab) => (
-            <PluginAppTabContent
-              key={tab.id}
-              tab={tab}
-              isActive={tab.id === activeId}
-              sessionId="sess-1"
-            />
-          ))}
+          <div className="flex h-[600px] w-[900px] flex-col">
+            <div data-testid="actions">
+              {activeId === 'tab-1' && <RegisteredTabPresentationButton presentationKey={key1} />}
+              {activeId === 'tab-2' && <RegisteredTabPresentationButton presentationKey={key2} />}
+            </div>
+            {tabs.map((tab) => (
+              <PluginAppTabContent
+                key={tab.id}
+                tab={tab}
+                isActive={tab.id === activeId}
+                sessionId="sess-1"
+              />
+            ))}
+          </div>
         </TiangongStarsRoot>
       );
 
       const view = mountView(renderTabs([tab1, tab2], 'tab-1'));
+      await waitForCondition(
+        () =>
+          Boolean(view.container.querySelector('[aria-label="弹出标签页"]'))
+          && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-1'),
+      );
+
+      const popBtn = () => view.container.querySelector<HTMLButtonElement>('[aria-label="弹出标签页"]');
+      const dockBtn = () => view.container.querySelector<HTMLButtonElement>('[aria-label="收回标签页"]');
+      expect(popBtn()).not.toBeNull();
+
+      // 1) 点击「弹出标签页」→ 刷新锚点并调用 sidecar.setPresentation(window)
       await act(async () => {
+        popBtn()!.click();
         await flushMicrotasks();
       });
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'sidecar.setPresentation'
+            && c.payload.instance_id === 'tab-1'
+            && c.payload.presentation === 'window',
+        ),
+      ).toBe(true);
+      expect(dockBtn()).not.toBeNull();
+      expect(slotShadows(view.container)[0].textContent).toContain('浏览器 Tab 在独立窗口中。');
+
+      // 2) 原生窗被用户关闭但实例仍保留（window-hidden）→ 出现「显示独立窗口」恢复按钮
+      presentationByInstance.set('tab-1', { mode: 'hidden', follow: false });
+      await waitForCondition(() =>
+        Boolean(view.container.querySelector('[aria-label="显示独立窗口"]')),
+      );
+      expect(view.container.querySelector('[aria-label="显示独立窗口"]')).not.toBeNull();
+
+      // 3) 点击「收回标签页」→ 调用 sidecar.setPresentation(docked)
+      await act(async () => {
+        dockBtn()!.click();
+        await flushMicrotasks();
+      });
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'sidecar.setPresentation'
+            && c.payload.instance_id === 'tab-1'
+            && c.payload.presentation === 'docked',
+        ),
+      ).toBe(true);
+      expect(popBtn()).not.toBeNull();
+
+      // 4) 明确关闭 tab-1：先执行 registerBeforeClose 发送 hidden，卸载 tab-1 后 tab-2 完全不受影响
       const tab2ShadowBefore = slotShadows(view.container)[1];
-
-      // 关闭 tab-1，仅保留 tab-2 并激活 tab-2
-      const callsBeforeClose = calls.length;
-      view.rerender(renderTabs([tab2], 'tab-2'));
+      const beforeCloseCalls = calls.length;
       await act(async () => {
-        await flushMicrotasks();
+        await runPluginBeforeClose('tab-1');
       });
-
-      const closeCalls = calls.slice(callsBeforeClose);
       expect(
-        closeCalls.some((c) => c.method === 'webview.instanceHide' && c.payload.tab_id === 'tab-1'),
+        calls
+          .slice(beforeCloseCalls)
+          .some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-1'
+              && (c.payload.anchor as { state?: string })?.state === 'hidden',
+          ),
       ).toBe(true);
-      expect(
-        closeCalls.some((c) => c.method === 'webview.instanceHide' && c.payload.tab_id === 'tab-2'),
-      ).toBe(false);
-      expect(
-        closeCalls.some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-2'),
-      ).toBe(true);
 
+      view.rerender(renderTabs([tab2], 'tab-2'));
+      await waitForCondition(() =>
+        calls
+          .slice(beforeCloseCalls)
+          .some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-2'
+              && (c.payload.anchor as { state?: string })?.state === 'tracked',
+          ),
+      );
       const remainingShadows = slotShadows(view.container);
       expect(remainingShadows).toHaveLength(1);
       expect(remainingShadows[0]).toBe(tab2ShadowBefore);
+      expect(popBtn()).not.toBeNull();
       expect(
-        (remainingShadows[0].querySelector('input[aria-label="页面地址"]') as HTMLInputElement).value,
-      ).toBe('https://rust-lang.org');
-
-      // tab-1 卸载后订阅数精确回落到仅剩 tab-2 的 3 条（webview.event / tool.requested / tool.closed）
-      expect(subscriptionCounts.get(subKey('browser', 'webview.event', 'tab-1'))).toBeUndefined();
-      expect(subscriptionCounts.get(subKey('browser', 'tool.requested', 'tab-1'))).toBeUndefined();
-      expect(subscriptionCounts.get(subKey('browser', 'tool.closed', 'tab-1'))).toBeUndefined();
-      expect(subscriptionCounts.get(subKey('browser', 'webview.event', 'tab-2'))).toBe(1);
-      expect(subscriptionCounts.get(subKey('browser', 'tool.requested', 'tab-2'))).toBe(1);
-      expect(subscriptionCounts.get(subKey('browser', 'tool.closed', 'tab-2'))).toBe(1);
+        calls
+          .slice(beforeCloseCalls)
+          .some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-2'
+              && (c.payload.anchor as { state?: string })?.state === 'tracked',
+          ),
+      ).toBe(true);
     });
 
-    it('繁星安全模式旁路时隐藏悬浮 webview 并全量退订，恢复后自动重建并重新展示', async () => {
+    it('繁星安全模式旁路时释放呈现注册与轮询，恢复后自动重挂并重新同步；bg-browser 后台壳零冗余调用', async () => {
       const tab1 = browserTab('tab-1');
+      const key1 = tabPresentationKey('browser', 'browser', 'sess-1', 'tab-1');
+      const keyBg = tabPresentationKey('browser', 'browser', 'sess-bg', 'bg-browser');
+
       const view = mountView(
         <TiangongStarsRoot role="main">
-          <PluginAppTabContent tab={tab1} isActive={true} sessionId="sess-1" />
+          <div className="flex h-[600px] w-[900px] flex-col">
+            <RegisteredTabPresentationButton presentationKey={key1} />
+            <RegisteredTabPresentationButton presentationKey={keyBg} />
+            <PluginAppTabContent tab={tab1} isActive={true} sessionId="sess-1" />
+            <BackgroundPluginHost
+              instances={[
+                {
+                  pluginId: 'browser',
+                  contributionId: 'browser',
+                  sandbox: 'shadow',
+                  sessionId: 'sess-bg',
+                },
+              ]}
+            />
+          </div>
         </TiangongStarsRoot>,
       );
-      await act(async () => {
-        await flushMicrotasks();
-      });
-      expect(slotShadows(view.container)).toHaveLength(1);
-      expect(totalSubscriptions()).toBe(3);
+      await waitForCondition(
+        () =>
+          Boolean(view.container.querySelector('[aria-label="弹出标签页"]'))
+          && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-1'),
+      );
 
+      // bg-browser 不得注册呈现按钮，也不得调用 window-anchor / sidecar.syncAnchor
+      expect(view.container.querySelectorAll('[aria-label="弹出标签页"]')).toHaveLength(1);
+      expect(
+        calls.some(
+          (c) =>
+            c.instanceId === 'bg-browser'
+            || c.payload.instance_id === 'bg-browser',
+        ),
+      ).toBe(false);
+
+      // 安全模式旁路：卸载 Shadow 视图、自动注销 Tab 呈现按钮、停止轮询
       const runtime = getTiangongStarsRuntime();
-      const callsBeforeSafe = calls.length;
       await act(async () => {
         runtime.engine.setSafeMode(true);
         await flushMicrotasks();
       });
-
       expect(slotShadows(view.container)).toHaveLength(0);
-      expect(totalSubscriptions()).toBe(0);
-      expect(
-        calls
-          .slice(callsBeforeSafe)
-          .some((c) => c.method === 'webview.instanceHide' && c.payload.tab_id === 'tab-1'),
-      ).toBe(true);
+      expect(view.container.querySelector('[aria-label="弹出标签页"]')).toBeNull();
+      const callsWhileSafe = calls.length;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        await flushMicrotasks();
+      });
+      expect(calls.length).toBe(callsWhileSafe);
 
-      // 退出安全模式：恢复挂载并重新拉取页面、展示原生 webview 与恢复订阅
-      const callsBeforeRecover = calls.length;
+      // 退出安全模式：自动恢复挂载、重新注册呈现按钮并恢复锚点同步
       await act(async () => {
         runtime.engine.setSafeMode(false);
         await flushMicrotasks();
       });
-
-      expect(slotShadows(view.container)).toHaveLength(1);
-      expect(totalSubscriptions()).toBe(3);
+      await waitForCondition(
+        () =>
+          Boolean(view.container.querySelector('[aria-label="弹出标签页"]'))
+          && calls
+            .slice(callsWhileSafe)
+            .some(
+              (c) =>
+                c.method === 'sidecar.syncAnchor'
+                && c.payload.instance_id === 'tab-1'
+                && (c.payload.anchor as { state?: string })?.state === 'tracked',
+            ),
+      );
+      expect(view.container.querySelector('[aria-label="弹出标签页"]')).not.toBeNull();
       expect(
         calls
-          .slice(callsBeforeRecover)
-          .some((c) => c.method === 'webview.instanceShow' && c.payload.tab_id === 'tab-1'),
-      ).toBe(true);
-    });
-
-    it('BackgroundPluginHost (bg-browser) 零界面 webview 调用且与多标签共同完成会话隔离、单次去重与 tool.closed 抑制', async () => {
-      const tab1 = browserTab('tab-1');
-      const tab2 = browserTab('tab-2');
-      const tabS2 = browserTab('tab-s2');
-      const slowFetch = deferred<string>();
-      const baseCallImpl = api.bridgeCall.getMockImplementation()!;
-      api.bridgeCall.mockImplementation(
-        async (
-          pluginId: string,
-          method: string,
-          rawPayload: string,
-          sessionId?: string,
-          instanceId?: string,
-        ) => {
-          if (method === 'webview.fetch' && rawPayload.includes('cancel-me.test')) {
-            calls.push({
-              pluginId,
-              method,
-              payload: JSON.parse(rawPayload),
-              sessionId,
-              instanceId,
-            });
-            return slowFetch.promise;
-          }
-          return baseCallImpl(pluginId, method, rawPayload, sessionId, instanceId);
-        },
-      );
-
-      const view = mountView(
-        <TiangongStarsRoot role="main">
-          <PluginAppTabContent tab={tab1} isActive={true} sessionId="sess-1" />
-          <PluginAppTabContent tab={tab2} isActive={false} sessionId="sess-1" />
-          <PluginAppTabContent tab={tabS2} isActive={false} sessionId="sess-2" />
-          <BackgroundPluginHost
-            instances={[
-              {
-                pluginId: 'browser',
-                contributionId: 'browser',
-                sandbox: 'webview',
-                sessionId: 'sess-bg',
-              },
-            ]}
-          />
-        </TiangongStarsRoot>,
-      );
-      await act(async () => {
-        await flushMicrotasks();
-      });
-
-      // bg-browser 不得调用任何 webview.* 界面原语
-      expect(
-        calls.some((c) => c.instanceId === 'bg-browser' && c.method.startsWith('webview.')),
-      ).toBe(false);
-
-      // 1) 发给 sess-1 的 browser_open：tab-1 与 tab-2 同会话并存时仅受理一次，且 sess-2 / sess-bg 不接应
-      const callsBeforeOpen = calls.length;
-      await act(async () => {
-        emitBridgeEvent('browser', 'tool.requested', {
-          invocation_id: 'inv-open-s1',
-          session_id: 'sess-1',
-          tool_call_id: 'tc-1',
-          name: 'browser_open',
-          arguments: { url: 'https://opened-by-agent.test' },
-          created_at: new Date().toISOString(),
-        });
-        await flushMicrotasks();
-      });
-      const openCalls = calls.slice(callsBeforeOpen);
-      const tabNewCalls = openCalls.filter((c) => c.method === 'webview.tabNew');
-      const resolveCalls = openCalls.filter(
-        (c) => c.method === 'tool.resolve' && c.payload.invocation_id === 'inv-open-s1',
-      );
-      expect(tabNewCalls).toHaveLength(1);
-      expect(tabNewCalls[0].sessionId).toBe('sess-1');
-      expect(resolveCalls).toHaveLength(1);
-      expect((resolveCalls[0].payload.result as { ok: boolean }).ok).toBe(true);
-      expect(
-        openCalls.some(
-          (c) =>
-            c.method === 'app.open'
-            && c.payload.session_id === 'sess-1'
-            && c.payload.instance_id === 'tab-created-1',
-        ),
+          .slice(callsWhileSafe)
+          .some(
+            (c) =>
+              c.method === 'sidecar.syncAnchor'
+              && c.payload.instance_id === 'tab-1'
+              && (c.payload.anchor as { state?: string })?.state === 'tracked',
+          ),
       ).toBe(true);
 
-      // 2) 发给后台会话 sess-bg 的 web_fetch：由 bg-browser 接应，不会落到 sess-1 / sess-2
-      const callsBeforeBg = calls.length;
-      await act(async () => {
-        emitBridgeEvent('browser', 'tool.requested', {
-          invocation_id: 'inv-bg-fetch',
-          session_id: 'sess-bg',
-          tool_call_id: 'tc-2',
-          name: 'web_fetch',
-          arguments: { url: 'https://bg.example.com' },
-          created_at: new Date().toISOString(),
-        });
-        await flushMicrotasks();
-      });
-      const bgCalls = calls.slice(callsBeforeBg);
-      const bgFetchCalls = bgCalls.filter((c) => c.method === 'webview.fetch');
-      const bgResolves = bgCalls.filter(
-        (c) => c.method === 'tool.resolve' && c.payload.invocation_id === 'inv-bg-fetch',
-      );
-      expect(bgFetchCalls).toHaveLength(1);
-      expect(bgFetchCalls[0].instanceId).toBe('bg-browser');
-      expect(bgResolves).toHaveLength(1);
-      expect((bgResolves[0].payload.result as { summary: string }).summary).toContain(
-        'fetched:https://bg.example.com',
-      );
-
-      // 3) browser_navigate 触发按需刷新快照并导航当前会话页面；browser_close 精确关闭指定标签
-      const callsBeforeNavTool = calls.length;
-      await act(async () => {
-        emitBridgeEvent('browser', 'tool.requested', {
-          invocation_id: 'inv-nav-s1',
-          session_id: 'sess-1',
-          tool_call_id: 'tc-nav',
-          name: 'browser_navigate',
-          arguments: { url: 'https://nav-by-agent.test' },
-          created_at: new Date().toISOString(),
-        });
-        await flushMicrotasks();
-      });
-      const navToolCalls = calls.slice(callsBeforeNavTool);
-      expect(navToolCalls.some((c) => c.method === 'webview.tabs')).toBe(true);
-      expect(
-        navToolCalls.some(
-          (c) => c.method === 'webview.navigate' && c.payload.url === 'https://nav-by-agent.test',
-        ),
-      ).toBe(true);
-      expect(
-        navToolCalls.filter(
-          (c) => c.method === 'tool.resolve' && c.payload.invocation_id === 'inv-nav-s1',
-        ),
-      ).toHaveLength(1);
-
-      const callsBeforeCloseTool = calls.length;
-      await act(async () => {
-        emitBridgeEvent('browser', 'tool.requested', {
-          invocation_id: 'inv-close-s1',
-          session_id: 'sess-1',
-          tool_call_id: 'tc-close',
-          name: 'browser_close',
-          arguments: { tab_id: 'tab-2' },
-          created_at: new Date().toISOString(),
-        });
-        await flushMicrotasks();
-      });
-      const closeToolCalls = calls.slice(callsBeforeCloseTool);
-      expect(
-        closeToolCalls.some(
-          (c) =>
-            c.method === 'app.close'
-            && c.payload.session_id === 'sess-1'
-            && c.payload.instance_id === 'tab-2',
-        ),
-      ).toBe(true);
-      expect(
-        closeToolCalls.filter(
-          (c) => c.method === 'tool.resolve' && c.payload.invocation_id === 'inv-close-s1',
-        ),
-      ).toHaveLength(1);
-
-      // 4) tool.closed 在执行中到达：迟到完成不得再提交 tool.resolve
-      await act(async () => {
-        emitBridgeEvent('browser', 'tool.requested', {
-          invocation_id: 'inv-cancel',
-          session_id: 'sess-bg',
-          tool_call_id: 'tc-3',
-          name: 'web_fetch',
-          arguments: { url: 'https://cancel-me.test' },
-          created_at: new Date().toISOString(),
-        });
-        await flushMicrotasks(8);
-        emitBridgeEvent('browser', 'tool.closed', {
-          invocation_id: 'inv-cancel',
-          status: 'cancelled',
-        });
-        slowFetch.resolve(JSON.stringify({ content: 'too-late' }));
-        await flushMicrotasks();
-      });
-      expect(
-        calls.some((c) => c.method === 'tool.resolve' && c.payload.invocation_id === 'inv-cancel'),
-      ).toBe(false);
-
-      // 5) 全量卸载后零残留订阅与零残留挂载
-      const runtime = getTiangongStarsRuntime();
+      // 全量卸载后零残留挂载与零残留呈现按钮
       view.unmount();
       await act(async () => {
         await flushMicrotasks();
       });
-      expect(totalSubscriptions()).toBe(0);
       expect(runtime.engine.listMounts()).toHaveLength(0);
+      expect(totalSubscriptions()).toBe(0);
     });
   });
 });

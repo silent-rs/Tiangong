@@ -919,7 +919,8 @@
             return null;
         },
 
-        locateElement: function(query, options) {
+        // Structured result for browser tools; locateElement below returns a DOM node.
+        locateElementInfo: function(query, options) {
             var result = this._locateElement(query, options || {});
             if (!result.ok) {
                 return {
@@ -1343,6 +1344,17 @@
             return result;
         },
 
+        // Tool-facing fill: an explicit component selector should not be treated as a text input.
+        fillToolField: function(selector, value, strategy) {
+            var matches = this._queryAll(selector);
+            if (matches && matches.length === 1 && this._matches(matches[0], '.ant-select,.ant-picker,.el-select,.el-date-editor')) {
+                return this.fillComponent(selector, value);
+            }
+            var result = this.fillField(selector, value, strategy);
+            if (result.ok || (result.candidates && result.candidates.length)) return result;
+            var component = this.fillComponent(selector, value);
+            return component.ok ? component : result;
+        },
         // UI 库组件填写（多步交互，异步返回）
         fillComponent: function(selector, value) {
             var located = this._locateElement(selector, { action: 'fill', components: true, componentOnly: true });

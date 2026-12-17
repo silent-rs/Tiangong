@@ -1351,7 +1351,7 @@ async fn run_plugin_auto_upgrade(app_handle: tauri::AppHandle) -> anyhow::Result
     };
     let upgrades: Vec<String> = available
         .into_iter()
-        .filter(|plugin| plugin.update_available && plugin.installed_enabled)
+        .filter(|plugin| plugin.supported && plugin.update_available && plugin.installed_enabled)
         .map(|plugin| plugin.id)
         .collect();
     if upgrades.is_empty() {

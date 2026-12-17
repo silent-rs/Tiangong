@@ -45,6 +45,9 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
     // 仅对已通过官方发布者签名校验的同名插件保留宿主直启；第三方、自签和
     // 本地插件不得按名称获得例外。通信仍固定使用 stdio，生命周期仍由宿主管理。
     let accessibility_host_child = official_signed && plugin_id == "computer-use";
+    // macOS 官方浏览器自己承载图形窗口；仅已验证签名的原生 sidecar 可直启。
+    let browser_window_slot = cfg!(target_os = "macos") && plugin_id == "browser";
+    let browser_host_child = browser_window_slot && official_signed;
     // 命令执行位：每请求一次性进程（独立工作区与沙箱），且必须官方签名——
     // 未签名的同名插件在连接构造时即拒绝启动。
     let command_execution_slot = plugin_id == "command";
@@ -70,9 +73,9 @@ pub fn execution_policy(plugin_id: &str, official_signed: bool) -> HostExecution
         .with_macos_rules(macos_unified_os_permission_rules());
     policy.allow_user_cache_write = git_workflow;
     policy.plugin_dev_write = plugin_dev_write;
-    policy.sandbox = !accessibility_host_child;
+    policy.sandbox = !(accessibility_host_child || browser_host_child);
     policy.ephemeral_sidecar = command_execution_slot;
-    policy.require_official_signature = command_execution_slot;
+    policy.require_official_signature = command_execution_slot || browser_window_slot;
     // 官方 terminal / command 额外保留无头浏览器运行时（org.chromium.*）及
     // terminal 的顶层文件型钥匙串受限写入原语（不放行 <UUID> 本地/iCloud 子目录）。
     if official_terminal {
@@ -247,6 +250,19 @@ mod tests {
         for id in ["terminal", "command", "mcp", "unknown-third-party"] {
             assert!(execution_policy(id, true).sandbox, "官方 {id} 不应获得例外");
         }
+    }
+
+    #[test]
+    fn browser_gui_host_child_requires_official_macos_package() {
+        let verified = execution_policy("browser", true);
+        let unsigned = execution_policy("browser", false);
+        assert_eq!(verified.sandbox, !cfg!(target_os = "macos"));
+        assert_eq!(
+            unsigned.require_official_signature,
+            cfg!(target_os = "macos")
+        );
+        assert!(unsigned.sandbox);
+        assert!(execution_policy("browser-lookalike", true).sandbox);
     }
 
     #[test]

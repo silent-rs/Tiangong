@@ -1,36 +1,136 @@
-// 开发期打包：构建 UI 并组装可直接「导入本地插件」的插件包目录（release/）。
-// 产物 = plugin.json + dist/（不含源码与 node_modules），走天工正式导入流程
-// （清单校验 → 事务安装 → 注册表加载），用于开发验证的完整闭环。
-import { cpSync, copyFileSync, existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+// Build an importable, officially signed native package. Installation is a separate trust boundary.
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { parseArgs } from 'node:util';
 
-const root = dirname(fileURLToPath(import.meta.url));
-const pluginRoot = join(root, '..');
-const release = join(pluginRoot, 'release');
-
-console.log('[package] vite build...');
-execSync('yarn build', { cwd: pluginRoot, stdio: 'inherit' });
-
-console.log('[package] 组装插件包 release/...');
-rmSync(release, { recursive: true, force: true });
-mkdirSync(release, { recursive: true });
-cpSync(join(pluginRoot, 'plugin.json'), join(release, 'plugin.json'));
-cpSync(join(pluginRoot, 'dist'), join(release, 'dist'), { recursive: true });
-// 自带 App 图标（plugin.json resources 声明的 assets/）随包分发。
-cpSync(join(pluginRoot, 'assets'), join(release, 'assets'), { recursive: true });
-// 打包即校验：清单与 entry 就位，避免导入时才发现问题
-const manifest = JSON.parse(readFileSync(join(release, 'plugin.json'), 'utf8'));
-const entry = manifest.ui?.contributions?.[0]?.entry;
-if (!entry) throw new Error('plugin.json 缺少 ui.contributions[].entry');
-// 单文件 entry（Vite 产物在 dist/ 下）时复制到 release 根，兼容
-// dist/index.html + entry: index.html 与 dist/ 子目录两种清单布局
-if (!existsSync(join(release, entry)) && existsSync(join(release, 'dist', entry))) {
-  copyFileSync(join(release, 'dist', entry), join(release, entry));
+const plugin = fileURLToPath(new URL('..', import.meta.url));
+const workspace = resolve(plugin, '../..');
+const binary = 'tiangong-plugin-browser-sidecar';
+const { values } = parseArgs({ options: {
+  help: { type: 'boolean', short: 'h' },
+  output: { type: 'string' },
+  'verify-existing': { type: 'string' },
+} });
+if (values.help) {
+  console.log('yarn package [--output <新目录>] | yarn package --verify-existing <包目录>\n默认输出 release-tracked/；不安装、不覆盖已有包。');
+  process.exit(0);
 }
-readFileSync(join(release, entry));
-const fingerprint = `id=${manifest.id} version=${manifest.version} entry=${entry}`;
-writeFileSync(join(release, '.package-info'), `${fingerprint}\n`);
-console.log(`[package] 完成: release/（${fingerprint}）`);
-console.log('[package] 天工「设置 → 插件管理 → 导入本地插件」选择 release 目录');
+
+function ensureNew(path) {
+  try {
+    lstatSync(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new Error(`输出已存在，拒绝覆盖：${path}`);
+}
+
+const buildEnv = { ...process.env };
+delete buildEnv.TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PATH;
+delete buildEnv.TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD;
+const target = 'aarch64-apple-darwin';
+const cargo = (args) => execFileSync('cargo', args, { cwd: workspace, env: buildEnv, stdio: 'inherit' });
+const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
+
+function targetDirectory() {
+  return JSON.parse(execFileSync('cargo', ['metadata', '--no-deps', '--format-version=1', '--locked'], {
+    cwd: workspace, env: buildEnv, encoding: 'utf8',
+  })).target_directory;
+}
+
+function buildVerifier(targetDir) {
+  cargo(['build', '--locked', '--target', target, '-p', 'xtask', '--bin', 'xtask']);
+  return join(targetDir, target, 'debug', 'xtask');
+}
+
+function verifyPackage(xtask, directory) {
+  if (!lstatSync(directory).isDirectory()) throw new Error('包必须是实际目录');
+  const dir = realpathSync(directory);
+  const releasePath = join(dir, 'release.json');
+  for (const path of [releasePath, join(dir, 'release.json.sig')]) {
+    if (!lstatSync(path).isFile()) throw new Error(`签名文件必须是普通文件：${path}`);
+  }
+  execFileSync(xtask, ['verify-official-release', releasePath], { cwd: workspace, env: buildEnv, stdio: 'inherit' });
+  const release = readJson(releasePath);
+  const expected = readJson(join(plugin, 'plugin.json'));
+  if (release.publisher !== 'tiangong-official' || release.id !== expected.id || release.version !== expected.version
+      || release.manifest?.path !== 'plugin.json' || release.sidecar?.path !== binary) {
+    throw new Error('签名包身份、版本或入口与当前浏览器项目不符');
+  }
+  const artifacts = [release.manifest, release.sidecar, ...(release.ui ?? [])];
+  for (const artifact of artifacts) {
+    const path = resolve(dir, artifact.path);
+    if (!path.startsWith(`${dir}${sep}`) || realpathSync(path) !== path || !lstatSync(path).isFile()) {
+      throw new Error(`签名制品路径不安全：${artifact.path}`);
+    }
+    const digest = createHash('sha256').update(readFileSync(path)).digest('hex');
+    if (digest !== artifact.sha256) throw new Error(`签名制品哈希不符：${artifact.path}`);
+  }
+  if (!readFileSync(join(dir, 'plugin.json')).equals(readFileSync(join(plugin, 'plugin.json')))) {
+    throw new Error('已打包的插件清单与当前源码不一致；请保留旧包到其他位置后重新打包');
+  }
+  const signed = new Set(artifacts.map((artifact) => artifact.path));
+  for (const { entry } of expected.ui.contributions) {
+    if (!signed.has(entry)) throw new Error(`UI 入口未签名：${entry}`);
+  }
+  for (const path of Object.values(expected.tool_icons ?? {})) {
+    if (!signed.has(path)) throw new Error(`工具图标未签名：${path}`);
+  }
+}
+
+function main() {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+    throw new Error('浏览器 0.2 原生包需要 macOS Apple Silicon 的原生构建环境');
+  }
+  if (values['verify-existing'] !== undefined) {
+    if (!values['verify-existing'] || values.output !== undefined) {
+      throw new Error('--verify-existing 需要包目录，且不能与 --output 同用');
+    }
+    const directory = resolve(values['verify-existing']);
+    verifyPackage(buildVerifier(targetDirectory()), directory);
+    console.log(`已有浏览器包的官方签名和制品哈希验证通过：${directory}`);
+    return;
+  }
+  const key = process.env.TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PATH;
+  if (!key || !statSync(resolve(key), { throwIfNoEntry: false })?.isFile()) {
+    throw new Error('请设置 TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PATH 指向官方签名私钥文件');
+  }
+  if (values.output === '') throw new Error('--output 不能为空');
+  const requested = values.output === undefined ? join(plugin, 'release-tracked') : resolve(values.output);
+  const release = join(realpathSync(dirname(requested)), basename(requested));
+  ensureNew(release);
+  execFileSync('yarn', ['build'], { cwd: plugin, env: buildEnv, stdio: 'inherit' });
+  const targetDir = targetDirectory();
+  cargo(['build', '--locked', '--release', '--target', target, '-p', binary, '--bin', binary]);
+  const xtask = buildVerifier(targetDir);
+  const staging = mkdtempSync(join(dirname(release), `.${basename(release)}-stage-`));
+  try {
+    for (const path of ['plugin.json', 'dist', 'assets']) {
+      cpSync(join(plugin, path), join(staging, path), { recursive: true });
+    }
+    cpSync(join(targetDir, target, 'release', binary), join(staging, binary));
+    // Only the signing process receives signing credentials.
+    execFileSync(xtask, ['sign-plugin', staging], {
+      cwd: workspace, stdio: 'inherit',
+      env: { ...buildEnv, TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PATH: resolve(key),
+        TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD ?? '' },
+    });
+    verifyPackage(xtask, staging);
+    ensureNew(release);
+    renameSync(staging, release);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  console.log(`已生成官方公钥验签通过的插件包：${release}`);
+}
+
+try {
+  main();
+} catch (error) {
+  console.error(`${values['verify-existing'] === undefined ? '打包' : '已有包验证'}失败：${error.message}`);
+  process.exitCode = 1;
+}

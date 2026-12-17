@@ -1,0 +1,88 @@
+import { afterEach, expect, it } from 'vitest';
+
+const nodeRequire = eval('require') as NodeRequire;
+const { readFileSync } = nodeRequire('fs') as typeof import('fs');
+const { resolve } = nodeRequire('path') as typeof import('path');
+const toolbarPath = resolve(__dirname, '../../../plugins/tiangong-plugin-browser/sidecar/src/toolbar.html');
+const defaults = {
+  url: 'about:blank', title: '', message: '', zoom: 1, loading: false,
+  back: false, forward: false, follow: true, previewDock: false, theme: '',
+};
+
+function mountToolbar() {
+  const html = new DOMParser().parseFromString(readFileSync(toolbarPath, 'utf-8'), 'text/html');
+  const script = html.querySelector('script')!;
+  document.body.replaceChildren(...Array.from(html.body.children).filter((el) => el !== script));
+  const messages: unknown[] = [];
+  const page = {
+    ipc: { postMessage: (wire: string) => messages.push(JSON.parse(wire)) },
+    updateToolbar: (_state: typeof defaults) => {},
+  };
+  let onResize = () => {};
+  class TestResizeObserver {
+    constructor(callback: () => void) { onResize = callback; }
+    observe() {}
+  }
+  new Function('window', 'document', 'ResizeObserver', script.textContent!)(page, document, TestResizeObserver);
+  return {
+    messages,
+    update: (state: Partial<typeof defaults> = {}) => page.updateToolbar({ ...defaults, ...state }),
+    button: (action: string) => document.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)!,
+    address: document.querySelector<HTMLInputElement>('#address')!,
+    submit: () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true })),
+    resize: (height: number) => {
+      document.querySelector('#chrome')!.getBoundingClientRect = () => ({ height }) as DOMRect;
+      onResize();
+    },
+  };
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+  delete document.documentElement.dataset.theme;
+});
+
+it('正式工具栏不显示停靠；源码模拟停靠可使用预览专用入口', () => {
+  const bar = mountToolbar();
+  expect(bar.messages).toEqual([{ action: 'ready' }]);
+  expect(bar.button('toggleDock').hidden).toBe(true);
+  bar.update({ previewDock: true, follow: false });
+  expect(bar.button('toggleDock').hidden).toBe(false);
+  expect(bar.button('toggleDock').textContent).toBe('收回 Tab');
+  bar.button('toggleDock').click();
+  expect(bar.messages.at(-1)).toEqual({ action: 'toggleDock' });
+});
+
+it('同步主题、导航和缩放而不覆盖正在编辑的地址', () => {
+  const bar = mountToolbar();
+  bar.update({ url: 'https://example.org/', title: '页面', zoom: 0.8, back: true, theme: 'dark' });
+  expect(bar.address.value).toBe('https://example.org/');
+  expect(bar.address.title).toBe('页面');
+  expect(document.documentElement.dataset.theme).toBe('dark');
+  expect(bar.button('back').disabled).toBe(false);
+  expect(bar.button('forward').disabled).toBe(true);
+  expect(bar.button('zoomReset').textContent).toBe('80%');
+  bar.address.focus();
+  bar.address.value = 'https://example.com/';
+  bar.update({ url: 'https://example.org/next', loading: true });
+  expect(bar.address.value).toBe('https://example.com/');
+  bar.submit();
+  expect(bar.messages.at(-1)).toEqual({ action: 'navigate', url: 'https://example.com/' });
+});
+
+it('上报内容高度，只在有消息时显示状态行', () => {
+  const bar = mountToolbar();
+  const status = document.querySelector<HTMLElement>('#status')!;
+  bar.resize(43);
+  bar.resize(43);
+  bar.update({ message: '正在加载…' });
+  expect(status.hidden).toBe(false);
+  bar.resize(68.2);
+  bar.update();
+  expect(status.hidden).toBe(true);
+  bar.resize(43);
+  expect(bar.messages).toEqual([
+    { action: 'ready' }, { action: 'resize', height: 43 },
+    { action: 'resize', height: 69 }, { action: 'resize', height: 43 },
+  ]);
+});

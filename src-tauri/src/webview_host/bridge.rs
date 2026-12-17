@@ -1,4 +1,6 @@
-pub const BRIDGE_SCRIPT: &str = include_str!("js/bridge.js");
+// Compatibility adapter for installed 0.1.x packages. The page helper is owned by the browser plugin.
+pub const BRIDGE_SCRIPT: &str =
+    include_str!("../../../plugins/tiangong-plugin-browser/sidecar/src/page-bridge.js");
 pub const DOCUMENT_STATE_SCRIPT: &str = include_str!("js/document-state.js");
 pub const PAGE_SNAPSHOT_SCRIPT: &str = include_str!("js/page-snapshot.js");
 

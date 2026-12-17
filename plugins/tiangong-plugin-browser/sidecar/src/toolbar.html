@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>浏览器工具栏</title>
+<style>
+  :root { color-scheme: light; font: 13px system-ui; --background: #fff; --foreground: hsl(222.2 47.4% 11.2%); --border: hsl(214.3 31.8% 91.4%); --muted: hsl(210 40% 96.1%); --dim: hsl(215.4 16.3% 46.9%); }
+  :root[data-theme="dark"] { color-scheme: dark; --background: hsl(224 71% 4%); --foreground: hsl(213 31% 91%); --border: hsl(216 34% 17%); --muted: hsl(217.2 32.6% 17.5%); --dim: hsl(215 20.2% 65.1%); }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) { color-scheme: dark; --background: hsl(224 71% 4%); --foreground: hsl(213 31% 91%); --border: hsl(216 34% 17%); --muted: hsl(217.2 32.6% 17.5%); --dim: hsl(215 20.2% 65.1%); }
+  }
+  body { margin: 0; overflow: hidden; background: var(--background); color: var(--foreground); }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  form, .controls, .address { display: flex; align-items: center; min-width: 0; }
+  form { gap: 6px; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  .controls, .address { gap: 4px; }
+  .controls { flex: 0 0 auto; }
+  .address { flex: 1 1 320px; }
+  .divider { width: 1px; height: 18px; margin: 0 2px; background: var(--border); }
+  button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex: 0 0 auto; height: 28px; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; padding: 0 8px; cursor: pointer; }
+  button:hover:not(:disabled), button[aria-pressed="true"] { background: var(--muted); }
+  button:disabled { opacity: .38; cursor: default; }
+  .icon { width: 28px; padding: 0; }
+  .zoom { width: 42px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .globe { width: 16px; height: 16px; flex: 0 0 16px; margin-left: 2px; color: var(--dim); }
+  input { height: 28px; min-width: 0; flex: 1; border: 1px solid var(--border); border-radius: 6px; padding: 0 9px; background: transparent; color: inherit; font: inherit; }
+  input::placeholder { color: var(--dim); }
+  :focus-visible { outline: 2px solid hsl(215 20% 55%); outline-offset: 1px; }
+  #status { padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+  [data-action="reload"][aria-busy="true"] svg { animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { [data-action="reload"][aria-busy="true"] svg { animation: none; } }
+  @media (max-width: 760px) {
+    form { flex-wrap: wrap; gap: 5px; }
+    .controls { width: 100%; overflow-x: auto; scrollbar-width: none; }
+    .controls::-webkit-scrollbar { display: none; }
+    .address { flex-basis: 100%; }
+    .go { width: 28px; padding: 0; }
+    .go span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  }
+</style>
+<div id="chrome">
+  <form id="toolbar">
+    <div class="controls">
+      <button class="icon" type="button" data-action="back" title="后退" aria-label="后退" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 19-7-7 7-7m-7 7h14"/></svg></button>
+      <button class="icon" type="button" data-action="forward" title="前进" aria-label="前进" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 5 7 7-7 7m-7-7h14"/></svg></button>
+      <button class="icon" type="button" data-action="reload" title="刷新" aria-label="刷新" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5m5 0a8 8 0 1 0-2.3 5.7"/></svg></button>
+      <span class="divider" aria-hidden="true"></span>
+      <button class="icon" type="button" data-action="zoomOut" title="缩小" aria-label="缩小"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3M8 11h6"/></svg></button>
+      <button class="zoom" type="button" data-action="zoomReset" title="重置为 100%" aria-label="重置缩放">100%</button>
+      <button class="icon" type="button" data-action="zoomIn" title="放大" aria-label="放大"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3M8 11h6m-3-3v6"/></svg></button>
+      <button type="button" data-action="toggleDock" hidden>弹出 Tab</button>
+    </div>
+    <div class="address">
+      <svg class="globe" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 0 0 20 15 15 0 0 0 0-20Z"/></svg>
+      <input id="address" type="text" inputmode="url" aria-label="页面地址" placeholder="输入 URL..." spellcheck="false" autocomplete="off">
+      <button class="go" type="submit" title="进入" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 10 5 5-5 5M4 4v7a4 4 0 0 0 4 4h12"/></svg><span>进入</span></button>
+    </div>
+  </form>
+  <div id="status" role="status" hidden></div>
+</div>
+<script>
+'use strict';
+const chrome = document.getElementById('chrome');
+const address = document.getElementById('address');
+const status = document.getElementById('status');
+const buttons = Object.fromEntries(Array.from(document.querySelectorAll('[data-action]'), button => [button.dataset.action, button]));
+const go = document.querySelector('.go');
+const send = (action, data = {}) => window.ipc.postMessage(JSON.stringify({action, ...data}));
+address.addEventListener('input', () => { go.disabled = !address.value.trim(); });
+document.getElementById('toolbar').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!address.value.trim()) return;
+  send('navigate', {url: address.value});
+  address.blur();
+});
+for (const [action, button] of Object.entries(buttons)) button.addEventListener('click', () => send(action));
+window.updateToolbar = ({url, title, message, zoom, loading, back, forward, follow, previewDock, theme}) => {
+  if (theme) document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+  if (url && document.activeElement !== address) address.value = url === 'about:blank' ? '' : url;
+  address.title = title || '';
+  go.disabled = !address.value.trim();
+  buttons.back.disabled = !back;
+  buttons.forward.disabled = !forward;
+  buttons.reload.disabled = !url || url === 'about:blank';
+  buttons.reload.setAttribute('aria-busy', String(loading));
+  buttons.zoomOut.disabled = zoom <= 0.25 + 1e-6;
+  buttons.zoomIn.disabled = zoom >= 5 - 1e-6;
+  buttons.zoomReset.textContent = `${Math.round(zoom * 100)}%`;
+  buttons.toggleDock.hidden = !previewDock;
+  buttons.toggleDock.textContent = follow ? '弹出 Tab' : '收回 Tab';
+  status.textContent = message || '';
+  status.hidden = !message;
+};
+let lastHeight = 0;
+function measure() {
+  const height = Math.ceil(chrome.getBoundingClientRect().height);
+  if (height !== lastHeight) {
+    lastHeight = height;
+    send('resize', {height});
+  }
+}
+new ResizeObserver(measure).observe(chrome);
+send('ready');
+</script>
+</html>

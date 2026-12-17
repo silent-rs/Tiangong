@@ -7,7 +7,7 @@
   ],
   "permissions": [
     "tool.provide",
-    "webview.use",
+    "sidecar.invoke",
     "bridge.call",
     "app.use"
   ],
@@ -17,10 +17,7 @@
   "capabilities": {
     "tools": true,
     "prompt": true,
-    "events": [
-      "tool.*",
-      "webview.event"
-    ]
+    "events": []
   },
   "tools": [
     {
@@ -90,7 +87,7 @@
     },
     {
       "name": "web_fetch",
-      "description": "使用内嵌浏览器获取 URL 内容。支持 HTTP/HTTPS 网页和本地 file:// 或绝对路径的 HTML 文件。正文超过 max_chars 时保留头尾、中间省略（标注被省略的 offset 区间），需要细节时用 web_page_text 读取或搜索。",
+      "description": "用浏览器插件读取 HTTP/HTTPS 网页。正文超过 max_chars 时保留头尾；open=true 时显示对应标签。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -240,13 +237,13 @@
     "浏览器工具使用规范：获取网页内容用 web_fetch（用户明确要求打开浏览器时设 open=true）；页面正文推送与 web_fetch 结果有长度上限，超长时保留头尾并标注省略区间，需要被省略的内容时主动调用 web_page_text（按 offset 分段读取或按 keyword 搜索），不要凭推送片段臆测全文；需要向用户展示页面时用 browser_open（打开浏览器面板并导航）；用户要求收起浏览器或浏览任务完成时用 browser_close（关闭浏览器面板）；在当前页面查询元素用 web_query_dom（CSS 选择器）；点击用 web_click；表单先用 web_form_extract 提取再用 web_form_fill 填写；不确定元素位置时用 web_locate_element 定位候选。"
   ],
   "ui": {
-    "sandbox": "webview",
+    "sandbox": "shadow",
     "contributions": [
       {
         "slot": "extension.tab",
         "id": "browser",
         "title": "浏览器",
-        "description": "嵌入式浏览器（webview 容器原语 + 插件管理界面）",
+        "description": "插件自有浏览器窗口：整 Tab 弹出与跟随停靠",
         "icon": "assets/icon.svg",
         "entry": "dist/index.html",
         "open_mode": "multi",
@@ -273,5 +270,13 @@
     "web_form_fill": "填写表单",
     "web_locate_element": "定位页面元素",
     "*": "浏览器操作"
+  },
+  "sidecar": {
+    "binary": "tiangong-plugin-browser-sidecar",
+    "transport_protocol": "0.1.0",
+    "business_protocol": 1,
+    "startup_timeout_ms": 15000,
+    "request_timeout_ms": 60000,
+    "lifecycle": "resident"
   }
 }

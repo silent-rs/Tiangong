@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Tiangong Browser Fixture</title>
+<main>
+  <h1>Tiangong Browser Fixture</h1>
+  <p>preview marker</p>
+  <p>Type in the field, then pop out and re-dock the tab. The value should stay.</p>
+  <form>
+    <label for="demo-name">Test name</label>
+    <input id="demo-name" name="demo-name" autocomplete="off">
+    <button id="demo-action" type="button">Test click</button>
+  </form>
+  <p id="demo-result" role="status">waiting</p>
+  <a href="/second">Second test page</a>
+</main>
+<script>
+document.getElementById('demo-action').addEventListener('click', () => {
+  document.getElementById('demo-result').textContent = 'clicked: ' + document.getElementById('demo-name').value;
+});
+</script>
+</html>

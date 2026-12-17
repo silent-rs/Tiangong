@@ -10576,6 +10576,7 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-app-kit",
+ "objc2-foundation",
  "open",
  "psl",
  "reqwest 0.13.4",
@@ -10913,6 +10914,28 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "tiangong-plugin-browser-sidecar"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "core-foundation 0.10.1",
+ "core-graphics",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "scru128",
+ "serde",
+ "serde_json",
+ "tao",
+ "tiangong-plugin-sidecar",
+ "tokio",
+ "url",
+ "wry",
 ]
 
 [[package]]
