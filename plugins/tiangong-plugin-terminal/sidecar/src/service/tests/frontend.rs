@@ -84,6 +84,88 @@ async fn instance_closed_兜底回收幂等且校验归属() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instance_closed_清理附着表与活动工具且不影响同会话其他终端() {
+    let cwd = tempfile::tempdir().expect("创建测试目录失败");
+    let workspace = cwd.path().to_string_lossy().to_string();
+    let service = TerminalService::new();
+
+    for id in ["tty-a", "tty-b"] {
+        service
+            .spawn_session(SpawnRequest {
+                session_id: Some(id.to_string()),
+                cmd: String::new(),
+                args: Vec::new(),
+                script: None,
+                cwd: Some(workspace.clone()),
+                scope_id: Some("session-multi".to_string()),
+                reserve: false,
+                cols: default_cols(),
+                rows: default_rows(),
+            })
+            .expect("建立终端失败");
+        service
+            .attach_frontend(TerminalBindingRequest {
+                scope_id: "session-multi".to_string(),
+                session_id: id.to_string(),
+            })
+            .expect("登记附着失败");
+    }
+    service.active_tools.lock().unwrap().insert(
+        "req-a".to_string(),
+        ActiveTool {
+            terminal_id: "tty-a".to_string(),
+        },
+    );
+    service.active_tools.lock().unwrap().insert(
+        "req-b".to_string(),
+        ActiveTool {
+            terminal_id: "tty-b".to_string(),
+        },
+    );
+
+    let closed = service
+        .dispatch(Request::new(
+            "instanceClosed",
+            serde_json::json!({
+                "session_id": "session-multi",
+                "instance_id": "tty-a",
+            }),
+        ))
+        .await;
+    assert!(closed.success, "instanceClosed 应成功: {closed:?}");
+
+    assert!(service.with_session("tty-a", |_| Ok(())).is_err());
+    assert!(service.with_session("tty-b", |_| Ok(())).is_ok());
+    assert!(!service.frontend_attached.lock().unwrap().contains("tty-a"));
+    assert!(service.frontend_attached.lock().unwrap().contains("tty-b"));
+    assert!(
+        !service
+            .confirmed_frontend_tabs
+            .lock()
+            .unwrap()
+            .get("session-multi")
+            .is_some_and(|set| set.contains("tty-a"))
+    );
+    assert!(
+        service
+            .confirmed_frontend_tabs
+            .lock()
+            .unwrap()
+            .get("session-multi")
+            .is_some_and(|set| set.contains("tty-b"))
+    );
+    assert!(!service.active_tools.lock().unwrap().contains_key("req-a"));
+    assert!(service.active_tools.lock().unwrap().contains_key("req-b"));
+
+    service
+        .kill_session(SessionIdRequest {
+            session_id: "tty-b".to_string(),
+        })
+        .expect("清理测试终端失败");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_command_不等前端附着即执行_历史重放兜底() {
     let cwd = tempfile::tempdir().expect("创建测试目录失败");
     let workspace = cwd.path().to_string_lossy().to_string();

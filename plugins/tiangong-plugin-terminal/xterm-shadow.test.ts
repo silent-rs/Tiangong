@@ -108,4 +108,59 @@ describe('xterm.js shadow DOM 兼容性', () => {
     }));
     view.dispose();
   });
+
+  it('dispose 后阻止迟到的 write 回调、onData 与 sidecar.event 再触发桥接调用', async () => {
+    const host = document.createElement('div');
+    host.attachShadow({ mode: 'open' });
+    const shadowBody = document.createElement('div');
+    host.shadowRoot!.appendChild(shadowBody);
+
+    let pendingWriteCb: (() => void) | undefined;
+    let onDataCb: ((data: string) => void) | undefined;
+    let eventHandler: ((payload: string) => void) | undefined;
+    const { Terminal } = await import('@xterm/xterm');
+    (Terminal as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(function () {
+      return {
+        loadAddon: vi.fn(),
+        open: vi.fn(),
+        reset: vi.fn(),
+        focus: vi.fn(),
+        write: vi.fn((_data: string, cb?: () => void) => {
+          pendingWriteCb = cb;
+        }),
+        dispose: vi.fn(),
+        onData: vi.fn((cb: (data: string) => void) => {
+          onDataCb = cb;
+          return { dispose: vi.fn() };
+        }),
+        buffer: { active: { baseY: 0, getLine: vi.fn() } },
+        rows: 24,
+        cols: 80,
+        scrollToBottom: vi.fn(),
+        refresh: vi.fn(),
+      };
+    });
+
+    const call = vi.fn().mockResolvedValue('{}');
+    const bridge = {
+      call,
+      on: vi.fn((channel: string, handler: (payload: string) => void) => {
+        if (channel === 'sidecar.event') eventHandler = handler;
+        return () => {};
+      }),
+    };
+    const view = createTerminalView(shadowBody, bridge);
+    view.attach('tty-late', 'boot');
+    call.mockClear();
+
+    view.dispose();
+    // 模拟销毁后迟到触发的 write 回调、输入与事件：均不得再发桥接请求。
+    pendingWriteCb?.();
+    onDataCb?.('ls\r');
+    eventHandler?.(JSON.stringify({
+      channel: 'terminal.output',
+      payload: JSON.stringify({ session_id: 'tty-late', data: 'after-dispose' }),
+    }));
+    expect(call).not.toHaveBeenCalled();
+  });
 });

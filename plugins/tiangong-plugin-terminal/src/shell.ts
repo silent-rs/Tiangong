@@ -3,13 +3,12 @@ import type { HostBridge } from '@tiangong/plugin-sdk';
 /**
  * 终端插件 TS 壳（视图辅助层）。
  *
- * 工具编排（command/run_shell/terminal 的 action 模式）已下沉 sidecar，
- * 并由握手 capabilities 注册 Handler：
+ * 工具编排（run_command / terminal）已下沉 sidecar，并由握手 capabilities 注册 Handler：
  * 宿主直连 sidecar 执行，不经 tool.requested 页面竞争接应。本文件只保留
- * 视图共用的 sidecar 直调封装与 PTY 会话注册表。
+ * 视图共用的 sidecar 直调封装、桥接销毁判定、单实例关闭与 PTY 会话注册表。
  */
 
-/** 插件内共享的 PTY 会话注册表（视图恢复与附着用）。 */
+/** 插件内共享的 PTY 会话注册表（视图恢复与退出清理用）。 */
 export interface TerminalSessionInfo {
   session_id: string;
   /** 关联的会话（作用域）ID。 */
@@ -17,15 +16,12 @@ export interface TerminalSessionInfo {
   created_at: number;
 }
 
-// multi 模式下每个终端顶部标签都挂载一个实例，注册表挂主文档 window
-// 供各实例共同使用。
+// multi 模式下每个终端顶部标签都挂载一个实例，注册表挂当前窗口 window
+// 供同窗实例共享；跨窗口（弹出窗 / 主窗）实例生命周期一律按业务 instance_id
+// 独立归属，绝不用单窗局部标签集去做整会话 GC（否则弹出或关闭单窗标签会误杀其他窗口 PTY）。
 type TerminalToolWindow = Window & {
   __tiangongTerminalSessions?: Map<string, TerminalSessionInfo>;
-  __tiangongTerminalFrontendTabs?: Map<string, Set<string>>;
-  __tiangongTerminalGcTimers?: Map<string, number>;
 };
-
-const TERMINAL_GC_SYNC_DELAY_MS = 500;
 
 function sessionRegistry(): Map<string, TerminalSessionInfo> {
   const shared = window as TerminalToolWindow;
@@ -33,71 +29,36 @@ function sessionRegistry(): Map<string, TerminalSessionInfo> {
     ?? (shared.__tiangongTerminalSessions = new Map());
 }
 
-function frontendTabRegistry(): Map<string, Set<string>> {
-  const shared = window as TerminalToolWindow;
-  return shared.__tiangongTerminalFrontendTabs
-    ?? (shared.__tiangongTerminalFrontendTabs = new Map());
+/** 识别容器卸载 / 繁星视图销毁导致的桥接失效错误（旧容器与繁星双口径）。 */
+export function isDisposedBridgeError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('bridge 已随容器卸载')
+    || message.includes('桥接已随挂载容器销毁');
 }
 
-function gcTimerRegistry(): Map<string, number> {
-  const shared = window as TerminalToolWindow;
-  return shared.__tiangongTerminalGcTimers
-    ?? (shared.__tiangongTerminalGcTimers = new Map());
-}
-
-function liveFrontendTabs(scopeId: string): string[] {
-  return [...(frontendTabRegistry().get(scopeId) ?? [])].sort();
-}
-
-function submitTerminalGc(bridge: HostBridge, scopeId: string): Promise<Record<string, unknown>> {
-  return sidecarCall(bridge, 'terminalGc', {
-    session_id: scopeId,
-    live_terminal_ids: liveFrontendTabs(scopeId),
+/**
+ * 用户明确关闭单个终端标签时，按 `(scopeId, sessionId)` 精确请求 sidecar 释放该实例 PTY。
+ *
+ * - 只关闭本实例，绝不影响同会话在主窗或其他独立弹出窗口中的其余终端；
+ * - 宿主移除标签后还会向 sidecar 发出幂等的 `instanceClosed` 作为最终兜底；
+ * - 异步错误不阻断前端标签关闭，容器销毁竞态静默忽略。
+ */
+export function closeTerminalInstance(
+  bridge: HostBridge,
+  scopeId: string,
+  sessionId: string,
+): void {
+  const normalizedScope = scopeId.trim();
+  const normalizedSession = sessionId.trim();
+  if (!normalizedScope || !normalizedSession) return;
+  void sidecarCall(bridge, 'terminalClose', {
+    scope_id: normalizedScope,
+    session_id: normalizedSession,
+  }).catch((error) => {
+    if (!isDisposedBridgeError(error)) {
+      console.warn('[terminal] 关闭终端实例失败:', error);
+    }
   });
-}
-
-/** 新标签登记后合并同一轮挂载，再提交该会话的完整存活集合。 */
-export function registerFrontendTerminalTab(
-  bridge: HostBridge,
-  scopeId: string,
-  sessionId: string,
-): void {
-  if (!scopeId || !sessionId) return;
-  const tabs = frontendTabRegistry().get(scopeId) ?? new Set<string>();
-  const added = !tabs.has(sessionId);
-  tabs.add(sessionId);
-  frontendTabRegistry().set(scopeId, tabs);
-  if (!added) return;
-
-  const timers = gcTimerRegistry();
-  const current = timers.get(scopeId);
-  if (current !== undefined) window.clearTimeout(current);
-  timers.set(scopeId, window.setTimeout(() => {
-    timers.delete(scopeId);
-    void submitTerminalGc(bridge, scopeId)
-      .catch((error) => console.warn('[terminal] 新建标签 GC 对账失败:', error));
-  }, TERMINAL_GC_SYNC_DELAY_MS));
-}
-
-/** 用户明确关闭标签：从存活集合移除并立即提交；失败不阻止前端关闭。 */
-export function closeFrontendTerminalTab(
-  bridge: HostBridge,
-  scopeId: string,
-  sessionId: string,
-): void {
-  if (!scopeId || !sessionId) return;
-  const tabs = frontendTabRegistry().get(scopeId);
-  tabs?.delete(sessionId);
-  if (tabs?.size === 0) frontendTabRegistry().delete(scopeId);
-
-  const timers = gcTimerRegistry();
-  const current = timers.get(scopeId);
-  if (current !== undefined) {
-    window.clearTimeout(current);
-    timers.delete(scopeId);
-  }
-  void submitTerminalGc(bridge, scopeId)
-    .catch((error) => console.warn('[terminal] 关闭标签 GC 对账失败:', error));
 }
 
 /** 供 TerminalView 复用的 sidecar 直调封装。 */
@@ -110,5 +71,5 @@ export async function sidecarCall(
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-/** PTY 会话注册表访问（视图间共享）。 */
+/** PTY 会话注册表访问（同窗视图间共享）。 */
 export const terminalSessions = sessionRegistry();
