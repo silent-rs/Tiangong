@@ -12,6 +12,16 @@ const runtime = getShadowHostRuntime();
 const root = runtime?.root ?? document;
 const container = root.querySelector<HTMLElement>('#app');
 if (container) {
+  if (runtime) {
+    container.style.display = 'block';
+    container.style.width = '100%';
+    container.style.height = '100%';
+    container.style.minWidth = '0';
+    container.style.minHeight = '0';
+  }
   const app = createApp(App);
   app.mount(container);
+  runtime?.registerCleanup(() => {
+    app.unmount();
+  });
 }

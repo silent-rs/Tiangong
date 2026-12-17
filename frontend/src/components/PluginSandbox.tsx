@@ -52,7 +52,7 @@ export function PluginSandbox({
 }: PluginSandboxProps) {
   const runtime = useContext(StarsRuntimeContext);
   const starsMeta = useMemo(() => parseStarsPluginMeta(html), [html]);
-  if (runtime !== null && starsMeta !== null && sandbox !== 'native' && sandbox !== 'webview') {
+  if (runtime !== null && starsMeta !== null && sandbox !== 'native') {
     if (!runtime || runtime.host.disposed) return null;
     return (
       <StarsSlotView

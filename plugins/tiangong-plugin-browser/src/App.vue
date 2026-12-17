@@ -21,8 +21,13 @@ import {
   createTiangongBridge,
   getShadowHostRuntime,
   type HostBridge,
-  type HostContext,
 } from '@tiangong/plugin-sdk';
+import {
+  GLOBAL_SCOPE,
+  isDisposedBridgeError,
+  isGenericBackgroundShell,
+  readHostContext,
+} from './host-context';
 
 interface BrowserTab {
   id: string;
@@ -61,7 +66,6 @@ interface WebviewEvent {
 }
 
 const DEFAULT_URL = 'about:blank';
-const GLOBAL_SCOPE = '__global__';
 const HISTORY_PAGE_SIZE = 20;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 5;
@@ -90,9 +94,11 @@ let observer: ResizeObserver | null = null;
 let syncTimer = 0;
 let noticeTimer = 0;
 let cleaned = false;
+let hasAppliedContext = false;
 let panelVisible = false;
 let currentScope = GLOBAL_SCOPE;
 let contextTicket = 0;
+let historyTicket = 0;
 const cleanups: Array<() => void> = [];
 
 const hasPage = computed(() => Boolean(page.value && !isBlankBrowserUrl(page.value.url)));
@@ -132,10 +138,11 @@ function formatTime(timestamp: number): string {
 }
 
 function showNotice(text: string, kind: 'error' | 'info' = 'error'): void {
+  if (cleaned) return;
   window.clearTimeout(noticeTimer);
   notice.value = { kind, text };
   noticeTimer = window.setTimeout(() => {
-    notice.value = null;
+    if (!cleaned) notice.value = null;
   }, 5_000);
 }
 
@@ -167,27 +174,39 @@ async function refreshPage(): Promise<void> {
   applySnapshot(await callWebview<WebviewSnapshot>('webview.tabs'));
 }
 
-async function refreshTabHistory(tabId = instanceId.value): Promise<void> {
+async function refreshTabHistory(
+  tabId = instanceId.value,
+  scope = currentScope,
+): Promise<void> {
   if (!tabId) {
     tabHistory.value = { tab_id: '', entries: [], current_index: -1 };
     return;
   }
   try {
-    const result = await callWebview<TabHistory>('webview.tabHistory', { tab_id: tabId });
-    if (tabId === instanceId.value) tabHistory.value = result;
+    const result = await callWebview<TabHistory>('webview.tabHistory', { tab_id: tabId }, scope);
+    if (!cleaned && tabId === instanceId.value && scope === currentScope) {
+      tabHistory.value = result;
+    }
   } catch {
-    if (tabId === instanceId.value) {
+    if (!cleaned && tabId === instanceId.value && scope === currentScope) {
       tabHistory.value = { tab_id: tabId, entries: [], current_index: -1 };
     }
   }
 }
 
-async function refreshZoom(): Promise<void> {
+async function refreshZoom(
+  tabId = instanceId.value,
+  scope = currentScope,
+): Promise<void> {
   try {
-    const result = await callWebview<{ scale?: number }>('webview.getZoom');
-    zoom.value = typeof result.scale === 'number' ? result.scale : 1;
+    const result = await callWebview<{ scale?: number }>('webview.getZoom', {}, scope);
+    if (!cleaned && tabId === instanceId.value && scope === currentScope) {
+      zoom.value = typeof result.scale === 'number' ? result.scale : 1;
+    }
   } catch {
-    zoom.value = 1;
+    if (!cleaned && tabId === instanceId.value && scope === currentScope) {
+      zoom.value = 1;
+    }
   }
 }
 
@@ -202,7 +221,7 @@ async function hideInstance(
 async function showInstance(): Promise<boolean> {
   const host = contentRef.value;
   const tabId = instanceId.value;
-  if (!host || !bridge.value || !tabId || !panelVisible || showHistoryModal.value) return false;
+  if (cleaned || !host || !bridge.value || !tabId || !panelVisible || showHistoryModal.value) return false;
   const rect = host.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return false;
   await callWebview('webview.instanceShow', {
@@ -212,22 +231,26 @@ async function showInstance(): Promise<boolean> {
     width: rect.width,
     height: rect.height,
   });
-  return true;
+  return !cleaned;
 }
 
 async function syncPosition(): Promise<void> {
+  if (cleaned) return;
   await showInstance().catch(() => {});
 }
 
 function scheduleSync(): void {
+  if (cleaned) return;
   void syncPosition();
   window.clearTimeout(syncTimer);
-  syncTimer = window.setTimeout(() => void syncPosition(), 120);
+  syncTimer = window.setTimeout(() => {
+    if (!cleaned) void syncPosition();
+  }, 120);
 }
 
 async function navigateTo(raw: string): Promise<void> {
   const target = normalizeBrowserUrl(raw);
-  if (!target || !ready.value) return;
+  if (!target || !ready.value || cleaned) return;
   isLoading.value = true;
   notice.value = null;
   try {
@@ -236,11 +259,13 @@ async function navigateTo(raw: string): Promise<void> {
       return;
     }
     const snapshot = await callWebview<WebviewSnapshot>('webview.navigate', { url: target });
+    if (cleaned) return;
     applySnapshot(snapshot);
     if (isBlankBrowserUrl(target)) isLoading.value = false;
     scheduleSync();
   } catch (error) {
     isLoading.value = false;
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`无法打开页面：${String(error)}`);
   }
 }
@@ -264,7 +289,7 @@ async function stopAnnotation(): Promise<void> {
 }
 
 async function navigationAction(method: 'webview.back' | 'webview.forward' | 'webview.reload'): Promise<void> {
-  if (!ready.value || !instanceId.value) return;
+  if (!ready.value || !instanceId.value || cleaned) return;
   isLoading.value = true;
   try {
     if (!await showInstance()) {
@@ -272,37 +297,45 @@ async function navigationAction(method: 'webview.back' | 'webview.forward' | 'we
       return;
     }
     await callWebview(method);
+    if (cleaned) return;
     scheduleSync();
   } catch (error) {
     isLoading.value = false;
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`页面操作失败：${String(error)}`);
   }
 }
 
 async function setZoom(scale: number): Promise<void> {
   await stopAnnotation();
+  if (cleaned) return;
   try {
     if (!await showInstance()) return;
     const result = await callWebview<{ scale?: number }>('webview.setZoom', { scale });
+    if (cleaned) return;
     zoom.value = result.scale ?? scale;
   } catch (error) {
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`调整缩放失败：${String(error)}`);
   }
 }
 
 async function resetZoom(): Promise<void> {
   await stopAnnotation();
+  if (cleaned) return;
   try {
     if (!await showInstance()) return;
     const result = await callWebview<{ scale?: number }>('webview.resetZoom');
+    if (cleaned) return;
     zoom.value = result.scale ?? 1;
   } catch (error) {
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`重置缩放失败：${String(error)}`);
   }
 }
 
 async function toggleAnnotation(): Promise<void> {
-  if (!hasPage.value) return;
+  if (!hasPage.value || cleaned) return;
   try {
     if (annotationActive.value) {
       await stopAnnotation();
@@ -311,67 +344,81 @@ async function toggleAnnotation(): Promise<void> {
       await callWebview('webview.eval', {
         js: 'window.__tiangong_bridge.annotation.start("rect")',
       });
+      if (cleaned) return;
       annotationActive.value = true;
     }
   } catch (error) {
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`批注操作失败：${String(error)}`);
   }
 }
 
 async function extractAnnotations(): Promise<void> {
+  if (cleaned) return;
   try {
     if (!await showInstance()) return;
     const result = await callWebview<{
       elements?: Array<{ elements?: ExtractedElement[] }>;
     }>('webview.annotationExtract');
+    if (cleaned) return;
     const elements = (result.elements ?? []).flatMap((entry) => entry.elements ?? []);
     extractedElements.value = elements;
     if (elements.length === 0) showNotice('没有提取到框选元素', 'info');
   } catch (error) {
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`提取批注失败：${String(error)}`);
   }
 }
 
-async function loadGlobalHistory(offset: number): Promise<void> {
-  if (globalHistoryLoading.value) return;
+async function loadGlobalHistory(offset: number, ticket = historyTicket): Promise<void> {
+  if (cleaned || globalHistoryLoading.value || ticket !== historyTicket) return;
   globalHistoryLoading.value = true;
   try {
     const entries = await callWebview<HistoryEntry[]>('webview.globalHistory', {
       offset,
       limit: HISTORY_PAGE_SIZE,
     });
+    if (cleaned || ticket !== historyTicket) return;
     globalHistoryEntries.value = offset === 0
       ? entries
       : [...globalHistoryEntries.value, ...entries];
     globalHistoryHasMore.value = entries.length >= HISTORY_PAGE_SIZE;
     globalHistoryOffset.value = offset + entries.length;
   } catch (error) {
+    if (cleaned || ticket !== historyTicket || isDisposedBridgeError(error)) return;
     globalHistoryHasMore.value = false;
     showNotice(`加载历史失败：${String(error)}`);
   } finally {
-    globalHistoryLoading.value = false;
+    if (ticket === historyTicket) globalHistoryLoading.value = false;
   }
 }
 
 async function openHistoryModal(): Promise<void> {
-  if (!ready.value) return;
+  if (!ready.value || cleaned) return;
+  const ticket = ++historyTicket;
   await hideInstance();
+  if (cleaned || ticket !== historyTicket) return;
   globalHistoryEntries.value = [];
   globalHistoryOffset.value = 0;
   globalHistoryHasMore.value = true;
+  globalHistoryLoading.value = false;
   showHistoryModal.value = true;
-  void loadGlobalHistory(0);
+  void loadGlobalHistory(0, ticket);
   await nextTick();
-  historyCloseRef.value?.focus();
+  if (!cleaned && ticket === historyTicket) historyCloseRef.value?.focus();
 }
 
 function closeHistoryModal(): void {
   if (!showHistoryModal.value) return;
+  ++historyTicket;
+  globalHistoryLoading.value = false;
   showHistoryModal.value = false;
   scheduleSync();
 }
 
 async function jumpToHistory(targetUrl: string): Promise<void> {
+  ++historyTicket;
+  globalHistoryLoading.value = false;
   showHistoryModal.value = false;
   url.value = targetUrl;
   await navigateTo(targetUrl);
@@ -379,21 +426,27 @@ async function jumpToHistory(targetUrl: string): Promise<void> {
 
 async function deleteHistoryEntry(targetUrl: string, event: Event): Promise<void> {
   event.stopPropagation();
+  if (cleaned) return;
   try {
     await callWebview('webview.globalHistoryDelete', { url: targetUrl });
+    if (cleaned) return;
     globalHistoryEntries.value = globalHistoryEntries.value.filter((entry) => entry.url !== targetUrl);
   } catch (error) {
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`删除历史失败：${String(error)}`);
   }
 }
 
 async function clearGlobalHistory(): Promise<void> {
+  if (cleaned) return;
   try {
     await callWebview('webview.globalHistoryClear');
+    if (cleaned) return;
     globalHistoryEntries.value = [];
     globalHistoryOffset.value = 0;
     globalHistoryHasMore.value = false;
   } catch (error) {
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`清空历史失败：${String(error)}`);
   }
 }
@@ -414,16 +467,19 @@ function expectedScope(): string {
 }
 
 async function handleWebviewEvent(raw: string): Promise<void> {
+  if (cleaned) return;
   let event: WebviewEvent;
   try {
     event = JSON.parse(raw) as WebviewEvent;
   } catch {
     return;
   }
-  if (event.scope !== expectedScope() || !event.payload) return;
+  const expected = expectedScope();
+  if (event.scope !== expected || !event.payload) return;
 
   const { tab_id: tabId, url: eventUrl, title } = event.payload;
   if (!tabId || tabId !== instanceId.value) return;
+  const scope = currentScope;
   if (event.event === 'navigation_started') {
     if (eventUrl) {
       page.value = { id: tabId, url: eventUrl, title: page.value?.title ?? '' };
@@ -438,7 +494,7 @@ async function handleWebviewEvent(raw: string): Promise<void> {
   if (event.event === 'navigation_failed') {
     isLoading.value = false;
     showNotice('页面加载失败');
-    await refreshTabHistory(tabId);
+    await refreshTabHistory(tabId, scope);
     return;
   }
 
@@ -450,8 +506,10 @@ async function handleWebviewEvent(raw: string): Promise<void> {
     };
     url.value = displayUrl(page.value.url);
     isLoading.value = false;
-    await refreshTabHistory(tabId);
-    scheduleSync();
+    await refreshTabHistory(tabId, scope);
+    if (!cleaned && tabId === instanceId.value && scope === currentScope) {
+      scheduleSync();
+    }
   }
 }
 
@@ -475,17 +533,43 @@ function handleKeyDown(event: KeyboardEvent): void {
   }
 }
 
-async function applyHostContext(context: HostContext): Promise<void> {
+async function applyHostContext(raw: unknown): Promise<void> {
+  if (cleaned) return;
+  const next = readHostContext(raw);
+  const nextScope = next.scopeId;
+  const nextGenericBg = isGenericBackgroundShell(next);
+  const nextInstanceId = nextGenericBg ? null : (next.instanceId || null);
+  const nextVisible = Boolean(nextInstanceId && next.visible);
+
+  // 仅主题或工作区变化时（scope/instance/visible 均未变），保持现有浏览与弹窗状态，不重复刷新。
+  if (
+    hasAppliedContext
+    && currentScope === nextScope
+    && instanceId.value === nextInstanceId
+    && panelVisible === nextVisible
+  ) {
+    return;
+  }
+
   const ticket = ++contextTicket;
   const previousScope = currentScope;
   const previousInstanceId = instanceId.value;
-  const nextScope = context.session?.id ?? GLOBAL_SCOPE;
-  const nextInstanceId = context.app?.instance_id ?? null;
-  const nextVisible = context.app?.visible === true;
+  const wasVisible = panelVisible;
 
-  panelVisible = false;
+  hasAppliedContext = true;
+  currentScope = nextScope;
+  instanceId.value = nextInstanceId;
+  panelVisible = nextVisible;
+  ++historyTicket;
+  globalHistoryLoading.value = false;
+  showHistoryModal.value = false;
+  annotationActive.value = false;
+  extractedElements.value = null;
+  isLoading.value = false;
+
   if (
-    previousInstanceId
+    wasVisible
+    && previousInstanceId
     && (
       previousScope !== nextScope
       || previousInstanceId !== nextInstanceId
@@ -495,14 +579,6 @@ async function applyHostContext(context: HostContext): Promise<void> {
     await hideInstance(previousInstanceId, previousScope);
   }
   if (cleaned || ticket !== contextTicket) return;
-
-  currentScope = nextScope;
-  instanceId.value = nextInstanceId;
-  panelVisible = Boolean(nextInstanceId && nextVisible);
-  showHistoryModal.value = false;
-  annotationActive.value = false;
-  extractedElements.value = null;
-  isLoading.value = false;
 
   if (!nextInstanceId) {
     page.value = null;
@@ -520,16 +596,27 @@ async function applyHostContext(context: HostContext): Promise<void> {
     if (cleaned || ticket !== contextTicket) return;
     ready.value = true;
     await showInstance();
-    await Promise.all([refreshZoom(), refreshTabHistory(nextInstanceId)]);
+    if (cleaned || ticket !== contextTicket) return;
+    await Promise.all([
+      refreshZoom(nextInstanceId, nextScope),
+      refreshTabHistory(nextInstanceId, nextScope),
+    ]);
+    if (cleaned || ticket !== contextTicket) return;
     scheduleSync();
   } catch (error) {
-    if (ticket === contextTicket) showNotice(`浏览器初始化失败：${String(error)}`);
+    if (cleaned || ticket !== contextTicket || isDisposedBridgeError(error)) return;
+    showNotice(`浏览器初始化失败：${String(error)}`);
   }
 }
 
 function cleanup(): void {
   if (cleaned) return;
+  const shouldHide = panelVisible && Boolean(instanceId.value);
+  const tabToHide = instanceId.value;
+  const scopeToHide = currentScope;
   cleaned = true;
+  ++contextTicket;
+  ++historyTicket;
   window.clearTimeout(syncTimer);
   window.clearTimeout(noticeTimer);
   observer?.disconnect();
@@ -539,40 +626,53 @@ function cleanup(): void {
   window.removeEventListener('scroll', scheduleSync, true);
   window.removeEventListener('keydown', handleKeyDown, true);
   panelVisible = false;
-  void hideInstance();
+  globalHistoryLoading.value = false;
+  // 可见真实标签卸载（含繁星安全模式旁路与标签关闭）时隐藏宿主悬浮子 webview；
+  // 独立弹出迁移场景中宿主侧会忽略旧窗口的过期隐藏指令，不会误伤目标实例。
+  if (shouldHide && tabToHide) {
+    void hideInstance(tabToHide, scopeToHide);
+  }
 }
 
 onMounted(async () => {
+  const runtime = getShadowHostRuntime();
+  runtime?.registerCleanup(cleanup);
   try {
-    bridge.value = await createTiangongBridge();
-    const runtime = getShadowHostRuntime();
+    const hostBridge = await createTiangongBridge();
+    if (cleaned) return;
+    bridge.value = hostBridge;
 
-    cleanups.push(bridge.value.on('webview.event', (raw) => {
+    cleanups.push(hostBridge.on('webview.event', (raw) => {
       void handleWebviewEvent(raw);
     }));
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(scheduleSync);
+      if (contentRef.value) observer.observe(contentRef.value);
+    }
+    window.addEventListener('resize', scheduleSync);
+    window.addEventListener('scroll', scheduleSync, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+
     if (runtime) {
       cleanups.push(runtime.onContextChange((context) => void applyHostContext(context)));
-      runtime.registerCleanup(cleanup);
     } else {
       currentScope = GLOBAL_SCOPE;
       const snapshot = await callWebview<WebviewSnapshot>('webview.tabs');
+      if (cleaned) return;
       instanceId.value = snapshot.active_tab_id ?? snapshot.tabs?.[0]?.id ?? null;
       panelVisible = Boolean(instanceId.value);
       applySnapshot(snapshot);
       ready.value = Boolean(instanceId.value);
       if (ready.value) {
         await showInstance();
+        if (cleaned) return;
         await Promise.all([refreshZoom(), refreshTabHistory()]);
+        if (cleaned) return;
         scheduleSync();
       }
     }
-
-    observer = new ResizeObserver(scheduleSync);
-    if (contentRef.value) observer.observe(contentRef.value);
-    window.addEventListener('resize', scheduleSync);
-    window.addEventListener('scroll', scheduleSync, true);
-    window.addEventListener('keydown', handleKeyDown, true);
   } catch (error) {
+    if (cleaned || isDisposedBridgeError(error)) return;
     showNotice(`浏览器初始化失败：${String(error)}`);
   }
 });
@@ -654,7 +754,10 @@ onBeforeUnmount(cleanup);
 
 <style scoped>
 :global(#app) {
+  display: block;
+  width: 100%;
   height: 100%;
+  min-width: 0;
   min-height: 0;
 }
 

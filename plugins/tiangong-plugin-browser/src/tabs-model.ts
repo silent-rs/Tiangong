@@ -29,6 +29,10 @@ export class TabsModel {
     this.bridge = bridge;
   }
 
+  detach(): void {
+    this.bridge = null;
+  }
+
   async call<T>(method: string, payload: Record<string, unknown>): Promise<T> {
     if (!this.bridge) throw new Error('浏览器桥接尚未就绪');
     const raw = await this.bridge.call(

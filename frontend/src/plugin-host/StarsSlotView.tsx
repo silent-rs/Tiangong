@@ -165,8 +165,11 @@ export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount 
         : fallbackAnchor;
 
   const autoSize: AutoSizeMode = meta.autoSize ?? defaultAutoSize;
+  // webview 贡献的管理界面（如浏览器地址栏/工具栏）需要与主文档同坐标系
+  // 以同步原生子 webview 位置，与 shadow 同路径走受信任 Shadow 容器渲染。
+  const isShadowHost = sandbox === 'shadow' || sandbox === 'webview';
   const render =
-    sandbox === 'shadow'
+    isShadowHost
       ? {
           kind: 'shadow' as const,
           html,
@@ -191,7 +194,7 @@ export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount 
     anchor,
     ...(meta.selector ? { selector: meta.selector } : {}),
     ...(sessionId && !external ? { scopeId: sessionId } : {}),
-    trust: sandbox === 'shadow' ? ('trusted' as const) : ('sandboxed' as const),
+    trust: isShadowHost ? ('trusted' as const) : ('sandboxed' as const),
     ...(typeof meta.order === 'number' ? { order: meta.order } : {}),
     title: meta.title || title || contributionId,
   };

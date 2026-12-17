@@ -8,6 +8,12 @@ import {
   type ToolInvocation,
   type ToolResolution,
 } from '@tiangong/plugin-sdk';
+import {
+  isDisposedBridgeError,
+  readHostContext,
+  shouldHandleInvocation,
+  type BrowserHostContext,
+} from './host-context';
 import { tabsModel } from './tabs-model';
 
 /**
@@ -80,7 +86,7 @@ async function resolveActive(
   try {
     await tools.resolve({ invocation_id: invocationId, ...resolution });
   } catch (error) {
-    if (state.closed) return;
+    if (state.closed || isDisposedBridgeError(error)) return;
     throw new ToolResolutionError(error);
   }
 }
@@ -129,39 +135,74 @@ async function requestOpenInstance(
   try {
     await openExtensionApp(bridge, { sessionId, instanceId, showPanel });
   } catch (error) {
+    if (isDisposedBridgeError(error)) return;
     console.error('打开浏览器面板失败:', error);
   }
 }
 
 async function main() {
-  const bridge = await createTiangongBridge();
-  await tabsModel.attach(bridge);
   const runtime = getShadowHostRuntime();
-  tabsModel.scope = runtime?.context.session?.id ?? '__global__';
-  await tabsModel.restore().catch(() => {});
-  if (runtime) {
-    const stop = runtime.onContextChange((context) => {
-      const nextScope = context.session?.id ?? '__global__';
-      if (nextScope === tabsModel.scope) return;
-      tabsModel.scope = nextScope;
-      void tabsModel.restore().catch(() => {});
-    });
-    runtime.registerCleanup(stop);
+  let active = true;
+  const cleanups: Array<() => void> = [];
+  const dispose = () => {
+    if (!active) return;
+    active = false;
+    cleanups.splice(0).reverse().forEach((stop) => stop());
+    for (const [invocationId, state] of [...activeInvocations.entries()]) {
+      state.closed = true;
+      releaseInvocation(invocationId);
+    }
+    tabsModel.detach();
+  };
+  runtime?.registerCleanup(dispose);
+
+  let bridge: HostBridge;
+  try {
+    bridge = await createTiangongBridge();
+  } catch (error) {
+    if (!active || isDisposedBridgeError(error)) return;
+    console.error('初始化浏览器工具桥接失败:', error);
+    return;
   }
+  if (!active) return;
+
+  await tabsModel.attach(bridge);
+  if (!active) {
+    tabsModel.detach();
+    return;
+  }
+
+  let currentContext: BrowserHostContext = readHostContext(runtime?.context);
+  tabsModel.scope = currentContext.scopeId;
+  if (runtime) {
+    cleanups.push(runtime.onContextChange((context) => {
+      currentContext = readHostContext(context);
+      tabsModel.scope = currentContext.scopeId;
+    }));
+  }
+  if (!active) {
+    dispose();
+    return;
+  }
+
   const tools = createToolProvider(bridge);
 
   // answered/cancelled/expired 都意味着调用已结束：标记后立即释放认领。
   // 宿主保证同一调用只会出现 requested → closed，闭合后不再重放 requested，
   // 因此无需定时器或永久闭合记录。
-  tools.onClosed((closed: ToolClosed) => {
+  cleanups.push(tools.onClosed((closed: ToolClosed) => {
     const state = activeInvocations.get(closed.invocation_id);
     if (state) state.closed = true;
     releaseInvocation(closed.invocation_id);
-  });
+  }));
 
-  tools.onRequested((invocation: ToolInvocation) => {
-    // multi 模式下每个浏览器顶部标签都会挂载一个页面。宿主事件会送达
-    // 所有实例，按 invocation_id 只允许其中一个实例执行工具。
+  cleanups.push(tools.onRequested((invocation: ToolInvocation) => {
+    if (!active) return;
+    // 多会话与独立弹出窗口隔离：已绑定会话的视图只接应同会话工具调用，
+    // 避免独立弹出窗口误领其他会话调用触发宿主实例归属拒绝。
+    if (!shouldHandleInvocation(currentContext, invocation.session_id)) return;
+    // multi 模式下同会话每个浏览器标签及后台执行壳都会挂载一个页面。
+    // 宿主事件会送达所有实例，按 invocation_id 只允许其中一个实例执行工具。
     if (!claimInvocation(invocation.invocation_id)) return;
     const state: ActiveInvocation = { closed: false };
     activeInvocations.set(invocation.invocation_id, state);
@@ -170,7 +211,7 @@ async function main() {
         // browser_close（面板开关，app.* 原语）：带 tab_id 精确关闭一个
         // 页面，不带则收起整个浏览器面板（用户明确要求或任务完成时）。
         if (invocation.name === 'browser_close') {
-          if (state.closed) return;
+          if (!active || state.closed) return;
           const args = (invocation.arguments ?? {}) as { tab_id?: string };
           await bridge.call(
             'app.close',
@@ -180,6 +221,7 @@ async function main() {
                 : { session_id: invocation.session_id, all: true },
             ),
           );
+          if (!active || state.closed) return;
           await resolveActive(tools, invocation.invocation_id, state, {
             status: 'answered',
             result: {
@@ -206,16 +248,21 @@ async function main() {
           typeof (invocation.arguments as { url?: unknown })?.url === 'string'
         ) {
           const target = (invocation.arguments as { url: string }).url;
+          if (invocation.name === 'browser_navigate') {
+            if (!active || state.closed) return;
+            await tabsModel.restore().catch(() => {});
+          }
           if (invocation.name === 'browser_open' || tabsModel.tabs.length === 0) {
-            if (state.closed) return;
+            if (!active || state.closed) return;
             const opened = await tabsModel.newTab(target);
-            if (opened && !state.closed) {
+            if (opened && active && !state.closed) {
               void requestOpenInstance(bridge, invocation.session_id, opened.id);
             }
           } else {
-            if (state.closed) return;
+            if (!active || state.closed) return;
             await tabsModel.navigate(target);
           }
+          if (!active || state.closed) return;
           const summary =
             invocation.name === 'browser_open'
               ? `已在浏览器面板新标签打开：${target}`
@@ -231,7 +278,7 @@ async function main() {
         // web_fetch 的页面归属由宿主统一编排：宿主生成页面编号并以同一
         // 编号建立标签（app.open），有上限地等待挂载后抓取，插件无需补建。
         const invocationArgs = (invocation.arguments as Record<string, unknown>) ?? {};
-        if (state.closed) return;
+        if (!active || state.closed) return;
         const raw = await bridge.call(
           method,
           JSON.stringify({
@@ -239,7 +286,7 @@ async function main() {
             session_id: invocation.session_id,
           }),
         );
-        if (state.closed) return;
+        if (!active || state.closed) return;
         const parsed = JSON.parse(raw) as {
           view_id?: string;
           tabs?: Array<{ id?: string; url?: string; title?: string }>;
@@ -271,9 +318,9 @@ async function main() {
           summary = JSON.stringify(parsed).slice(0, 10_000);
         } else {
           const tabs = parsed.tabs ?? [];
-          const active = tabs.find((tab) => tab.id === parsed.active_tab_id) ?? tabs[0];
-          summary = active
-            ? `webview 实例 ${parsed.view_id ?? '?'}，当前页：${active.title ?? active.url ?? '未知'}`
+          const activeTab = tabs.find((tab) => tab.id === parsed.active_tab_id) ?? tabs[0];
+          summary = activeTab
+            ? `webview 实例 ${parsed.view_id ?? '?'}，当前页：${activeTab.title ?? activeTab.url ?? '未知'}`
             : `webview 实例 ${parsed.view_id ?? '?'} 已就绪`;
         }
         await resolveActive(tools, invocation.invocation_id, state, {
@@ -281,7 +328,7 @@ async function main() {
           result: { ok: true, summary, exit_code: 0 },
         });
       } catch (error) {
-        if (state.closed) return;
+        if (!active || state.closed || isDisposedBridgeError(error)) return;
         if (error instanceof ToolResolutionError) {
           console.error(error.message);
           return;
@@ -292,7 +339,7 @@ async function main() {
         });
       }
     })().finally(() => releaseInvocation(invocation.invocation_id));
-  });
+  }));
 }
 
 void main();
