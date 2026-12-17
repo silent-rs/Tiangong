@@ -37,7 +37,16 @@ impl ChatGptClient {
             .map_err(|err| LlmError::Configuration(err.to_string()))?;
         let url = format!("{base}/responses");
         let request_timeout = self.config.timeout;
-        let headers = self.config.headers.clone();
+        let mut headers = self.config.headers.clone();
+        // 与当前请求的缓存键同源，不修改共享配置或模型列表请求；尊重显式配置。
+        if let Some(id) = payload.get("prompt_cache_key").and_then(Value::as_str)
+            && !id.trim().is_empty()
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(id)
+        {
+            for name in ["session-id", "thread-id", "x-client-request-id"] {
+                headers.entry(name).or_insert_with(|| value.clone());
+            }
+        }
         let http = self
             .http
             .as_ref()

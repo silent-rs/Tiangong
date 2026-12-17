@@ -190,6 +190,8 @@ pub(crate) async fn send_request(
 ) -> Result<reqwest::Response, async_openai::error::OpenAIError> {
     let mut request = client
         .post(url)
+        // 请求级会话头不能只配置在直连重试的默认头中。
+        .headers(headers.clone())
         .header(
             reqwest::header::ACCEPT,
             if stream {
