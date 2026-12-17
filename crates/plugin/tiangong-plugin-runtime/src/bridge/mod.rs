@@ -536,6 +536,11 @@ pub(crate) fn handle_runtime_feedback(plugin_id: &str, message: &str) -> bool {
     let Ok(payload) = serde_json::to_string(&payload) else {
         return true;
     };
+    if APP_HANDLER.get().is_none() {
+        // CLI / Server 等无前端 App 层的形态未注入 app 原生服务：静默消费，不刷 warn。
+        tracing::debug!(plugin_id, method, "无前端 App 处理器，跳过插件 App 反馈");
+        return true;
+    }
     if let Err(error) = app_primitive_for_plugin(plugin_id, method, &payload) {
         tracing::warn!(plugin_id, method, %error, "插件 App 反馈执行失败");
     }

@@ -26,10 +26,21 @@ fn zsh_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+fn terminal_plugin_version() -> String {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../plugins/tiangong-plugin-terminal/plugin.json"
+    ))
+    .expect("解析 terminal plugin.json 失败");
+    manifest["version"]
+        .as_str()
+        .expect("terminal plugin.json 缺少 version")
+        .to_string()
+}
+
 fn headless_connection(root: &std::path::Path, binary: PathBuf) -> StdioSidecarConnection {
     let config = SidecarConfig::new(
         "terminal",
-        "0.4.1",
+        terminal_plugin_version(),
         binary,
         root.join("endpoint.json"),
         root.join("sidecar.log"),

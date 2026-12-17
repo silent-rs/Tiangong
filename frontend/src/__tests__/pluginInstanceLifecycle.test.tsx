@@ -118,6 +118,10 @@ async function flush() {
 async function render(
   appCommand: AppTabCommand | null = null,
   onFocusReturnedTab?: () => void,
+  extra?: {
+    appCommands?: AppTabCommand[];
+    onAppCommandsConsumed?: (upToVersion: number) => void;
+  },
 ) {
   if (!container) {
     container = document.createElement('div');
@@ -135,6 +139,8 @@ async function render(
         onFocusReturnedTab={onFocusReturnedTab}
         matrix={<div data-testid="app-matrix">启动台内容</div>}
         appCommand={appCommand}
+        appCommands={extra?.appCommands}
+        onAppCommandsConsumed={extra?.onAppCommandsConsumed}
       />,
     );
     await flush();
@@ -430,5 +436,79 @@ describe('插件实例生命周期（TabsContainer）', () => {
 
     expect(mocks.api.pluginInstanceReserve).toHaveBeenCalled();
     expect(container!.querySelector('[data-tab-id="01reserved0000000000000000"]')).toBeTruthy();
+  });
+
+  it('队列并发下发多个 open-plugin 命令时逐条建立全部标签不覆盖丢失', async () => {
+    mocks.api.pluginInstancesList.mockResolvedValue([]);
+    useStore.setState({ activeSessionId: 'session-batch' });
+    const consumed = vi.fn();
+    await render(null, undefined, {
+      appCommands: [
+        {
+          kind: 'plugin',
+          action: 'open-plugin',
+          version: 1,
+          sessionId: 'session-batch',
+          app: {
+            pluginId: 'terminal',
+            contributionId: 'terminal',
+            title: '终端',
+            sandbox: 'shadow',
+            multi: true,
+            instanceId: 'tty-batch-1',
+            instanceResources: true,
+            background: true,
+          },
+        },
+        {
+          kind: 'plugin',
+          action: 'open-plugin',
+          version: 2,
+          sessionId: 'session-batch',
+          app: {
+            pluginId: 'terminal',
+            contributionId: 'terminal',
+            title: '终端',
+            sandbox: 'shadow',
+            multi: true,
+            instanceId: 'tty-batch-2',
+            instanceResources: true,
+            background: true,
+          },
+        },
+      ],
+      onAppCommandsConsumed: consumed,
+    });
+
+    expect(container!.querySelector('[data-tab-id="tty-batch-1"]')).toBeTruthy();
+    expect(container!.querySelector('[data-tab-id="tty-batch-2"]')).toBeTruthy();
+    expect(consumed).toHaveBeenCalledWith(2);
+  });
+
+  it('工具静默拉起（background=true）已弹出的实例不抢占独立窗口焦点', async () => {
+    mocks.api.pluginInstancesList.mockResolvedValue([terminalEntry]);
+    useStore.setState({ activeSessionId: 'session-pop-bg' });
+    await render();
+    await act(async () => container!.querySelector<HTMLButtonElement>('[aria-label="弹出标签页"]')!.click());
+    expect(mocks.api.pluginPopoutOpen).toHaveBeenCalledTimes(1);
+
+    await render({
+      kind: 'plugin',
+      action: 'open-plugin',
+      version: 1,
+      sessionId: 'session-pop-bg',
+      app: {
+        pluginId: 'terminal',
+        contributionId: 'terminal',
+        title: '终端',
+        sandbox: 'shadow',
+        multi: true,
+        instanceId: 'tty-a',
+        instanceResources: true,
+        background: true,
+      },
+    });
+    expect(mocks.api.pluginPopoutOpen).toHaveBeenCalledTimes(1);
+    expect(container!.querySelector('[data-tab-id="tty-a"]')).toBeNull();
   });
 });

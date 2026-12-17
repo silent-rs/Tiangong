@@ -77,14 +77,16 @@ TIANGONG_TERMINAL_IDLE_PTY_SECS 可调，0 关闭）。
 个沙箱实例中，无权向其发信号），`terminal(action=status)` 概要以
 `background_jobs` 列出其 pid、进程名与所属终端，供 Agent 用 `kill` 结束。
 
-UI 展示全归宿主（App 层），页面采用繁星原位 Shadow 视图（`index.html` 声明
-`<meta name="stars-ui" content="1" />`，不指定外部锚点）：sidecar 不发送
-`app.open` / `app.close` host_action；前端在会话挂载/切换时经 `listInstances`
-以同一编号恢复该会话全部终端标签（按需拉取）。标签切换、弹出、停靠或安全模式
-重挂只销毁并重建视图，不断开对应 PTY，重挂后按业务 `app.instance_id` 经
-`terminalFind` 直接复连并重放历史；仅在明确关闭标签时按单实例精确触发
-`terminalClose` 与宿主幂等 `instanceClosed` 释放对应 PTY，跨窗口不误伤同会话
-其他终端。Sub Agent / Bot 等后台会话无需任何页面实例即可独立执行终端工具。
+UI 展示由宿主（App 层）负责，页面采用繁星原位 Shadow 视图（`index.html` 声明
+`<meta name="stars-ui" content="1" />`，不指定外部锚点）：`run_command` 选定或新建
+终端时经进度帧向宿主发送 `app.open (mode=background)`（`terminal action=close` 发送
+`app.close`），桌面端自动在拓展区建立/收起对应标签并点亮绿点（不强行展开已折叠的
+面板，也不等待前端附着）；CLI / Server 无界面形态未注入 App 处理器时由 runtime 静默
+忽略。前端在会话挂载/切换时仍经 `listInstances` 以同一编号恢复该会话全部终端标签。
+标签切换、弹出、停靠或安全模式重挂只销毁并重建视图，不断开对应 PTY，重挂后按业务
+`app.instance_id` 经 `terminalFind` 直接复连并重放历史；仅在明确关闭标签时按单实例
+精确触发 `terminalClose` 与宿主幂等 `instanceClosed` 释放对应 PTY，跨窗口不误伤
+同会话其他终端。Sub Agent / Bot 等后台会话无需任何页面实例即可独立执行终端工具。
 
 ## 使用引导
 

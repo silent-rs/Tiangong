@@ -31,6 +31,17 @@ fn stdout_of(result: &serde_json::Value) -> String {
         .to_string()
 }
 
+fn terminal_plugin_version() -> String {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../plugins/tiangong-plugin-terminal/plugin.json"
+    ))
+    .expect("解析 terminal plugin.json 失败");
+    manifest["version"]
+        .as_str()
+        .expect("terminal plugin.json 缺少 version")
+        .to_string()
+}
+
 #[test]
 #[serial_test::serial]
 fn terminal_非桌面轮换_复用终端_交互与资源释放() {
@@ -43,7 +54,7 @@ fn terminal_非桌面轮换_复用终端_交互与资源释放() {
     std::fs::create_dir_all(&workspace).unwrap();
     let config = SidecarConfig::new(
         "terminal",
-        "0.4.1",
+        terminal_plugin_version(),
         binary,
         root.path().join("endpoint.json"),
         root.path().join("sidecar.log"),
