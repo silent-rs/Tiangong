@@ -171,7 +171,7 @@ impl TrackedAnchor {
             && same_origin(offset(self.rect, old), offset(next.rect, new))
     }
 
-    /// 空闲时降低层级查询频率；拖动时按显示帧校验，仅在层级损坏时重排。
+    /// 层级校验与位置采样解耦，仅在相对层级损坏时重排。
     fn placement(self, host_pid: u32, child_window: isize, check_stack: bool) -> Option<Placement> {
         let reorder = check_stack && !window_tracking::immediately_above(child_window, self.number);
         let frame = self.frame(|number| window_tracking::host_frame(number, host_pid))?;
@@ -387,7 +387,7 @@ impl<T: DockContent> DockWindow<T> {
                 let resized = !same_size(current.size, frame.size);
                 if previous == Mode::Hidden {
                     // 隐藏态定帧不会上屏，先落到目标位置再抬起，省掉旧位置的一帧。
-                    move_tracked(native, frame, resized);
+                    move_tracked(native, current, frame, resized);
                     if resized || entered {
                         self.layout();
                     }
@@ -399,7 +399,7 @@ impl<T: DockContent> DockWindow<T> {
                     if reorder || entered {
                         native.orderWindow_relativeTo(NSWindowOrderingMode::Above, number);
                     }
-                    move_tracked(native, frame, resized);
+                    move_tracked(native, current, frame, resized);
                     if resized || entered {
                         self.layout();
                     }
@@ -494,7 +494,7 @@ impl<T: DockContent> DockWindow<T> {
                 .and_then(|lease| lease.target)
                 .is_some_and(|target| target.host_frame.is_some())
     }
-    /// 拖动时同一显示帧校验叠放并平移；空闲时才降低叠放检查频率。
+    /// 拖动时逐帧平移，按键边沿及周期检查时才额外校验前台层级。
     fn refresh_tracking(&mut self, host_pid: u32, check_stack: bool, dragging: bool) {
         if !self.follow {
             return;
@@ -568,12 +568,12 @@ impl DragClock {
     }
 }
 
-fn move_tracked(native: &NSWindow, frame: NSRect, resized: bool) {
+fn move_tracked(native: &NSWindow, current: NSRect, frame: NSRect, resized: bool) {
     if resized {
         // 不要 display:YES：强制同步显示会让 WKWebView 内容来不及重绘而闪白，
         // 让 AppKit 按正常节拍重绘即可。
         native.setFrame_display(frame, false);
-    } else if !same_origin(native.frame().origin, frame.origin) {
+    } else if !same_origin(current.origin, frame.origin) {
         native.setFrameOrigin(frame.origin);
     }
 }
@@ -636,9 +636,16 @@ impl WindowTiming {
             }
             return None;
         }
-        let check_stack = edge || dragging || now >= self.next_stack;
+        // Do not query the complete z-order on every display frame. Check at both
+        // drag edges and periodically on a display tick; geometry still updates on every frame.
+        let check_stack = edge || now >= self.next_stack;
         if check_stack {
-            self.next_stack = now + IDLE_TICK;
+            self.next_stack = now
+                + if dragging {
+                    Duration::from_millis(32)
+                } else {
+                    IDLE_TICK
+                };
         }
         self.next = tick
             .deadline
@@ -713,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_updates_stack_on_each_frame_without_interleaved_timer_refresh() {
+    fn drag_moves_on_each_frame_but_coalesces_stack_queries() {
         let mut driver = WindowTiming::default();
         let now = Instant::now();
         assert_eq!(
@@ -734,7 +741,7 @@ mod tests {
                         retry: false
                     }
                 ),
-                Some(true)
+                Some(ms == 32)
             );
             assert_eq!(driver.next, deadline);
             assert_eq!(

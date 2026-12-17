@@ -1,6 +1,6 @@
 import type { TabAnchor } from '../../../plugins/sdk/src/index';
 
-export type NativeTabStatus = { mode: 'tracked' | 'hidden' | 'window'; follow: boolean };
+export type NativeTabStatus = { mode: 'tracked' | 'hidden' | 'window'; follow: boolean; request_new?: boolean };
 
 export function tabStatusMessage(status: NativeTabStatus | null, error: string): string {
   if (error) return error;

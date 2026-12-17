@@ -44,6 +44,9 @@ function NativeSlot({ runtime, pluginId, contributionId, instanceId, sessionId, 
     const connection = connectNativeTab({
       ...current.current, sessionId, instanceId, slot: slot.current,
       message: setMessage,
+      requestNew: () => window.dispatchEvent(new CustomEvent('tiangong:plugin-request-new', {
+        detail: { plugin_id: pluginId, contribution_id: contributionId, instance_id: instanceId },
+      })),
       call: (method, payload) => runtime.engine.callBridge(ctx, method, payload),
     });
     controller.current = connection;

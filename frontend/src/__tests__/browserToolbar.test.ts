@@ -26,6 +26,8 @@ function mountToolbar() {
   new Function('window', 'document', 'ResizeObserver', script.textContent!)(page, document, TestResizeObserver);
   return {
     messages,
+    showHistory: (data: { query: string; offset: number; visits: Array<{ title: string; url: string; timestamp: number }> }) =>
+      (page as typeof page & { showHistory(data: unknown): void }).showHistory(data),
     update: (state: Partial<typeof defaults> = {}) => page.updateToolbar({ ...defaults, ...state }),
     button: (action: string) => document.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)!,
     address: document.querySelector<HTMLInputElement>('#address')!,
@@ -98,4 +100,29 @@ it('保留错误消息和真正的工具栏高度变化', () => {
     { action: 'ready' }, { action: 'resize', height: 43 },
     { action: 'resize', height: 69 }, { action: 'resize', height: 43 },
   ]);
+});
+
+it('历史搜索、再次访问、单条删除、二次确认清空与返回网页', () => {
+  const bar = mountToolbar();
+  const click = (selector: string) => document.querySelector<HTMLButtonElement>(selector)!.click();
+  click('#history');
+  expect(bar.messages.at(-1)).toEqual({ action: 'history', query: '', offset: 0 });
+  const query = document.querySelector<HTMLInputElement>('#query')!;
+  query.value = 'abc';
+  query.dispatchEvent(new Event('input'));
+  expect(bar.messages.at(-1)).toEqual({ action: 'history', query: 'abc', offset: 0 });
+  const url = 'https://example.org/abc';
+  bar.showHistory({query: 'abc', offset: 0, visits: [{ title: '<b>abc</b>', url, timestamp: 1 }]});
+  expect(document.querySelector('#rows b')).toBeNull();
+  expect(document.querySelector('#rows')!.textContent).toContain('<b>abc</b>');
+  click('.visit .open');
+  expect(bar.messages.at(-1)).toEqual({ action: 'navigate', url });
+  click('.visit button:last-child');
+  expect(bar.messages.at(-1)).toMatchObject({ action: 'historyRemove', url });
+  click('#clear');
+  expect(bar.messages.at(-1)).toMatchObject({ action: 'historyRemove' });
+  click('#clear');
+  expect(bar.messages.at(-1)).toEqual({ action: 'historyClear' });
+  click('#close');
+  expect(bar.messages.at(-1)).toEqual({ action: 'historyClose' });
 });

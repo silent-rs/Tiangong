@@ -10922,14 +10922,18 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "block2",
+ "objc2",
  "objc2-app-kit",
  "scru128",
  "serde",
  "serde_json",
  "tao",
+ "tempfile",
  "tiangong-plugin-sidecar",
  "tokio",
  "url",
+ "uuid",
  "wry",
 ]
 

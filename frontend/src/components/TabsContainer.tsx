@@ -769,6 +769,57 @@ export function TabsContainer({
     onClose();
   }, [hideWebviewPluginTabs, onClose]);
 
+  const createPluginTab = useCallback((app: NonNullable<AppTabCommand['app']>) => {
+    const { pluginId, contributionId, title, sandbox, instanceId, background } = app;
+    const sessionAtOpen = terminalSessionId;
+    void (async () => {
+      // 实例编号由宿主生成（scru128），资源方以同一编号归属资源。
+      let id = instanceId;
+      if (!id) {
+        try {
+          id = await api.pluginInstanceReserve();
+        } catch (error) {
+          console.error('预留插件实例编号失败：', error);
+          return;
+        }
+      }
+      if (mountedSessionIdRef.current !== sessionAtOpen) return;
+      const existingAfterReserve = tabsRef.current.find((tab) => tab.id === id);
+      if (existingAfterReserve) {
+        if (!(background && isPopped(existingAfterReserve.id))) {
+          focusTab(existingAfterReserve);
+        }
+        return;
+      }
+      const nextTab: TabState = {
+        id,
+        kind: 'plugin',
+        title,
+        url: '',
+        created_at: new Date().toISOString(),
+        plugin_id: pluginId,
+        contribution_id: contributionId,
+        sandbox,
+        instance_resources: Boolean(app.instanceResources),
+      };
+      const nextTabs = [...tabsRef.current, nextTab];
+      tabsRef.current = nextTabs;
+      activeTabIdRef.current = nextTab.id;
+      setTabs(nextTabs);
+      setActiveTabId(nextTab.id);
+      if (app.popoutTarget) await joinPopout(nextTab, app.popoutTarget);
+    })();
+  }, [terminalSessionId, focusTab, isPopped, joinPopout]);
+
+  function newSibling(tab: TabState) {
+    if (!tab.plugin_id || !tab.contribution_id) return;
+    const app = { pluginId: tab.plugin_id, contributionId: tab.contribution_id,
+      title: tab.plugin_id === 'browser' ? '浏览器' : tab.title, sandbox: tab.sandbox ?? 'shadow',
+      multi: true, instanceResources: tab.instance_resources };
+    if (isWebviewPluginTab(tab)) void openWebviewPluginTab(app);
+    else createPluginTab(app);
+  }
+
   // 宿主（矩阵右键菜单与 app:open_plugin / app:close_plugin）下发的实例命令队列：
   // 按 version 单调递增顺序逐条消费，避免并发或同毫秒事件覆盖丢失。
   const lastAppCommandVersionRef = useRef(0);
@@ -795,7 +846,7 @@ export function TabsContainer({
       }
       if (command.action === 'open-plugin' && command.app) {
         const app = command.app;
-        const { pluginId, contributionId, title, sandbox, multi, instanceId, focusExisting, background } = app;
+        const { pluginId, contributionId, sandbox, multi, instanceId, focusExisting, background } = app;
         if (sandbox === 'webview') {
           void openWebviewPluginTab(app, instanceId);
           continue;
@@ -818,44 +869,7 @@ export function TabsContainer({
           }
           continue;
         }
-        const sessionAtOpen = terminalSessionId;
-        void (async () => {
-          // 实例编号由宿主生成（scru128），资源方以同一编号归属资源。
-          let id = instanceId;
-          if (!id) {
-            try {
-              id = await api.pluginInstanceReserve();
-            } catch (error) {
-              console.error('预留插件实例编号失败：', error);
-              return;
-            }
-          }
-          if (mountedSessionIdRef.current !== sessionAtOpen) return;
-          const existingAfterReserve = tabsRef.current.find((tab) => tab.id === id);
-          if (existingAfterReserve) {
-            if (!(background && isPopped(existingAfterReserve.id))) {
-              focusTab(existingAfterReserve);
-            }
-            return;
-          }
-          const nextTab: TabState = {
-            id,
-            kind: 'plugin',
-            title,
-            url: '',
-            created_at: new Date().toISOString(),
-            plugin_id: pluginId,
-            contribution_id: contributionId,
-            sandbox,
-            instance_resources: Boolean(app.instanceResources),
-          };
-          const nextTabs = [...tabsRef.current, nextTab];
-          tabsRef.current = nextTabs;
-          activeTabIdRef.current = nextTab.id;
-          setTabs(nextTabs);
-          setActiveTabId(nextTab.id);
-          if (app.popoutTarget) await joinPopout(nextTab, app.popoutTarget);
-        })();
+        createPluginTab(app);
         continue;
       }
       if (command.action === 'close-plugin' && command.app?.pluginId) {
@@ -895,6 +909,7 @@ export function TabsContainer({
     activationRetryVersion,
     appCommand,
     appCommands,
+    createPluginTab,
     focusTab,
     handleCloseTab,
     isPopped,
@@ -1036,22 +1051,12 @@ export function TabsContainer({
                       刷新（重载插件页面）
                     </ContextMenuItem>
                   )}
-                  {webviewPlugin && (
-                    <ContextMenuItem onClick={() => {
-                      if (tab.plugin_id && tab.contribution_id) {
-                        void openWebviewPluginTab({
-                          pluginId: tab.plugin_id,
-                          contributionId: tab.contribution_id,
-                          title: tab.plugin_id === 'browser' ? '浏览器' : tab.title,
-                          sandbox: 'webview',
-                          multi: true,
-                        });
-                      }
-                    }}>
+                  {(webviewPlugin || tab.plugin_id === 'browser') && (
+                    <ContextMenuItem onClick={() => newSibling(tab)}>
                       新建浏览器标签页
                     </ContextMenuItem>
                   )}
-                  {dockedTabs.length > 1 && webviewPlugin && (
+                  {dockedTabs.length > 1 && (webviewPlugin || tab.plugin_id === 'browser') && (
                     <ContextMenuItem
                       onClick={() => {
                         const others = dockedTabs.filter((item) => (
@@ -1162,15 +1167,8 @@ export function TabsContainer({
               tab={tab}
               isActive={isVisible && panelMode === 'app' && tab.id === activeTab?.id}
               sessionId={terminalSessionId || null}
-              onRequestNew={isWebviewPluginTab(tab) && tab.plugin_id && tab.contribution_id
-                ? () => void openWebviewPluginTab({
-                  pluginId: tab.plugin_id!,
-                  contributionId: tab.contribution_id!,
-                  title: tab.plugin_id === 'browser' ? '浏览器' : tab.title,
-                  sandbox: 'webview',
-                  multi: true,
-                })
-                : undefined}
+              onRequestNew={isWebviewPluginTab(tab) || tab.plugin_id === 'browser'
+                ? () => newSibling(tab) : undefined}
             />
           )
         ))}

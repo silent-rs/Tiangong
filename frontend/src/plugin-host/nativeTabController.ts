@@ -11,6 +11,7 @@ interface NativeTabOptions {
   theme: 'dark' | 'light';
   call(method: string, payload: string): Promise<string>;
   message(text: string): void;
+  requestNew(): void;
 }
 
 // Layout belongs to the host. A pure NSWindow move does not change the DOM rect:
@@ -36,6 +37,7 @@ export function connectNativeTab(options: NativeTabOptions) {
     if (disposed) return;
     const value = JSON.parse(raw) as NativeTabStatus;
     message(tabStatusMessage(value, ''));
+    if (visible && value.request_new === true) options.requestNew();
   }
   function send(anchor: TabAnchor) {
     return call('sidecar.syncAnchor', JSON.stringify({ ...key, anchor, theme }));

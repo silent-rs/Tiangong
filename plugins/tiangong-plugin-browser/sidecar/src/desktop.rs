@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use url::Url;
 use wry::{
     NewWindowResponse, PageLoadEvent, PermissionResponse, Rect, WebView, WebViewBuilder,
-    WebViewExtMacOS,
+    WebViewBuilderExtDarwin, WebViewExtMacOS,
     dpi::{LogicalPosition, LogicalSize},
 };
 #[cfg(feature = "dev-preview")]
@@ -31,9 +31,13 @@ use {
 
 use crate::protocol::{InstanceKey, allowed_page_url, normalize_url};
 
+#[path = "history.rs"]
+mod history;
 #[cfg(feature = "dev-preview")]
 #[path = "preview.rs"]
 mod preview;
+#[path = "profile.rs"]
+mod profile;
 #[path = "tools.rs"]
 mod tools;
 #[cfg(feature = "dev-preview")]
@@ -67,6 +71,8 @@ struct Browser {
     page: WebView,
     preview_dock: bool,
     toolbar_height: f64,
+    history_open: bool,
+    background: bool,
     last_layout: Option<(f64, f64, f64, f64)>,
     theme: Option<Theme>,
     url: String,
@@ -84,14 +90,15 @@ impl DockContent for Browser {
             return;
         }
         let top = self.toolbar_height.min(size.height - 1.0);
-        let layout = (size.width, size.height, top, window.scale_factor());
+        let bar = if self.history_open { size.height } else { top };
+        let layout = (size.width, size.height, bar, window.scale_factor());
         if self.last_layout == Some(layout) {
             return;
         }
         self.last_layout = None;
         if self
             .toolbar
-            .set_bounds(bounds(0.0, size.width, top))
+            .set_bounds(bounds(0.0, size.width, bar))
             .is_ok()
             && self
                 .page
@@ -106,6 +113,7 @@ impl Browser {
     fn create_tab(
         event_loop: &EventLoopWindowTarget<Message>,
         proxy: &EventLoopProxy<Message>,
+        store: Option<[u8; 16]>,
     ) -> Result<Tab> {
         let window = WindowBuilder::new()
             .with_title("天工 · 浏览器")
@@ -116,6 +124,7 @@ impl Browser {
         let send = proxy.clone();
         let toolbar = WebViewBuilder::new()
             .with_html(TOOLBAR)
+            .with_incognito(true)
             .with_focused(false)
             .with_bounds(bounds(0.0, 1000.0, DEFAULT_TOOLBAR_HEIGHT))
             .with_accept_first_mouse(true)
@@ -130,35 +139,38 @@ impl Browser {
         let title = proxy.clone();
         let navigate = proxy.clone();
         // No IPC handler or host bridge is exposed to arbitrary web pages.
-        let page = WebViewBuilder::new()
-            .with_url("about:blank")
-            .with_incognito(true)
-            .with_focused(false)
-            .with_bounds(bounds(
-                DEFAULT_TOOLBAR_HEIGHT,
-                1000.0,
-                730.0 - DEFAULT_TOOLBAR_HEIGHT,
-            ))
-            .with_accept_first_mouse(true)
-            .with_initialization_script(PAGE_SCRIPT)
-            .with_navigation_handler(|url| Url::parse(&url).is_ok_and(|url| allowed_page_url(&url)))
-            .with_permission_handler(|_| PermissionResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_document_title_changed_handler(move |value| {
-                let _ = title.send_event(Message::Title(id, value));
-            })
-            .with_on_page_load_handler(move |event, url| {
-                let _ = load.send_event(Message::Loaded(
-                    id,
-                    matches!(event, PageLoadEvent::Finished),
-                    url,
-                ));
-            })
-            .with_new_window_req_handler(move |url, _| {
-                let _ = navigate.send_event(Message::Navigate(id, url));
-                NewWindowResponse::Deny
-            })
-            .build_as_child(&window)?;
+        let builder = WebViewBuilder::new();
+        let page = match store {
+            Some(id) => builder.with_data_store_identifier(id),
+            None => builder.with_incognito(true),
+        }
+        .with_url("about:blank")
+        .with_focused(false)
+        .with_bounds(bounds(
+            DEFAULT_TOOLBAR_HEIGHT,
+            1000.0,
+            730.0 - DEFAULT_TOOLBAR_HEIGHT,
+        ))
+        .with_accept_first_mouse(true)
+        .with_initialization_script(PAGE_SCRIPT)
+        .with_navigation_handler(|url| Url::parse(&url).is_ok_and(|url| allowed_page_url(&url)))
+        .with_permission_handler(|_| PermissionResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_document_title_changed_handler(move |value| {
+            let _ = title.send_event(Message::Title(id, value));
+        })
+        .with_on_page_load_handler(move |event, url| {
+            let _ = load.send_event(Message::Loaded(
+                id,
+                matches!(event, PageLoadEvent::Finished),
+                url,
+            ));
+        })
+        .with_new_window_req_handler(move |url, _| {
+            let _ = navigate.send_event(Message::Navigate(id, url));
+            NewWindowResponse::Deny
+        })
+        .build_as_child(&window)?;
         Ok(DockWindow::new(
             window,
             Self {
@@ -166,6 +178,8 @@ impl Browser {
                 page,
                 preview_dock: false,
                 toolbar_height: DEFAULT_TOOLBAR_HEIGHT,
+                history_open: false,
+                background: false,
                 last_layout: None,
                 theme: None,
                 url: "about:blank".into(),
@@ -193,6 +207,7 @@ impl Browser {
         let url = normalize_url(raw)?;
         self.page.load_url(url.as_str())?;
         self.url = url.to_string();
+        self.title.clear();
         self.loaded = false;
         self.navigation = self.navigation.wrapping_add(1);
         self.status.clear();
@@ -200,6 +215,19 @@ impl Browser {
         Ok(())
     }
 }
+fn close_history(tab: &mut Tab) {
+    if !tab.content.history_open {
+        return;
+    }
+    tab.content.history_open = false;
+    tab.layout();
+    let _ = tab.content.page.set_visible(true);
+    let _ = tab
+        .content
+        .toolbar
+        .evaluate_script("window.closeHistory?.()");
+}
+
 fn bounds(y: f64, width: f64, height: f64) -> Rect {
     Rect {
         position: LogicalPosition::new(0.0, y).into(),
@@ -208,6 +236,11 @@ fn bounds(y: f64, width: f64, height: f64) -> Rect {
 }
 
 struct State {
+    history: history::History,
+    initialized: bool,
+    store: Option<[u8; 16]>,
+    zoom: f64,
+    data_dir: Option<std::path::PathBuf>,
     tabs: HashMap<InstanceKey, Tab>,
     active: HashMap<String, String>,
     host_pid: u32,
@@ -215,6 +248,25 @@ struct State {
 }
 
 impl State {
+    // listInstances and handshake only inspect live resources. Do not reopen
+    // URLs or touch browser storage until a caller actually needs a page.
+    fn open_data(&mut self) -> Result<()> {
+        if self.initialized {
+            return Ok(());
+        }
+        if let Some(dir) = self.data_dir.as_deref() {
+            self.store = profile::store(Some(dir), objc2::available!(macos = 14.0))?;
+            let root = tiangong_plugin_sidecar::storage::storage_root();
+            self.zoom = profile::zoom(dir, &root.join("browser-zoom.json"));
+            self.history = history::History::open(dir, &root.join("browser-history.json"))
+                .unwrap_or_else(|err| {
+                    eprintln!("浏览历史不可用，仅保留本次记录：{err}");
+                    history::History::default()
+                });
+        }
+        self.initialized = true;
+        Ok(())
+    }
     fn key_for_window(&self, id: WindowId) -> Option<InstanceKey> {
         self.tabs
             .iter()
@@ -230,8 +282,13 @@ impl State {
         key.check()?;
         if !self.tabs.contains_key(key) {
             ensure!(self.tabs.len() < 48, "浏览器标签数已达上限");
-            self.tabs
-                .insert(key.clone(), Browser::create_tab(target, &self.proxy)?);
+            self.open_data()?;
+            let mut tab = Browser::create_tab(target, &self.proxy, self.store)?;
+            if self.zoom != 1.0 {
+                tab.content.page.zoom(self.zoom)?;
+                tab.content.zoom = self.zoom;
+            }
+            self.tabs.insert(key.clone(), tab);
         }
         Ok(self.tabs.get_mut(key).expect("tab exists"))
     }
@@ -315,6 +372,9 @@ impl State {
                 let tab = self.ensure_tab(&key, target)?;
                 let activated = active && (!tab.occupies(&origin) || tab.mode() == Mode::Hidden);
                 tab.sync_anchor(origin, anchor, host_pid)?;
+                if active {
+                    tab.content.background = false;
+                }
                 let theme = serde_json::from_value::<Theme>(value["theme"].clone()).ok();
                 if theme != tab.content.theme {
                     tab.content.theme = theme;
@@ -338,6 +398,8 @@ impl State {
             }
             "navigateTab" => {
                 let tab = self.ensure_tab(&key, target)?;
+                close_history(tab);
+                tab.content.background = value["background"].as_bool().unwrap_or(false);
                 tab.content
                     .navigate(value["url"].as_str().context("缺少网址")?)?;
                 tab.content.toolbar(tab.follows_host());
@@ -409,7 +471,39 @@ impl State {
         let Some(tab) = self.tabs.get_mut(key) else {
             return;
         };
-        let result = match value["action"].as_str() {
+        let action = value["action"].as_str();
+        if matches!(action, Some("history" | "historyRemove" | "historyClear")) {
+            match action {
+                Some("historyRemove") => self
+                    .history
+                    .remove(value["url"].as_str().unwrap_or_default()),
+                Some("historyClear") => self.history.clear(),
+                _ => {}
+            }
+            let query = value["query"].as_str().unwrap_or_default();
+            let offset = value["offset"].as_u64().unwrap_or_default() as usize;
+            let visits = self.history.page(query, offset);
+            let response = json!({"visits": visits, "query": query, "offset": offset});
+            if !tab.content.history_open {
+                tab.content.history_open = true;
+                let _ = tab.content.page.set_visible(false);
+                tab.layout();
+            }
+            let _ = tab
+                .content
+                .toolbar
+                .evaluate_script(&format!("window.showHistory?.({response})"));
+            return;
+        }
+        if tab.content.history_open
+            && matches!(
+                action,
+                Some("historyClose" | "navigate" | "back" | "forward" | "reload")
+            )
+        {
+            close_history(tab);
+        }
+        let result = match action {
             Some("ready") => Ok(()),
             Some("navigate") => tab
                 .content
@@ -548,7 +642,18 @@ struct LoopOptions {
 
 fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
     let host_pid = options.host_pid;
+    #[cfg(feature = "dev-preview")]
+    let production = options.preview.is_none();
+    #[cfg(not(feature = "dev-preview"))]
+    let production = true;
+    let data_dir =
+        production.then(|| tiangong_plugin_sidecar::storage::storage_data_dir("browser"));
     let mut state = State {
+        history: history::History::default(),
+        data_dir,
+        initialized: false,
+        store: None,
+        zoom: 1.0,
         tabs: HashMap::new(),
         active: HashMap::new(),
         host_pid,
@@ -566,6 +671,7 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         match event {
             Event::UserEvent(Message::Stop(code)) => {
                 state.tabs.clear();
+                state.history.flush();
                 *flow = ControlFlow::ExitWithCode(code);
             }
             Event::UserEvent(Message::Request(request, reply)) if !reply.is_closed() => {
@@ -588,6 +694,12 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
                     if !loaded && tab.content.loaded {
                         tab.content.navigation = tab.content.navigation.wrapping_add(1);
                     }
+                    if !loaded && tab.content.url != url {
+                        tab.content.title.clear();
+                    }
+                    if loaded && !tab.content.background {
+                        state.history.record(&url, &tab.content.title);
+                    }
                     tab.content.loaded = loaded;
                     tab.content.url = url;
                     tab.content.status.clear();
@@ -597,11 +709,17 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
             Event::UserEvent(Message::Title(id, title)) => {
                 if let Some(tab) = state.tabs.values_mut().find(|tab| tab.id() == id) {
                     tab.content.title = title.chars().take(240).collect();
+                    if tab.content.loaded && !tab.content.background {
+                        state
+                            .history
+                            .finish_title(&tab.content.url, &tab.content.title);
+                    }
                     tab.content.toolbar(tab.follows_host());
                 }
             }
             Event::UserEvent(Message::Navigate(id, url)) => {
                 if let Some(tab) = state.tabs.values_mut().find(|tab| tab.id() == id) {
+                    close_history(tab);
                     let _ = tab.content.navigate(&url);
                 }
             }

@@ -40,6 +40,18 @@
     .go { width: 28px; padding: 0; }
     .go span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
+  body { height: 100vh; display: flex; flex-direction: column; }
+  #chrome { flex: none; }
+  #visits { display: flex; flex-direction: column; min-height: 0; padding: 12px; gap: 10px; }
+  #visits header, .visit, #pager { display: flex; align-items: center; gap: 6px; }
+  #visits header { flex-wrap: wrap; }
+  #visits input { min-width: 100px; }
+  #rows { overflow: auto; }
+  .visit { padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .visit .open { flex: 1; min-width: 0; height: auto; padding: 6px; display: grid; grid-template-columns: minmax(0,1fr); text-align: left; }
+  .visit span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .visit small, #pager { color: var(--dim); }
+  #pager { justify-content: center; }
 </style>
 <div id="chrome">
   <form id="toolbar">
@@ -51,6 +63,7 @@
       <button class="icon" type="button" data-action="zoomOut" title="缩小" aria-label="缩小"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3M8 11h6"/></svg></button>
       <button class="zoom" type="button" data-action="zoomReset" title="重置为 100%" aria-label="重置缩放">100%</button>
       <button class="icon" type="button" data-action="zoomIn" title="放大" aria-label="放大"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3M8 11h6m-3-3v6"/></svg></button>
+      <button class="icon" type="button" id="history" title="浏览历史" aria-label="浏览历史" aria-expanded="false" aria-controls="visits"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 2 8M12 7v5l3 2"/></svg></button>
       <button type="button" data-action="toggleDock" hidden>弹出 Tab</button>
     </div>
     <div class="address">
@@ -61,6 +74,12 @@
   </form>
   <div id="status" role="status" hidden></div>
 </div>
+<section id="visits" aria-label="浏览历史" hidden>
+  <header><strong>浏览历史</strong><input id="query" type="search" aria-label="搜索历史" placeholder="搜索标题或网址">
+    <button id="clear" type="button">清空历史</button><button id="close" type="button">返回网页</button></header>
+  <div id="rows"></div>
+  <div id="pager"><button id="prev">上一页</button><span id="number"></span><button id="next">下一页</button></div>
+</section>
 <script>
 'use strict';
 const chrome = document.getElementById('chrome');
@@ -69,6 +88,79 @@ const status = document.getElementById('status');
 const buttons = Object.fromEntries(Array.from(document.querySelectorAll('[data-action]'), button => [button.dataset.action, button]));
 const go = document.querySelector('.go');
 const send = (action, data = {}) => window.ipc.postMessage(JSON.stringify({action, ...data}));
+const byId = id => document.getElementById(id);
+const visitsPanel = byId('visits');
+const search = byId('query');
+const historyButton = byId('history');
+let start = 0;
+let clearTimer;
+function resetClear() {
+  clearTimeout(clearTimer);
+  clearTimer = undefined;
+  byId('clear').textContent = '清空历史';
+}
+function requestHistory(offset = 0) {
+  resetClear();
+  send('history', {query: search.value, offset});
+}
+historyButton.onclick = () => visitsPanel.hidden ? requestHistory() : send('historyClose');
+byId('close').onclick = () => send('historyClose');
+byId('prev').onclick = () => requestHistory(Math.max(0, start - 50));
+byId('next').onclick = () => requestHistory(start + 50);
+search.oninput = () => requestHistory();
+byId('clear').onclick = () => {
+  if (clearTimer === undefined) {
+    byId('clear').textContent = '确认清空全部历史？';
+    clearTimer = setTimeout(resetClear, 3500);
+  } else {
+    resetClear();
+    search.value = '';
+    send('historyClear');
+  }
+};
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !visitsPanel.hidden) send('historyClose');
+});
+window.closeHistory = () => {
+  resetClear();
+  visitsPanel.hidden = true;
+  historyButton.setAttribute('aria-expanded', 'false');
+  byId('rows').replaceChildren();
+  search.value = '';
+};
+window.showHistory = ({visits, query, offset}) => {
+  if (query !== search.value) return;
+  const opening = visitsPanel.hidden;
+  visitsPanel.hidden = false;
+  historyButton.setAttribute('aria-expanded', 'true');
+  if (opening) search.focus();
+  const rows = byId('rows');
+  rows.replaceChildren();
+  rows.scrollTop = 0;
+  start = offset;
+  if (!visits.length) rows.textContent = query ? '没有匹配的记录' : '暂无记录';
+  byId('prev').disabled = !offset;
+  byId('next').disabled = visits.length <= 50;
+  byId('number').textContent = `第 ${offset / 50 + 1} 页`;
+  for (const {url, title, timestamp} of visits.slice(0, 50)) {
+    const row = document.createElement('div');
+    row.className = 'visit';
+    const open = document.createElement('button');
+    open.className = 'open';
+    open.title = url;
+    open.onclick = () => send('navigate', {url});
+    const label = document.createElement('span');
+    label.textContent = title || url;
+    const detail = document.createElement('span');
+    detail.textContent = `${new Date(timestamp).toLocaleString()} · ${url}`;
+    open.append(label, detail);
+    const remove = document.createElement('button');
+    remove.textContent = '删除';
+    remove.onclick = () => send('historyRemove', {url, query, offset: visits.length === 1 ? Math.max(0, offset - 50) : offset});
+    row.append(open, remove);
+    rows.append(row);
+  }
+};
 address.addEventListener('input', () => { go.disabled = !address.value.trim(); });
 document.getElementById('toolbar').addEventListener('submit', event => {
   event.preventDefault();

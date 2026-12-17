@@ -42,17 +42,19 @@ export function PluginAppTabContent({
       const detail = (event as CustomEvent<{
         plugin_id?: string;
         contribution_id?: string;
+        instance_id?: string;
       }>).detail;
       if (
         detail?.plugin_id === tab.plugin_id
         && detail?.contribution_id === tab.contribution_id
+        && (!detail.instance_id || detail.instance_id === tab.id)
       ) {
         onRequestNew();
       }
     };
     window.addEventListener('tiangong:plugin-request-new', handleRequestNew);
     return () => window.removeEventListener('tiangong:plugin-request-new', handleRequestNew);
-  }, [isActive, onRequestNew, tab.contribution_id, tab.plugin_id]);
+  }, [isActive, onRequestNew, tab.contribution_id, tab.plugin_id, tab.id]);
 
   useEffect(() => {
     let active = true;
