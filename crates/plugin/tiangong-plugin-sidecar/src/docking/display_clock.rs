@@ -1,8 +1,4 @@
-//! Main-thread display timing for one docked browser window.
-//!
-//! AppKit 在移动/缩放事件的跟踪循环里独占主线程，Tao 事件循环无法在拖动中
-//! 按时唤醒；display link 回调由窗口服务器直接投递到主运行循环，是拖动期间
-//! 唯一稳定的逐帧信号。回调只记录显示时间戳，布局在 `MainEventsCleared` 统一完成。
+//! Docked window display timing. Consume coalesced frame signals in MainEventsCleared.
 use std::{
     cell::Cell,
     time::{Duration, Instant},
@@ -23,6 +19,7 @@ struct FrameSignal {
     /// 最近一次回调携带的显示时间戳（秒）；0 表示还没收到过。
     latest: f64,
     pending: bool,
+    period: f64,
 }
 
 impl FrameSignal {
@@ -39,7 +36,15 @@ impl FrameSignal {
             pending && self.latest > 0.0 && (0.0..=FRAME_TIMEOUT.as_secs_f64()).contains(&age);
         FrameTick {
             ready: fresh,
-            deadline: fresh.then(|| now + FRAME_TIMEOUT),
+            // 按当前屏幕的实际周期等下一帧；晚半帧才由定时器接管。
+            deadline: fresh.then(|| {
+                let timeout = if self.period.is_finite() && self.period > 0.0 {
+                    Duration::from_secs_f64((self.period * 1.5).clamp(0.006, 0.050))
+                } else {
+                    FRAME_TIMEOUT
+                };
+                now + timeout
+            }),
             retry: false,
         }
     }
@@ -57,7 +62,7 @@ define_class!(
     // SAFETY: only NSObject's initialization is used; all calls are on the main thread.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "TiangongBrowserDisplayTarget"]
+    #[name = "TiangongDockDisplayTarget"]
     #[ivars = Cell<FrameSignal>]
     struct DisplayTarget;
 
@@ -68,6 +73,7 @@ define_class!(
             // signal before waiting, without a queued event or a second dispatch hop.
             let mut signal = self.ivars().take();
             signal.record(link.timestamp());
+            signal.period = link.targetTimestamp() - signal.latest;
             self.ivars().set(signal);
         }
     }
@@ -146,6 +152,19 @@ mod tests {
         );
         assert!(!stale.ready);
         assert!(stale.deadline.is_none());
+    }
+
+    #[test]
+    fn fallback_follows_display_period_and_does_not_preempt_the_next_frame() {
+        let now = Instant::now();
+        let mut signal = FrameSignal::default();
+        for hz in [60.0, 120.0, 90.0] {
+            signal.period = 1.0 / hz;
+            signal.record(T0);
+            let tick = signal.take(now, T0);
+            assert!(tick.ready);
+            assert_eq!(tick.deadline, Some(now + Duration::from_secs_f64(1.5 / hz)));
+        }
     }
 
     #[test]

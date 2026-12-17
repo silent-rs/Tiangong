@@ -46,11 +46,11 @@ pub(super) fn host_frame(window_number: isize, host_pid: u32) -> Option<NSRect> 
 
 /// On another app's activation, preserve only a verified existing stack.
 /// Query window IDs, not images or details about other applications.
-pub(super) fn immediately_above(browser: isize, host: isize) -> bool {
-    let (Ok(browser), Ok(host)) = (u32::try_from(browser), u32::try_from(host)) else {
+pub(super) fn immediately_above(child: isize, host: isize) -> bool {
+    let (Ok(child), Ok(host)) = (u32::try_from(child), u32::try_from(host)) else {
         return false;
     };
-    if browser == 0 || host == 0 || browser == host {
+    if child == 0 || host == 0 || child == host {
         return false;
     }
     let options =
@@ -61,19 +61,14 @@ pub(super) fn immediately_above(browser: isize, host: isize) -> bool {
     ends_with_pair(
         windows.len(),
         |index| windows.get(index).map(|id| *id),
-        browser,
+        child,
         host,
     )
 }
 
-fn ends_with_pair(
-    len: isize,
-    id_at: impl Fn(isize) -> Option<u32>,
-    browser: u32,
-    host: u32,
-) -> bool {
+fn ends_with_pair(len: isize, id_at: impl Fn(isize) -> Option<u32>, child: u32, host: u32) -> bool {
     // CFArray::get requires a non-negative index.
-    len >= 2 && id_at(len - 2) == Some(browser) && id_at(len - 1) == Some(host)
+    len >= 2 && id_at(len - 2) == Some(child) && id_at(len - 1) == Some(host)
 }
 
 pub(super) fn contains(outer: NSRect, inner: NSRect) -> bool {
@@ -135,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn background_window_order_must_place_the_browser_directly_above_the_host() {
+    fn background_window_order_must_place_the_child_directly_above_the_host() {
         let matches = |stack: &[u32]| {
             ends_with_pair(
                 stack.len() as isize,

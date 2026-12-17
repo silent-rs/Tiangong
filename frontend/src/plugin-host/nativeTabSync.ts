@@ -1,15 +1,15 @@
-import type { TabAnchor, TabPresentationStatus } from '../../sdk/src/index';
+import type { TabAnchor, TabPresentationStatus } from '../../../plugins/sdk/src/index';
 
-export type BrowserTabStatus = { mode: 'tracked' | 'hidden' | 'window'; follow: boolean };
+export type NativeTabStatus = { mode: 'tracked' | 'hidden' | 'window'; follow: boolean };
 
-export function tabPresentationStatus(status: BrowserTabStatus): TabPresentationStatus {
+export function tabPresentationStatus(status: NativeTabStatus): TabPresentationStatus {
   return status.follow ? 'docked' : status.mode === 'hidden' ? 'window-hidden' : 'window';
 }
 
-export function tabStatusMessage(status: BrowserTabStatus | null, error: string): string {
+export function tabStatusMessage(status: NativeTabStatus | null, error: string): string {
   if (error) return error;
-  if (!status) return '正在连接浏览器窗口…';
-  if (status.mode === 'window') return '浏览器 Tab 在独立窗口中。';
+  if (!status) return '正在连接原生窗口…';
+  if (status.mode === 'window') return '此标签页在独立窗口中。';
   // Hidden is a valid reply (e.g. after switching apps), not a pending connection.
   return '';
 }

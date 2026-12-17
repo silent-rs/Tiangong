@@ -12,18 +12,13 @@ url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 async-trait.workspace = true
-core-foundation = "0.10"
-core-graphics = "0.25"
 serde_json.workspace = true
 scru128.workspace = true
-tiangong-plugin-sidecar.workspace = true
+tiangong-plugin-sidecar = { workspace = true, features = ["docking"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tao = "=0.37.2"
 wry = { version = "=0.57.1", default-features = false }
-objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent", "NSWindow", "NSWorkspace", "NSRunningApplication", "libc", "NSGraphics", "objc2-quartz-core"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSRunLoop"] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CADisplayLink", "CABase", "objc2-core-foundation"] }
 
 [features]
 dev-preview = []

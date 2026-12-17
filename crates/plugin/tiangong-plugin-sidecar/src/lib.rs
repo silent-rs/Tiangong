@@ -35,6 +35,8 @@
 //! # }
 //! ```
 
+#[cfg(all(target_os = "macos", feature = "docking"))]
+pub mod docking;
 pub mod endpoint;
 pub mod env;
 pub mod identity;

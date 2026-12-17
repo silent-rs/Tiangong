@@ -38,14 +38,14 @@ impl Preview {
             Event::NewEvents(tao::event::StartCause::Init) => {
                 let docked = self.window.is_some();
                 let init = (|| -> Result<()> {
+                    let host_pid = state.host_pid;
                     let tab = state.ensure_tab(key, target)?;
-                    tab.preview_dock = docked;
+                    tab.content.preview_dock = docked;
                     if self.url != "about:blank" {
-                        tab.navigate(&self.url)?;
+                        tab.content.navigate(&self.url)?;
                     }
                     if !docked {
-                        tab.follow = false;
-                        tab.present(Placement::Floating { focus: true });
+                        tab.set_presentation(Presentation::Window, host_pid)?;
                     }
                     self.sync(state);
                     Ok(())

@@ -70,12 +70,25 @@ it('同步主题、导航和缩放而不覆盖正在编辑的地址', () => {
   expect(bar.messages.at(-1)).toEqual({ action: 'navigate', url: 'https://example.com/' });
 });
 
-it('上报内容高度，只在有消息时显示状态行', () => {
+it('导航开始、重定向和完成都只更新刷新图标，不增减状态行', () => {
+  const bar = mountToolbar();
+  const status = document.querySelector<HTMLElement>('#status')!;
+  bar.resize(43);
+  for (const loading of [true, true, false]) {
+    bar.update({ loading, message: loading ? '正在加载…' : '' });
+    expect(bar.button('reload').getAttribute('aria-busy')).toBe(String(loading));
+    expect(status.hidden).toBe(true);
+    bar.resize(status.hidden ? 43 : 69);
+  }
+  expect(bar.messages).toEqual([{ action: 'ready' }, { action: 'resize', height: 43 }]);
+});
+
+it('保留错误消息和真正的工具栏高度变化', () => {
   const bar = mountToolbar();
   const status = document.querySelector<HTMLElement>('#status')!;
   bar.resize(43);
   bar.resize(43);
-  bar.update({ message: '正在加载…' });
+  bar.update({ message: '网址无效' });
   expect(status.hidden).toBe(false);
   bar.resize(68.2);
   bar.update();

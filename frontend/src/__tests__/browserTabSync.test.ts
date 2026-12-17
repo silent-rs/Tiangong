@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { TabAnchor } from '../../../plugins/sdk/src/index';
 import {
   anchorLayout, tabPresentationStatus, tabStatusMessage,
-} from '../../../plugins/tiangong-plugin-browser/src/tabSync';
+} from '../plugin-host/nativeTabSync';
 
 const tracked = {
   state: 'tracked', window_number: 42, host_pid: 123,
@@ -18,7 +18,7 @@ const moved = {
 
 describe('浏览器停靠状态', () => {
   it('首次连接显示提示，失焦隐藏和再次显示不显示连接中', () => {
-    expect(tabStatusMessage(null, '')).toBe('正在连接浏览器窗口…');
+    expect(tabStatusMessage(null, '')).toBe('正在连接原生窗口…');
     for (const mode of ['tracked', 'hidden', 'tracked'] as const) {
       expect(tabStatusMessage({ mode, follow: true }, '')).toBe('');
       expect(tabPresentationStatus({ mode, follow: true })).toBe('docked');

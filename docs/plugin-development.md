@@ -631,6 +631,14 @@ registerCleanup(stop);
 - 公共频道直接从本窗口 `StateHub` 读取。受控频道经 Rust `bridge_subscribe` 鉴权，插件集变更时暂停并复核，拒绝后停止。`state.*` 不登记后端推流，不通过 Sidecar 轮询。临时 A2UI 仍只开放 `state.workbench`。主动调用宿主能力的权限不变。
 - 此接口不向旧容器推流，不提供跨窗口同步、后台会话查询或共享写入。
 
+### 原生窗口型 Tab
+
+仅在支持该协议的 macOS 桌面宿主使用。`extension.tab` 保持 `sandbox: "shadow"` 的既有信任要求和 `instance_resources: true`，入口 `<head>` 声明 `<meta name="stars-data" content="native-window-v1">`。Host 只读取声明，不挂载 Stars 视图或执行入口脚本；这不会授予额外权限。旧宿主不支持此声明，需要配套升级。
+
+- Host 按实例管理可见区域、主题、弹出/收回、隐藏与续租。Stars 数据桥向该插件发送 `sidecar.syncAnchor {session_id, instance_id, anchor, theme}` 和 `sidecar.setPresentation {session_id, instance_id, presentation: "docked" | "window"}`，返回 `{mode: "tracked" | "hidden" | "window", follow: boolean}`。锚点结构见 SDK `TabAnchor`。切换标签只撤销停靠锚点，不销毁独立窗。
+- 持窗端开启 `tiangong-plugin-sidecar` 的 `docking` feature。用 `DockWindow::new(window, content)` 包装隐藏的 Tao 窗口，`DockContent::layout` 只布局自己的客户区；把消息交给 `update_anchor`、`set_presentation`，宿主 PID 来自启动环境。Tao 主线程在 `MainEventsCleared` 用 `DockDriver::update` 返回值设置 `WaitUntil`，一个驱动管理同一进程的窗口；同一时刻最多一个有效停靠锚点。不要另建坐标轮询或全局置顶。
+- 生命周期按下节处理。参考 `plugins/tiangong-plugin-browser/sidecar/src/desktop.rs`，插件只需处理业务实例、内容和协议分发。
+
 ### 实例资源与生命周期（`instance_resources`）
 
 App 实例若持有页面之外的后端资源（PTY、子进程、远程会话、webview 页面等），在

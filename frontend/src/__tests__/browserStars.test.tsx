@@ -30,18 +30,7 @@ import {
 } from '@/plugin-host/tiangongStars';
 import { useStore } from '@/store/useStore';
 
-/**
- * browser 插件独立 sidecar + 繁星化验收：
- * 1) host-context 上下文归一化、后台壳判断、会话隔离与桥接销毁识别单测；
- * 2) 0.2.0 清单（sandbox: "shadow" + sidecar + multi + instance_resources）、
- *    源码入口 HTML、Vite 构建配置与 buildStarsMountSpec("shadow" / "webview") 契约检查；
- * 3) 真实 StarsEngine 对 sandbox="webview"（0.1.x 兼容）与 sandbox="shadow" 的承载与回退；
- * 4) 存在构建产物 `dist/index.html` 时挂载真实 Vue 3 单文件产物（TrackedTab.vue）端到端验证：
- *    Stars Shadow 原位全铺满渲染、`sampleTabAnchor` → `window-anchor.sample` → `sidecar.syncAnchor`、
- *    多标签切换保活不重建、顶部自管弹出/收回与 window-hidden 恢复按钮、深浅主题同步、
- *    关闭单标签 `registerBeforeClose` 隐藏不影响同会话其他实例、繁星安全模式旁路与恢复，
- *    以及 `bg-browser` 后台执行壳零冗余调用。
- */
+import { isNativeWindowEntry } from "@/plugin-host/NativeWindowTab";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -107,6 +96,8 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 1500) {
     if (predicate()) return;
   }
 }
+
+function nativeSlots(container: HTMLElement) { return [...container.querySelectorAll("[data-native-tab]")]; }
 
 function slotShadows(container: HTMLElement): ShadowRoot[] {
   const roots: ShadowRoot[] = [];
@@ -206,15 +197,15 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
     Object.defineProperty(document, 'elementFromPoint', {
       configurable: true,
       value: () => {
-        // 命中当前可见的浏览器插件 <star-anchor>（排除根节点 app.root 与隐藏容器）
+        // 命中当前可见的原生占位区（排除根节点 app.root 与隐藏容器）
         const anchors = [
-          ...document.querySelectorAll<HTMLElement>('[data-stars-slot-host="browser"] star-anchor'),
+          ...document.querySelectorAll<HTMLElement>('[data-native-tab]'),
         ];
         return anchors.find((el) => !el.closest('.hidden')) ?? document.body;
       },
     });
     HTMLElement.prototype.getBoundingClientRect = function mockRect(this: HTMLElement) {
-      if (this.tagName === 'STAR-ANCHOR' && !this.closest('.hidden')) {
+      if (this.hasAttribute('data-native-tab') && !this.closest('.hidden')) {
         return {
           x: 24,
           y: 52,
@@ -409,15 +400,13 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
         instance_resources: true,
       });
 
-      const meta = parseStarsPluginMeta(sourceHtml);
-      expect(meta).not.toBeNull();
-      expect(meta?.anchor).toBeUndefined();
-      expect(meta?.selector).toBeUndefined();
+      expect(parseStarsPluginMeta(sourceHtml)).toBeNull();
+      expect(isNativeWindowEntry(sourceHtml)).toBe(true);
       expect(viteConfig).toMatch(/modulePreload\s*:\s*false/);
     });
 
     it('buildStarsMountSpec 对 shadow 与 webview (0.1.x 兼容) 均生成 trusted + shadow 挂载声明', () => {
-      const meta = parseStarsPluginMeta(sourceHtml)!;
+      const meta = parseStarsPluginMeta(WEBVIEW_STARS_PROBE_HTML)!;
       for (const sandbox of ['shadow', 'webview'] as const) {
         const spec = buildStarsMountSpec({
           mountId: `slot:browser:browser:${sandbox}`,
@@ -489,14 +478,14 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
     });
   });
 
-  describe.runIf(hasBuiltBundle)('真实构建产物 dist/index.html (TrackedTab.vue) 端到端繁星验收', () => {
+  describe('原生标签数据桥', () => {
     let calls: RecordedBridgeCall[];
     let presentationByInstance: Map<string, { mode: 'tracked' | 'hidden' | 'window'; follow: boolean }>;
 
     beforeEach(() => {
       calls = [];
       presentationByInstance = new Map();
-      api.pluginOpenEntry.mockResolvedValue(builtDistHtml);
+      api.pluginOpenEntry.mockResolvedValue(builtDistHtml || sourceHtml);
       api.bridgeCall.mockImplementation(
         async (
           pluginId: string,
@@ -549,15 +538,39 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       );
     });
 
-    it('构建产物包含原位 stars-ui 声明且不包含 import.meta', () => {
-      const meta = parseStarsPluginMeta(builtDistHtml);
-      expect(meta).not.toBeNull();
-      expect(meta?.anchor).toBeUndefined();
-      expect(meta?.selector).toBeUndefined();
-      expect(builtDistHtml.includes('import.meta')).toBe(false);
+    it("入口只声明数据协议，无插件脚本和 Stars 视图", () => {
+      const entry = builtDistHtml || sourceHtml;
+      expect(isNativeWindowEntry(entry)).toBe(true);
+      expect(parseStarsPluginMeta(entry)).toBeNull();
+      expect(entry).not.toMatch(/<script|import\.meta/);
     });
 
-    it('多标签在繁星 Shadow 内保活运行：活跃标签采样锚点并同步主题，切换标签不重建视图', async () => {
+    it('通用原生协议仅操作实例自身；切走后丢弃迟到的采样', async () => {
+      let finish!: (raw: string) => void;
+      const sample = new Promise<string>(resolve => { finish = resolve; });
+      api.bridgeCall.mockImplementationOnce(() => sample);
+      const tab = { ...browserTab('fixture-1'), plugin_id: 'fixture', contribution_id: 'native' };
+      const render = (active: boolean) => (
+        <TiangongStarsRoot role="main">
+          <PluginAppTabContent tab={tab} isActive={active} sessionId="sess-2" />
+        </TiangongStarsRoot>
+      );
+      const view = mountView(render(true));
+      await waitForCondition(() => api.bridgeCall.mock.calls.length > 0);
+      expect(api.bridgeCall).toHaveBeenCalledWith('fixture', 'window-anchor.sample', expect.any(String), 'sess-2', 'fixture-1');
+      view.rerender(render(false));
+      await act(async () => {
+        finish(JSON.stringify({ state: 'tracked', window_number: 1, host_pid: 123 }));
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        pluginId: 'fixture', instanceId: 'fixture-1', sessionId: 'sess-2', method: 'sidecar.syncAnchor',
+        payload: { anchor: { state: 'hidden' } },
+      });
+    });
+
+    it('多标签原生占位区保活：活跃标签采样锚点并同步主题，切换标签不重建视图', async () => {
       const tab1 = browserTab('tab-1');
       const tab2 = browserTab('tab-2');
       const renderPair = (activeId: string) => (
@@ -572,14 +585,16 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       const view = mountView(renderPair('tab-1'));
       await waitForCondition(
         () =>
-          slotShadows(view.container).length === 2
+          nativeSlots(view.container).length === 2
           && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-1')
           && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-2'),
       );
 
       expect(view.container.querySelector('[data-plugin-shadow-host]')).toBeNull();
-      const shadows = slotShadows(view.container);
-      expect(shadows).toHaveLength(2);
+      const slots = nativeSlots(view.container);
+      expect(slots).toHaveLength(2);
+      expect(slotShadows(view.container)).toHaveLength(0);
+      expect(getTiangongStarsRuntime().engine.listMounts()).toHaveLength(0);
 
       // tab-1 走 window-anchor.sample 并上报 tracked 锚点与 light 主题；tab-2 仅报 hidden、不采样窗口锚点
       expect(
@@ -617,6 +632,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       const beforeDark = calls.length;
       themeState.current = 'dark';
       document.documentElement.classList.add('dark');
+      view.rerender(renderPair('tab-1'));
       await waitForCondition(() =>
         calls
           .slice(beforeDark)
@@ -638,7 +654,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
           ),
       ).toBe(true);
 
-      // 切换到 tab-2（两标签 Shadow 均保活不重建）：tab-1 转 hidden，tab-2 采样并转 tracked
+      // 切换到 tab-2（两标签 Slot 均保活不重建）：tab-1 转 hidden，tab-2 采样并转 tracked
       const beforeSwitch = calls.length;
       view.rerender(renderPair('tab-2'));
       await waitForCondition(() => {
@@ -658,8 +674,8 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
           )
         );
       });
-      expect(slotShadows(view.container)[0]).toBe(shadows[0]);
-      expect(slotShadows(view.container)[1]).toBe(shadows[1]);
+      expect(nativeSlots(view.container)[0]).toBe(slots[0]);
+      expect(nativeSlots(view.container)[1]).toBe(slots[1]);
 
       const switchCalls = calls.slice(beforeSwitch);
       expect(
@@ -680,7 +696,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       ).toBe(true);
     });
 
-    it('繁星 Shadow 完整打通 registerTabPresentation（弹出/收回/恢复）与关闭前隐藏，不影响同会话其他实例', async () => {
+    it('繁星 Slot 完整打通 registerTabPresentation（弹出/收回/恢复）与关闭前隐藏，不影响同会话其他实例', async () => {
       const tab1 = browserTab('tab-1');
       const tab2 = browserTab('tab-2');
       const key1 = tabPresentationKey('browser', 'browser', 'sess-1', 'tab-1');
@@ -729,7 +745,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
         ),
       ).toBe(true);
       expect(dockBtn()).not.toBeNull();
-      expect(slotShadows(view.container)[0].textContent).toContain('浏览器 Tab 在独立窗口中。');
+      expect(nativeSlots(view.container)[0].textContent).toContain('此标签页在独立窗口中。');
 
       // 2) 原生窗被用户关闭但实例仍保留（window-hidden）→ 出现「显示独立窗口」恢复按钮
       presentationByInstance.set('tab-1', { mode: 'hidden', follow: false });
@@ -754,7 +770,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       expect(popBtn()).not.toBeNull();
 
       // 4) 明确关闭 tab-1：先执行 registerBeforeClose 发送 hidden，卸载 tab-1 后 tab-2 完全不受影响
-      const tab2ShadowBefore = slotShadows(view.container)[1];
+      const tab2SlotBefore = nativeSlots(view.container)[1];
       const beforeCloseCalls = calls.length;
       await act(async () => {
         await runPluginBeforeClose('tab-1');
@@ -781,9 +797,9 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
               && (c.payload.anchor as { state?: string })?.state === 'tracked',
           ),
       );
-      const remainingShadows = slotShadows(view.container);
-      expect(remainingShadows).toHaveLength(1);
-      expect(remainingShadows[0]).toBe(tab2ShadowBefore);
+      const remainingSlots = nativeSlots(view.container);
+      expect(remainingSlots).toHaveLength(1);
+      expect(remainingSlots[0]).toBe(tab2SlotBefore);
       expect(popBtn()).not.toBeNull();
       expect(
         calls
@@ -837,13 +853,13 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
         ),
       ).toBe(false);
 
-      // 安全模式旁路：卸载 Shadow 视图、自动注销 Tab 呈现按钮、停止轮询
+      // 安全模式旁路：卸载 Slot 视图、自动注销 Tab 呈现按钮、停止轮询
       const runtime = getTiangongStarsRuntime();
       await act(async () => {
         runtime.engine.setSafeMode(true);
         await flushMicrotasks();
       });
-      expect(slotShadows(view.container)).toHaveLength(0);
+      expect(nativeSlots(view.container)).toHaveLength(0);
       expect(view.container.querySelector('[aria-label="弹出标签页"]')).toBeNull();
       const callsWhileSafe = calls.length;
       await act(async () => {

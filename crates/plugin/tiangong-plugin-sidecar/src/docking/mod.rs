@@ -1,0 +1,953 @@
+//! macOS 原生 Tab 停靠执行端。宿主决定布局、显隐和实例，持窗进程只执行已授权的锚点。
+//! 在 Tao 主线程创建 DockWindow，在 MainEventsCleared 调用 DockDriver::update。
+use anyhow::{Context, Result, ensure};
+use objc2_app_kit::{NSEvent, NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use serde::Deserialize;
+use std::time::{Duration, Instant};
+use tao::{
+    platform::macos::WindowExtMacOS,
+    window::{Window, WindowId},
+};
+mod display_clock;
+mod window_tracking;
+use display_clock::{DisplayClock, FrameTick};
+
+/// 插件只负责客户区布局。窗口移动不触发内容重新布局。
+pub trait DockContent {
+    fn layout(&mut self, window: &Window);
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Presentation {
+    Docked,
+    Window,
+}
+
+const LEASE: Duration = Duration::from_millis(1800);
+const IDLE_TICK: Duration = Duration::from_millis(100);
+const TRACKING_TICK: Duration = Duration::from_millis(16);
+const DRAG_TRACKING_TICK: Duration = Duration::from_millis(8);
+/// 隐藏宽限：应用激活切换与锚点采样的瞬时失败都会让前后台判定闪一下，
+/// 一帧误判就 `orderOut` 再 `orderFront` 正是用户看到的屏闪，因此仅瞬时失效延后隐藏。
+const HIDE_GRACE: Duration = Duration::from_millis(180);
+
+fn tracking_interval(native_follow: bool, left_button_down: impl FnOnce() -> bool) -> Duration {
+    if !native_follow {
+        IDLE_TICK
+    } else if left_button_down() {
+        DRAG_TRACKING_TICK
+    } else {
+        TRACKING_TICK
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Anchor {
+    Hidden,
+    Unavailable,
+    Tracked {
+        window_number: isize,
+        host_pid: u32,
+        rect: Frame,
+        // Older hosts send an absolute slot only.
+        #[serde(default)]
+        host_frame: Option<Frame>,
+    },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+pub struct Frame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Frame {
+    fn native(self) -> Result<NSRect> {
+        let Self {
+            x,
+            y,
+            width,
+            height,
+        } = self;
+        ensure!(
+            [x, y, width, height]
+                .into_iter()
+                .all(|v| v.is_finite() && v.abs() < 100_000.0),
+            "停靠坐标无效"
+        );
+        ensure!(width >= 1.0 && height >= 1.0, "停靠区域过小");
+        Ok(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Tracked,
+    Floating,
+    Hidden,
+}
+
+enum Placement {
+    Tracked {
+        number: isize,
+        frame: NSRect,
+        reorder: bool,
+    },
+    Floating {
+        focus: bool,
+    },
+    Hidden,
+}
+impl Placement {
+    fn mode(&self) -> Mode {
+        match self {
+            Self::Tracked { .. } => Mode::Tracked,
+            Self::Floating { .. } => Mode::Floating,
+            Self::Hidden => Mode::Hidden,
+        }
+    }
+}
+fn tracking_foreground(host_pid: u32) -> bool {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|app| u32::try_from(app.processIdentifier()).ok())
+        .is_some_and(|pid| pid == host_pid || pid == std::process::id())
+}
+
+fn tracking_placement(
+    expired: bool,
+    foreground: bool,
+    already_tracked: bool,
+    target: Option<TrackedAnchor>,
+    foreground_placement: impl FnOnce(TrackedAnchor) -> Option<Placement>,
+    background_placement: impl FnOnce(TrackedAnchor) -> Option<Placement>,
+) -> Placement {
+    if expired {
+        return Placement::Hidden;
+    }
+    match (foreground, already_tracked, target) {
+        (true, _, Some(target)) => foreground_placement(target).unwrap_or(Placement::Hidden),
+        (true, _, None) => Placement::Floating { focus: false },
+        // In the background only retain an existing, verified ordering. Never
+        // show (or raise) a hidden window after a focus or layout change.
+        (false, true, Some(target)) => background_placement(target).unwrap_or(Placement::Hidden),
+        _ => Placement::Hidden,
+    }
+}
+#[derive(Clone, Copy)]
+struct TrackedAnchor {
+    number: isize,
+    rect: NSRect,
+    host_frame: Option<NSRect>,
+}
+/// 隐藏宽限期：返回 true 表示现在还不能隐藏，到点后需要再检查一次。
+///
+/// 激活切换、锚点采样瞬时失败、窗口服务器读数整点量化都会让单帧得到 Hidden；
+/// 立刻 `orderOut` 再 `orderFront` 正是屏闪。只有持续超过 `HIDE_GRACE` 才真正隐藏。
+fn suppress_hide(pending: &mut bool, until: &mut Option<Instant>, now: Instant) -> bool {
+    if !*pending {
+        *pending = true;
+        *until = Some(now + HIDE_GRACE);
+        return true;
+    }
+    now < until.unwrap_or(now)
+}
+
+impl TrackedAnchor {
+    /// 空闲时降低层级查询频率；拖动时按显示帧校验，仅在层级损坏时重排。
+    fn placement(self, host_pid: u32, child_window: isize, check_stack: bool) -> Option<Placement> {
+        let frame = self.frame(|number| window_tracking::host_frame(number, host_pid))?;
+        let reorder = check_stack && !window_tracking::immediately_above(child_window, self.number);
+        Some(Placement::Tracked {
+            number: self.number,
+            frame,
+            reorder,
+        })
+    }
+
+    fn background_placement(self, host_pid: u32, child_window: isize) -> Option<Placement> {
+        let frame = self.background_frame(
+            |number| window_tracking::host_frame(number, host_pid),
+            |number| window_tracking::immediately_above(child_window, number),
+        )?;
+        Some(Placement::Tracked {
+            number: self.number,
+            frame,
+            reorder: false,
+        })
+    }
+
+    fn background_frame(
+        self,
+        sample: impl FnOnce(isize) -> Option<NSRect>,
+        stack_matches: impl FnOnce(isize) -> bool,
+    ) -> Option<NSRect> {
+        let sampled = self.host_frame?;
+        let current = sample(self.number)?;
+        // Don't use stale absolute coordinates after a background resize.
+        let frame = window_tracking::translate(self.rect, sampled, current)?;
+        (window_tracking::contains(current, frame) && stack_matches(self.number)).then_some(frame)
+    }
+
+    fn frame(self, sample: impl FnOnce(isize) -> Option<NSRect>) -> Option<NSRect> {
+        let Some(sampled) = self.host_frame else {
+            return Some(self.rect);
+        };
+        let current = sample(self.number)?;
+        // 宿主缩放期间旧布局不再适用，但也不能跳回陈旧的绝对矩形：继续按平移
+        // 跟随，等新锚点到达再对齐尺寸。
+        Some(window_tracking::translate_unchecked(
+            self.rect, sampled, current,
+        ))
+    }
+}
+#[derive(Clone, Copy)]
+struct AnchorLease {
+    target: Option<TrackedAnchor>,
+    until: Instant,
+}
+
+/// 持有窗口并保证内部视图先释放。只能在创建窗口的主线程使用。
+pub struct DockWindow<T> {
+    pub content: T,
+    _main: objc2::MainThreadMarker,
+    window: Window,
+    mode: Mode,
+    follow: bool,
+    anchor: Option<AnchorLease>,
+    pending_hide: bool,
+    hide_after: Option<Instant>,
+    floating_frame: NSRect,
+    floating_style: NSWindowStyleMask,
+}
+
+impl<T: DockContent> DockWindow<T> {
+    pub fn new(window: Window, content: T) -> Self {
+        let main = objc2::MainThreadMarker::new().expect("原生窗口必须在主线程创建");
+        // SAFETY: the owning Tao window remains alive throughout the main-thread borrow.
+        let native = unsafe { &*window.ns_window().cast::<NSWindow>() };
+        let floating_frame = native.frame();
+        let floating_style = native.styleMask();
+        Self {
+            content,
+            _main: main,
+            window,
+            floating_frame,
+            floating_style,
+            mode: Mode::Hidden,
+            follow: true,
+            anchor: None,
+            pending_hide: false,
+            hide_after: None,
+        }
+    }
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub fn follows_host(&self) -> bool {
+        self.follow
+    }
+    pub fn has_anchor(&self) -> bool {
+        self.anchor.is_some()
+    }
+    pub fn hide_window(&mut self) {
+        self.follow = false;
+        self.present(Placement::Hidden);
+    }
+    pub fn layout(&mut self) {
+        self.content.layout(&self.window);
+    }
+    fn native(&self) -> &NSWindow {
+        // Used only on the event-loop thread while self.window still retains the object.
+        unsafe { &*self.window.ns_window().cast::<NSWindow>() }
+    }
+
+    fn apply(&mut self, placement: Placement) {
+        if matches!(placement, Placement::Hidden) {
+            if self.mode == Mode::Hidden {
+                self.pending_hide = false;
+                self.hide_after = None;
+                return;
+            }
+            if suppress_hide(&mut self.pending_hide, &mut self.hide_after, Instant::now()) {
+                return;
+            }
+        }
+        self.present(placement);
+    }
+
+    /// 宽限期内仍需一次唤醒，否则窗口会一直停在“已决定隐藏”却不上不下。
+    fn hide_deadline(&self) -> Option<Instant> {
+        self.hide_after.filter(|_| self.pending_hide)
+    }
+
+    fn present(&mut self, placement: Placement) {
+        self.pending_hide = false;
+        self.hide_after = None;
+        let mode = placement.mode();
+        let previous = self.mode;
+        if previous == Mode::Floating && mode != Mode::Floating {
+            self.floating_frame = self.native().frame();
+        }
+        self.mode = mode;
+        match placement {
+            Placement::Hidden if previous != mode => self.native().orderOut(None),
+            Placement::Hidden => {}
+            Placement::Floating { focus } => {
+                if previous != mode {
+                    let native = self.native();
+                    native.setStyleMask(self.floating_style);
+                    native.setHasShadow(true);
+                    native.setFrame_display(self.floating_frame, true);
+                    self.layout();
+                }
+                if focus {
+                    self.window.set_visible(true);
+                    self.window.set_focus();
+                } else if previous != mode {
+                    self.native().orderFront(None);
+                }
+            }
+            Placement::Tracked {
+                number,
+                frame,
+                reorder,
+            } => {
+                let native = self.native();
+                let entered = previous != mode;
+                if entered {
+                    native.setStyleMask(NSWindowStyleMask::Borderless);
+                    native.setHasShadow(false);
+                }
+                let current = native.frame();
+                let resized = !same_size(current.size, frame.size);
+                if previous == Mode::Hidden {
+                    // 隐藏态定帧不会上屏，先落到目标位置再抬起，省掉旧位置的一帧。
+                    move_tracked(native, frame, resized);
+                    if resized || entered {
+                        self.layout();
+                    }
+                    self.native()
+                        .orderWindow_relativeTo(NSWindowOrderingMode::Above, number);
+                } else {
+                    // 先插进宿主上方的层级再挪位置。顺序反过来时新位置的首帧
+                    // 会画在旧层级上，被宿主内容盖住再抬起，就是拖动时的闪烁。
+                    if reorder || entered {
+                        native.orderWindow_relativeTo(NSWindowOrderingMode::Above, number);
+                    }
+                    move_tracked(native, frame, resized);
+                    if resized || entered {
+                        self.layout();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_presentation(&mut self, presentation: Presentation, host_pid: u32) -> Result<()> {
+        let child = self.native().windowNumber();
+        match presentation {
+            Presentation::Window => {
+                self.follow = false;
+                self.apply(Placement::Floating { focus: true });
+            }
+            Presentation::Docked => {
+                let placement = self
+                    .anchor
+                    .filter(|lease| lease.until > Instant::now() && tracking_foreground(host_pid))
+                    .and_then(|lease| lease.target)
+                    .and_then(|target| target.placement(host_pid, child, true))
+                    .context("当前拓展区不能停靠，请回到可见的普通天工窗口后重试")?;
+                self.follow = true;
+                self.apply(placement);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update_anchor(&mut self, anchor: Anchor, host_pid: u32) -> Result<()> {
+        match anchor {
+            Anchor::Hidden => {
+                self.anchor = None;
+                if self.follow {
+                    // 明确撤销锚点（切换标签、菜单、关闭）不等瞬时采样宽限期。
+                    self.present(Placement::Hidden);
+                }
+            }
+            Anchor::Unavailable => {
+                self.anchor = Some(AnchorLease {
+                    target: None,
+                    until: Instant::now() + LEASE,
+                });
+                if self.follow {
+                    self.refresh_tracking(host_pid, true);
+                }
+            }
+            Anchor::Tracked {
+                window_number,
+                host_pid: anchor_pid,
+                rect,
+                host_frame,
+            } => {
+                ensure!(
+                    anchor_pid == host_pid && window_number > 0,
+                    "锚点不属于当前宿主"
+                );
+                self.anchor = Some(AnchorLease {
+                    target: Some(TrackedAnchor {
+                        number: window_number,
+                        rect: rect.native()?,
+                        host_frame: host_frame.map(Frame::native).transpose()?,
+                    }),
+                    until: Instant::now() + LEASE,
+                });
+                if self.follow {
+                    // 新布局立即生效，无需等待下一个显示帧。
+                    self.refresh_tracking(host_pid, true);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn tracks_native_position(&self) -> bool {
+        self.follow
+            && self.mode == Mode::Tracked
+            && self
+                .anchor
+                .and_then(|lease| lease.target)
+                .is_some_and(|target| target.host_frame.is_some())
+    }
+    /// 拖动时同一显示帧校验叠放并平移；空闲时才降低叠放检查频率。
+    fn refresh_tracking(&mut self, host_pid: u32, check_stack: bool) {
+        if !self.follow {
+            return;
+        }
+        let Some(lease) = self.anchor else {
+            return;
+        };
+        let expired = lease.until <= Instant::now();
+        let front = tracking_foreground(host_pid);
+        if expired {
+            self.anchor = None;
+            self.present(Placement::Hidden);
+            return;
+        }
+        let child = self.native().windowNumber();
+        let placement = tracking_placement(
+            expired,
+            front,
+            self.mode == Mode::Tracked,
+            lease.target,
+            |target| target.placement(host_pid, child, check_stack),
+            |target| target.background_placement(host_pid, child),
+        );
+        self.apply(placement);
+    }
+}
+
+/// 只在按键期间持有一个与当前停靠窗口绑定的显示时钟。
+struct DragClock {
+    window: Option<WindowId>,
+    clock: Option<DisplayClock>,
+}
+
+impl DragClock {
+    fn tick(&self, window: Option<WindowId>, dragging: bool, now: Instant) -> FrameTick {
+        if !dragging || self.window != window {
+            return FrameTick::default();
+        }
+        match &self.clock {
+            Some(clock) => clock.take(now),
+            // 旧系统本次拖动只尝试创建一次，之后切换到定时器。
+            None => FrameTick {
+                retry: true,
+                ..FrameTick::default()
+            },
+        }
+    }
+
+    fn retain<T: DockContent>(&mut self, tab: &DockWindow<T>, dragging: bool) {
+        let id = tab.window.id();
+        if !dragging {
+            self.reset();
+        } else if self.window != Some(id) {
+            self.window = Some(id);
+            self.clock = DisplayClock::new(tab.native());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.clock = None;
+        self.window = None;
+    }
+}
+
+fn move_tracked(native: &NSWindow, frame: NSRect, resized: bool) {
+    if resized {
+        // 不要 display:YES：强制同步显示会让 WKWebView 内容来不及重绘而闪白，
+        // 让 AppKit 按正常节拍重绘即可。
+        native.setFrame_display(frame, false);
+    } else if !same_origin(native.frame().origin, frame.origin) {
+        native.setFrameOrigin(frame.origin);
+    }
+}
+
+/// AppKit 会把坐标换算成二进制小数，`600.0` 与 `600.0000000000001` 直接比较会
+/// 判定为“尺寸变了”，于是每帧都强制重绘，表现为持续闪烁。统一用半像素容差。
+fn same_size(a: NSSize, b: NSSize) -> bool {
+    (a.width - b.width).abs() < 0.5 && (a.height - b.height).abs() < 0.5
+}
+
+fn same_origin(a: NSPoint, b: NSPoint) -> bool {
+    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
+}
+
+/// 每个进程一个驱动。显示帧是拖动期间的唯一正常节拍；定时器只兜底。
+pub struct DockDriver {
+    next: Instant,
+    next_stack: Instant,
+    was_dragging: bool,
+    drag: DragClock,
+}
+impl Default for DockDriver {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            next: now,
+            next_stack: now,
+            was_dragging: false,
+            drag: DragClock {
+                window: None,
+                clock: None,
+            },
+        }
+    }
+}
+impl DockDriver {
+    pub fn deadline(&self) -> Instant {
+        self.next
+    }
+    fn schedule(
+        &mut self,
+        now: Instant,
+        native: bool,
+        dragging: bool,
+        tick: FrameTick,
+    ) -> Option<bool> {
+        let edge = dragging != self.was_dragging;
+        self.was_dragging = dragging;
+        if !edge && !tick.ready && now < self.next {
+            if !dragging {
+                self.next = self.next.min(now + tracking_interval(native, || false));
+            }
+            return None;
+        }
+        let check_stack = edge || dragging || now >= self.next_stack;
+        if check_stack {
+            self.next_stack = now + IDLE_TICK;
+        }
+        self.next = tick
+            .deadline
+            .unwrap_or_else(|| now + tracking_interval(native, || dragging && !tick.retry));
+        Some(check_stack)
+    }
+    pub fn update<'a, T: DockContent + 'a>(
+        &mut self,
+        host_pid: u32,
+        windows: impl Iterator<Item = &'a mut DockWindow<T>>,
+    ) -> Instant {
+        let now = Instant::now();
+        let mut active = None;
+        let mut pending = None;
+        for window in windows {
+            if window.tracks_native_position() {
+                active = Some(window);
+            } else if now >= self.next {
+                window.refresh_tracking(host_pid, true);
+                if let Some(at) = window.hide_deadline() {
+                    pending = Some(at);
+                }
+            }
+        }
+        let id = active.as_ref().map(|w| w.id());
+        let dragging = id.is_some() && NSEvent::pressedMouseButtons() & 1 != 0;
+        let tick = self.drag.tick(id, dragging, now);
+        let refresh = self.schedule(now, id.is_some(), dragging, tick);
+        if let Some(window) = active {
+            if let Some(check_stack) = refresh {
+                window.refresh_tracking(host_pid, check_stack);
+            }
+            self.drag
+                .retain(window, dragging && window.tracks_native_position());
+            if let Some(at) = window.hide_deadline() {
+                self.next = self.next.min(at);
+            }
+        } else {
+            self.drag.reset();
+        }
+        if let Some(at) = pending {
+            self.next = self.next.min(at);
+        }
+        self.next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn drag_updates_stack_on_each_frame_without_interleaved_timer_refresh() {
+        let mut driver = DockDriver::default();
+        let now = Instant::now();
+        assert_eq!(
+            driver.schedule(now, true, true, FrameTick::default()),
+            Some(true)
+        );
+        for ms in [16, 32, 40, 48] {
+            let at = now + Duration::from_millis(ms);
+            let deadline = at + Duration::from_millis(24);
+            assert_eq!(
+                driver.schedule(
+                    at,
+                    true,
+                    true,
+                    FrameTick {
+                        ready: true,
+                        deadline: Some(deadline),
+                        retry: false
+                    }
+                ),
+                Some(true)
+            );
+            assert_eq!(driver.deadline(), deadline);
+            assert_eq!(
+                driver.schedule(
+                    at + Duration::from_millis(7),
+                    true,
+                    true,
+                    FrameTick::default()
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            driver.schedule(driver.deadline(), true, true, FrameTick::default()),
+            Some(true)
+        );
+        assert_eq!(
+            driver.schedule(
+                now + Duration::from_millis(73),
+                true,
+                false,
+                FrameTick::default()
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn drag_boost_only_applies_to_native_docking_while_left_button_is_down() {
+        assert_eq!(
+            tracking_interval(false, || panic!("idle windows do not read pointer state")),
+            IDLE_TICK
+        );
+        assert_eq!(tracking_interval(true, || false), TRACKING_TICK);
+        assert_eq!(tracking_interval(true, || true), DRAG_TRACKING_TICK);
+    }
+
+    fn test_anchor() -> TrackedAnchor {
+        TrackedAnchor {
+            number: 42,
+            rect: NSRect::new(NSPoint::new(200.0, 30.0), NSSize::new(600.0, 400.0)),
+            host_frame: Some(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(820.0, 480.0),
+            )),
+        }
+    }
+
+    #[test]
+    fn background_only_retains_existing_verified_docks_without_reordering() {
+        let target = test_anchor();
+        let for_foreground = |_| panic!("must not raise a window in the background");
+        let keep = |target: TrackedAnchor| {
+            Some(Placement::Tracked {
+                number: target.number,
+                frame: target.rect,
+                reorder: false,
+            })
+        };
+        assert!(matches!(
+            tracking_placement(false, false, true, Some(target), for_foreground, keep),
+            Placement::Tracked {
+                number: 42,
+                reorder: false,
+                ..
+            },
+        ));
+        assert!(matches!(
+            tracking_placement(false, false, true, Some(target), for_foreground, |_| None),
+            Placement::Hidden,
+        ));
+        for (expired, tracked, anchor) in [
+            (true, true, Some(target)),
+            (false, false, Some(target)),
+            (false, true, None),
+        ] {
+            assert!(matches!(
+                tracking_placement(expired, false, tracked, anchor, for_foreground, |_| panic!(
+                    "no eligible background window"
+                )),
+                Placement::Hidden
+            ));
+        }
+    }
+
+    #[test]
+    fn foreground_restores_docking_and_retains_unavailable_fallback() {
+        let target = test_anchor();
+        let dock = |target: TrackedAnchor| {
+            Some(Placement::Tracked {
+                number: target.number,
+                frame: target.rect,
+                reorder: true,
+            })
+        };
+        let for_background = |_| panic!("must use foreground policy");
+        assert!(matches!(
+            tracking_placement(false, true, false, Some(target), dock, for_background),
+            Placement::Tracked { reorder: true, .. }
+        ));
+        assert!(matches!(
+            tracking_placement(false, true, false, None, dock, for_background),
+            Placement::Floating { focus: false }
+        ));
+        assert!(matches!(
+            tracking_placement(true, true, true, Some(target), dock, for_background),
+            Placement::Hidden
+        ));
+    }
+
+    #[test]
+    fn background_frame_requires_native_geometry_inside_the_host_and_verified_stack() {
+        let anchor = test_anchor();
+        let host = anchor.host_frame.unwrap();
+        let moved = NSRect::new(NSPoint::new(-250.0, 100.0), host.size);
+        assert_eq!(
+            anchor.background_frame(
+                |id| {
+                    assert_eq!(id, 42);
+                    Some(moved)
+                },
+                |id| id == 42,
+            ),
+            Some(NSRect::new(NSPoint::new(-50.0, 130.0), anchor.rect.size))
+        );
+        assert_eq!(anchor.background_frame(|_| Some(host), |_| false), None);
+        assert_eq!(
+            anchor.background_frame(|_| None, |_| panic!("host is not on screen")),
+            None
+        );
+        let resized = NSRect::new(host.origin, NSSize::new(900.0, 480.0));
+        assert_eq!(
+            anchor.background_frame(|_| Some(resized), |_| panic!("stale layout")),
+            None
+        );
+        let overflows = TrackedAnchor {
+            rect: NSRect::new(NSPoint::new(230.0, 30.0), anchor.rect.size),
+            ..anchor
+        };
+        assert_eq!(
+            overflows.background_frame(|_| Some(host), |_| panic!("outside host")),
+            None
+        );
+        let legacy = TrackedAnchor {
+            host_frame: None,
+            ..anchor
+        };
+        assert_eq!(
+            legacy.background_frame(|_| panic!("legacy anchor"), |_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_anchors_keep_absolute_position_without_native_sampling() {
+        let wire = json!({
+            "state": "tracked", "window_number": 42, "host_pid": 1,
+            "rect": {"x": 200.0, "y": 30.0, "width": 600.0, "height": 400.0}
+        });
+        let Anchor::Tracked {
+            window_number,
+            rect,
+            host_frame,
+            ..
+        } = serde_json::from_value(wire).unwrap()
+        else {
+            panic!("expected a tracked anchor");
+        };
+        assert!(host_frame.is_none());
+        let rect = rect.native().unwrap();
+        let anchor = TrackedAnchor {
+            number: window_number,
+            rect,
+            host_frame: None,
+        };
+        assert_eq!(
+            anchor.frame(|_| panic!("unexpected native query")),
+            Some(rect)
+        );
+    }
+
+    #[test]
+    fn native_follow_uses_the_latest_layout_and_hides_if_the_host_disappears() {
+        let wire = json!({
+            "state": "tracked", "window_number": 42, "host_pid": 1,
+            "rect": {"x": 200.0, "y": 30.0, "width": 600.0, "height": 400.0},
+            "host_frame": {"x": 0.0, "y": 0.0, "width": 820.0, "height": 480.0}
+        });
+        let Anchor::Tracked {
+            window_number,
+            rect,
+            host_frame,
+            ..
+        } = serde_json::from_value(wire).unwrap()
+        else {
+            panic!("expected a tracked anchor");
+        };
+        let rect = rect.native().unwrap();
+        let host_frame = host_frame.unwrap().native().unwrap();
+        let anchor = TrackedAnchor {
+            number: window_number,
+            rect,
+            host_frame: Some(host_frame),
+        };
+        let moved = NSRect::new(NSPoint::new(-60.0, 100.0), host_frame.size);
+        assert_eq!(
+            anchor.frame(|number| {
+                assert_eq!(number, 42);
+                Some(moved)
+            }),
+            Some(NSRect::new(NSPoint::new(140.0, 130.0), rect.size))
+        );
+        // 宿主缩放期间没有新布局，仍按平移跟随，不再跳回旧的绝对位置。
+        let resized = NSRect::new(moved.origin, NSSize::new(900.0, 500.0));
+        assert_eq!(
+            anchor.frame(|_| Some(resized)),
+            Some(NSRect::new(NSPoint::new(140.0, 130.0), rect.size))
+        );
+        assert_eq!(anchor.frame(|_| None), None);
+    }
+
+    #[test]
+    fn binary_fraction_noise_is_not_a_resize() {
+        // AppKit 坐标换算会留下浮点噪声；把它当成 resize 会导致每帧强制重绘而闪烁。
+        let exact = NSSize::new(600.0, 640.0);
+        assert!(same_size(
+            exact,
+            NSSize::new(600.0000000000001, 639.9999999999999)
+        ));
+        assert!(same_size(exact, NSSize::new(600.4, 640.4)));
+        assert!(!same_size(exact, NSSize::new(600.6, 640.0)));
+        assert!(!same_size(exact, NSSize::new(600.0, 639.4)));
+        let origin = NSPoint::new(140.0, 130.0);
+        assert!(same_origin(
+            origin,
+            NSPoint::new(140.0000000000001, 129.9999999999999)
+        ));
+        assert!(same_origin(origin, NSPoint::new(140.4, 130.4)));
+        assert!(!same_origin(origin, NSPoint::new(141.0, 130.0)));
+    }
+
+    #[test]
+    fn dragging_without_a_display_link_falls_back_to_throttled_retries() {
+        let drag = DragClock {
+            window: None,
+            clock: None,
+        };
+        let now = Instant::now();
+        // 未拖动时既不刷新也不重试。
+        let idle = drag.tick(None, false, now);
+        assert!(!idle.ready && !idle.retry && idle.deadline.is_none());
+        // 拖动中且没有 display link：交给节流重试，避免每帧新建。
+        let fallback = drag.tick(None, true, now);
+        assert!(!fallback.ready && fallback.retry && fallback.deadline.is_none());
+    }
+
+    #[test]
+    fn idle_stack_checks_are_optional() {
+        // 用旧锚点（无 host_frame）保证不采样，从而只观察开关语义。
+        let anchor = TrackedAnchor {
+            number: 42,
+            rect: NSRect::new(NSPoint::new(200.0, 30.0), NSSize::new(600.0, 400.0)),
+            host_frame: None,
+        };
+        // 关闭校验：无论叠放如何都不重排。
+        assert!(matches!(
+            anchor.placement(std::process::id(), 0, false),
+            Some(Placement::Tracked { reorder: false, .. })
+        ));
+        // 开启校验：窗口号 0 无法通过叠放校验，因此要求重排。
+        assert!(matches!(
+            anchor.placement(std::process::id(), 0, true),
+            Some(Placement::Tracked { reorder: true, .. })
+        ));
+    }
+
+    #[test]
+    fn a_single_hidden_frame_never_blinks_the_docked_window() {
+        let start = Instant::now();
+        let mut pending = false;
+        let mut until = None;
+        // 第一帧要求隐藏：先保留，并给出到点唤醒时间。
+        assert!(suppress_hide(&mut pending, &mut until, start));
+        assert_eq!(until, Some(start + HIDE_GRACE));
+        assert!(suppress_hide(
+            &mut pending,
+            &mut until,
+            start + HIDE_GRACE / 2
+        ));
+        // 持续超过宽限期才真正隐藏。
+        assert!(!suppress_hide(&mut pending, &mut until, start + HIDE_GRACE));
+        // 误判恢复后必须重置，否则下一次真实隐藏会被立刻执行。
+        pending = false;
+        until = None;
+        assert!(suppress_hide(&mut pending, &mut until, start));
+        assert_eq!(until, Some(start + HIDE_GRACE));
+    }
+
+    #[test]
+    fn native_anchor_rejects_non_positive_dimensions_and_invalid_coordinates() {
+        let anchor = Frame {
+            x: -1440.0,
+            y: 20.0,
+            width: 500.0,
+            height: 440.0,
+        };
+        assert!(anchor.native().is_ok());
+        assert!(
+            Frame {
+                width: 0.0,
+                ..anchor
+            }
+            .native()
+            .is_err()
+        );
+        assert!(
+            Frame {
+                y: f64::INFINITY,
+                ..anchor
+            }
+            .native()
+            .is_err()
+        );
+    }
+}

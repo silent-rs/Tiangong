@@ -93,7 +93,7 @@ window.updateToolbar = ({url, title, message, zoom, loading, back, forward, foll
   buttons.toggleDock.hidden = !previewDock;
   buttons.toggleDock.textContent = follow ? '弹出 Tab' : '收回 Tab';
   status.textContent = message || '';
-  status.hidden = !message;
+  status.hidden = loading || !message;
 };
 let lastHeight = 0;
 function measure() {

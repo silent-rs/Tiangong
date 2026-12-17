@@ -9,6 +9,7 @@ import { visibleTabRect } from './tabAnchor';
 import type { TabAnchor, TabPresentationHandler, TabPresentationStatus } from '../../../plugins/sdk/src/index';
 import { StarsRuntimeContext } from '../plugin-host/tiangongStars';
 import { parseStarsPluginMeta, StarsSlotView } from '../plugin-host/StarsSlotView';
+import { isNativeWindowEntry, NativeWindowTab } from '../plugin-host/NativeWindowTab';
 import {
   hostContext,
   type HostMessageContext,
@@ -60,6 +61,20 @@ export function PluginSandbox({
 }: PluginSandboxProps) {
   const runtime = useContext(StarsRuntimeContext);
   const starsMeta = useMemo(() => parseStarsPluginMeta(html), [html]);
+  const nativeTab = useMemo(() => sandbox === 'shadow' && isNativeWindowEntry(html), [sandbox, html]);
+  if (nativeTab) {
+    if (!isDesktopHost() || !instanceId || typeof visible !== 'boolean' || message
+        || instanceId === `bg-${pluginId}` || !runtime || runtime.host.disposed) return null;
+    return <NativeWindowTab
+      runtime={runtime}
+      pluginId={pluginId}
+      contributionId={contributionId}
+      instanceId={instanceId}
+      sessionId={sessionId || '__global__'}
+      visible={visible}
+    />;
+  }
+
   if (runtime !== null && starsMeta !== null && sandbox !== 'native') {
     if (!runtime || runtime.host.disposed) return null;
     return (
