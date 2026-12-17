@@ -194,6 +194,37 @@ fn phase_label_cn(label: &str) -> &'static str {
     }
 }
 
+/// 经进度帧通知宿主为本实例建立/关闭 App 标签：
+/// - Desktop 宿主会收到 `app.open (mode=background)` 自动在拓展区建立对应终端标签并点亮绿点
+///   （不强行展开已收起的拓展区面板），命令无需等待前端附着；
+/// - CLI / Server 无界面形态未注入 App 处理器，由 runtime 静默跳过，零耗时、无副作用。
+async fn request_host_app_open(scope_id: &str, instance_id: &str) {
+    let message = serde_json::json!({
+        "host_action": {
+            "method": "app.open",
+            "payload": {
+                "session_id": scope_id,
+                "instance_id": instance_id,
+                "mode": "background",
+            }
+        }
+    });
+    tiangong_plugin_sidecar::emit_progress(message.to_string()).await;
+}
+
+async fn request_host_app_close(scope_id: &str, instance_id: &str) {
+    let message = serde_json::json!({
+        "host_action": {
+            "method": "app.close",
+            "payload": {
+                "session_id": scope_id,
+                "instance_id": instance_id,
+            }
+        }
+    });
+    tiangong_plugin_sidecar::emit_progress(message.to_string()).await;
+}
+
 impl TerminalService {
     /// run_command：唯一的命令执行入口。cmd 为 shell 命令文本（管道、
     /// 重定向、`&&` 直接写入）；terminal_id 可选（指定终端忙则拒绝并告知
@@ -275,6 +306,8 @@ impl TerminalService {
             // 从首次异步等待开始登记取消目标。执行 future 若先被丢弃，
             // 登记对象虽随 future 销毁，映射仍保留给随后到达的 cancel() 使用。
             let active = self.track_active_tool(&scope.request_id, &session_id);
+            // 通知桌面宿主在 App 区静默建/复用本终端标签（不等前端附着，CLI/Server 自动忽略）。
+            request_host_app_open(&scope.session_id, &session_id).await;
             let executed = self
                 .exec_in_session(ExecRequest {
                     session_id: session_id.clone(),
@@ -545,6 +578,7 @@ impl TerminalService {
             Ok(_) => {}
             Err(error) => return ToolOutcome::fail(format!("终端面板操作失败：{error:#}")),
         }
+        request_host_app_close(&scope.session_id, &target).await;
         ToolOutcome::ok(format!("已关闭终端 {target}"))
     }
 

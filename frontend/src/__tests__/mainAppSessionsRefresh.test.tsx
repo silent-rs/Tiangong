@@ -65,7 +65,8 @@ const mocks = vi.hoisted(() => {
       return unlisten;
     });
   });
-  return { api, appWindow, eventHandlers, listen, makeUnlistener, unlisteners, pending, streamEventHandlers, setDefer: (v: boolean) => { deferRegistrations = v; } };
+  const tabsPropsRef = { current: null as { appCommands?: Array<{ action: string; version: number; sessionId?: string; app?: { instanceId?: string; background?: boolean } }> } | null };
+  return { api, appWindow, eventHandlers, listen, makeUnlistener, unlisteners, pending, streamEventHandlers, tabsPropsRef, setDefer: (v: boolean) => { deferRegistrations = v; } };
 });
 
 vi.mock('@/api/tauri', async (importOriginal) => {
@@ -93,7 +94,12 @@ vi.mock('@/components/LazyComponents', () => ({
   LazyMessageList: () => null,
   LazyStatusPanel: () => null,
 }));
-vi.mock('@/components/TabsContainer', () => ({ TabsContainer: () => null }));
+vi.mock('@/components/TabsContainer', () => ({
+  TabsContainer: (props: { appCommands?: Array<{ action: string; version: number; sessionId?: string; app?: { instanceId?: string; background?: boolean } }> }) => {
+    mocks.tabsPropsRef.current = props;
+    return null;
+  },
+}));
 vi.mock('@/components/ui/sidebar', () => ({
   SidebarProvider: ({ children }: { children: ReactNode }) => children,
 }));
@@ -384,6 +390,73 @@ describe('MainApp sessions_updated scheduling contract', () => {
       await flushMicrotasks();
     });
     expect(openEntry).toHaveBeenCalledTimes(1);
+  });
+
+  it('同毫秒并发到达多个 app:open_plugin 与新对话 app:close_plugin 均按单调队列保留不丢失', async () => {
+    mocks.tabsPropsRef.current = null;
+    await mountMainApp();
+    useStore.setState({ activeSessionId: null, newConversationId: 's-new' });
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+    try {
+      act(() => {
+        for (const handler of mocks.eventHandlers.get('app:open_plugin') ?? []) {
+          handler({
+            payload: {
+              plugin_id: 'terminal',
+              contribution_id: 'terminal',
+              title: '终端',
+              sandbox: 'shadow',
+              multi: true,
+              session_id: 's-new',
+              background: true,
+              instance_id: 'tty-1',
+              instance_resources: true,
+            },
+          });
+          handler({
+            payload: {
+              plugin_id: 'terminal',
+              contribution_id: 'terminal',
+              title: '终端',
+              sandbox: 'shadow',
+              multi: true,
+              session_id: 's-new',
+              background: true,
+              instance_id: 'tty-2',
+              instance_resources: true,
+            },
+          });
+        }
+        for (const handler of mocks.eventHandlers.get('app:close_plugin') ?? []) {
+          handler({
+            payload: {
+              plugin_id: 'terminal',
+              session_id: 's-new',
+              instance_id: 'tty-1',
+            },
+          });
+        }
+      });
+      await act(async () => {
+        await flushMicrotasks();
+      });
+
+      const queued = mocks.tabsPropsRef.current?.appCommands ?? [];
+      expect(queued).toHaveLength(3);
+      expect(queued.map((cmd) => ({
+        action: cmd.action,
+        instanceId: cmd.app?.instanceId,
+        background: cmd.app?.background,
+      }))).toEqual([
+        { action: 'open-plugin', instanceId: 'tty-1', background: true },
+        { action: 'open-plugin', instanceId: 'tty-2', background: true },
+        { action: 'close-plugin', instanceId: 'tty-1', background: undefined },
+      ]);
+      expect(queued[0].version).toBeLessThan(queued[1].version);
+      expect(queued[1].version).toBeLessThan(queued[2].version);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
 

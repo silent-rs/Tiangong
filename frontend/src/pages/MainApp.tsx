@@ -148,8 +148,17 @@ export function MainApp() {
   // 拓展区三态（设计文档 6.7.2）：面板展开时区分矩阵态（App 矩阵）与 App 态
   // （聚焦某类 App 实例）；关闭态由 showWorkspacePanel=false 表达。
   const [workspaceMode, setWorkspaceMode] = useState<'app' | 'matrix'>('matrix');
-  // 矩阵右键菜单下发的 App 实例命令（新建实例/关闭全部），version 递增触发。
-  const [appTabCommand, setAppTabCommand] = useState<AppTabCommand | null>(null);
+  // 矩阵菜单与 app:open_plugin/app:close_plugin 下发的 App 实例命令队列
+  // （单调递增 version，避免并发或同毫秒事件覆盖/丢失）。
+  const [appTabCommands, setAppTabCommands] = useState<AppTabCommand[]>([]);
+  const nextAppCommandVersionRef = useRef(0);
+  const enqueueAppTabCommand = useCallback((command: Omit<AppTabCommand, 'version'>) => {
+    const version = ++nextAppCommandVersionRef.current;
+    setAppTabCommands((prev) => [...prev, { ...command, version }]);
+  }, []);
+  const handleAppCommandsConsumed = useCallback((upToVersion: number) => {
+    setAppTabCommands((prev) => prev.filter((command) => command.version > upToVersion));
+  }, []);
   // 工具接应的后台插件实例（app.open mode=background）：隐藏挂载不弹面板。
   const [bgPluginInstances, setBgPluginInstances] = useState<BackgroundPluginInstance[]>([]);
   // 当前会话已接入顶部标签的 App 键集合：绿点唯一事实源（工具拉起的
@@ -499,10 +508,9 @@ export function MainApp() {
             instanceId = result.active_tab_id ?? undefined;
           }
         }
-        setAppTabCommand({
+        enqueueAppTabCommand({
           kind: 'plugin',
           action: 'open-plugin',
-          version: Date.now(),
           sessionId,
           app: {
             pluginId: 'browser',
@@ -582,10 +590,9 @@ export function MainApp() {
           mountBackgroundShell();
           return;
         }
-        setAppTabCommand({
+        enqueueAppTabCommand({
           kind: 'plugin',
           action: 'open-plugin',
-          version: Date.now(),
           sessionId: requestedSessionId,
           app: {
             pluginId: payload.plugin_id,
@@ -594,6 +601,7 @@ export function MainApp() {
             sandbox: normalizeSandbox(),
             multi: Boolean(payload.multi),
             focusExisting: !payload.new_instance,
+            background: Boolean(payload.background),
             instanceId: payload.instance_id ?? undefined,
             instanceResources: Boolean(payload.instance_resources),
             popoutTarget: payload.popout_target,
@@ -633,12 +641,12 @@ export function MainApp() {
           || '';
         if (
           payload.session_id
-          && useStore.getState().activeSessionId !== payload.session_id
+          && (useStore.getState().activeSessionId || useStore.getState().newConversationId)
+            !== payload.session_id
         ) return;
-        setAppTabCommand({
+        enqueueAppTabCommand({
           kind: 'plugin',
           action: 'close-plugin',
-          version: Date.now(),
           sessionId,
           // close-plugin 只消费 pluginId / instanceId，其余字段为类型占位。
           app: {
@@ -739,10 +747,9 @@ export function MainApp() {
       } catch (error) {
         console.error('打开浏览器地址失败:', error);
       }
-      setAppTabCommand({
+      enqueueAppTabCommand({
         kind: 'plugin',
         action: 'open-plugin',
-        version: Date.now(),
         sessionId,
         app: {
           pluginId: 'browser',
@@ -784,6 +791,7 @@ export function MainApp() {
     closeWorkspacePanel,
     lockResize,
     unlockResize,
+    enqueueAppTabCommand,
     remote,
   ]);
 
@@ -865,10 +873,9 @@ export function MainApp() {
                           // App 统一走插件命令通道：已有实例聚焦（含工具
                           // 静默建立的标签），无实例或显式新建时按 open_mode
                           // 分派（单例聚焦/多例新建）。
-                          setAppTabCommand({
+                          enqueueAppTabCommand({
                             kind: 'plugin',
                             action: 'open-plugin',
-                            version: Date.now(),
                             sessionId: currentSessionId ?? undefined,
                             app: {
                               pluginId: app.plugin_id,
@@ -884,7 +891,8 @@ export function MainApp() {
                         }}
                       />
                     }
-                    appCommand={appTabCommand}
+                    appCommands={appTabCommands}
+                    onAppCommandsConsumed={handleAppCommandsConsumed}
                     onClose={() => { void closeWorkspacePanel(); }}
                     onShowMatrix={handleShowMatrix}
                     onRequestAppMode={handleRequestAppMode}

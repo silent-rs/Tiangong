@@ -23,10 +23,21 @@ fn terminal_sidecar_binary() -> Option<PathBuf> {
     tiangong_plugin_runtime::test_support::debug_binary("tiangong-terminal-sidecar")
 }
 
+fn terminal_plugin_version() -> String {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../plugins/tiangong-plugin-terminal/plugin.json"
+    ))
+    .expect("解析 terminal plugin.json 失败");
+    manifest["version"]
+        .as_str()
+        .expect("terminal plugin.json 缺少 version")
+        .to_string()
+}
+
 fn headless_connection(root: &std::path::Path, binary: PathBuf) -> StdioSidecarConnection {
     let config = SidecarConfig::new(
         "terminal",
-        "0.4.1",
+        terminal_plugin_version(),
         binary,
         root.join("endpoint.json"),
         root.join("sidecar.log"),
@@ -71,15 +82,18 @@ fn terminal_headless_命令复用终端_无前端等待_画面快照_中断与�
         actor_id: String::new(),
         deadline_ms: None,
     };
-    let no_progress = &mut |_message: String| {};
+    let mut progress_frames: Vec<String> = Vec::new();
     let mut call = |operation: &str, payload: serde_json::Value| {
+        let mut on_progress = |message: String| {
+            progress_frames.push(message);
+        };
         parse(
             &connection
                 .invoke_with_invocation_context_and_progress(
                     operation,
                     &payload.to_string(),
                     &context,
-                    no_progress,
+                    &mut on_progress,
                 )
                 .unwrap_or_else(|error| panic!("{operation} 调用失败：{error:#}")),
         )
@@ -248,6 +262,21 @@ fn terminal_headless_命令复用终端_无前端等待_画面快照_中断与�
     );
 
     drop(call);
+    assert!(
+        progress_frames.iter().any(|frame| {
+            serde_json::from_str::<serde_json::Value>(frame)
+                .ok()
+                .is_some_and(|value| {
+                    value["host_action"]["method"] == "app.open"
+                        && value["host_action"]["payload"]["session_id"] == "session-headless-e2e"
+                        && value["host_action"]["payload"]["mode"] == "background"
+                        && value["host_action"]["payload"]["instance_id"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty())
+                })
+        }),
+        "run_command 应发出静默 app.open 进度帧供桌面端自动建标签，实际进度帧：{progress_frames:?}"
+    );
     let _ = connection.stop();
     if can_terminate {
         // sidecar 进程应随连接停止退出；短暂等待后确认资源回收完成。

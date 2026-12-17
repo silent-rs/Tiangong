@@ -36,8 +36,11 @@ interface TabsContainerProps {
   /** tab 集合（按类型）变化通知：宿主「已打开」绿点的即时数据源，
    *  覆盖新建、关闭和会话切换。 */
   onTabKindsChanged?: (kinds: TabKind[], pluginApps: string[]) => void;
-  /** 宿主下发的 App 实例命令（矩阵右键菜单：新建实例/关闭全部实例）。 */
+  /** 宿主下发的 App 实例命令（兼容单条传入，测试/旧调用方可用）。 */
   appCommand?: AppTabCommand | null;
+  /** 宿主下发的 App 实例命令队列（按单调递增 version 顺序消费，避免并发或同毫秒丢单）。 */
+  appCommands?: AppTabCommand[];
+  onAppCommandsConsumed?: (upToVersion: number) => void;
   /** 拓展区模式：app（聚焦实例）或 matrix（App 矩阵占据内容区，tab 栏保留）。 */
   mode?: 'app' | 'matrix';
   /** 矩阵态渲染到内容区的视图（由宿主注入，保持容器与矩阵解耦）。 */
@@ -65,6 +68,8 @@ export interface AppTabCommand {
     instanceId?: string;
     /** 工具调用拉起等宿主侧场景置 true：已有实例时聚焦而非新建（multi 亦然）。 */
     focusExisting?: boolean;
+    /** 工具静默拉起（mode=background）：已弹出到独立窗口的实例不抢占系统窗口焦点。 */
+    background?: boolean;
     /** 实例持有后端资源（manifest `instance_resources`）。 */
     instanceResources?: boolean;
     popoutTarget?: string;
@@ -170,6 +175,8 @@ export function TabsContainer({
   onFocusReturnedTab,
   onTabKindsChanged,
   appCommand,
+  appCommands,
+  onAppCommandsConsumed,
   mode = 'app',
   matrix,
   onActiveKindChange,
@@ -752,114 +759,137 @@ export function TabsContainer({
     onClose();
   }, [hideWebviewPluginTabs, onClose]);
 
-  // 宿主（矩阵右键菜单）下发的实例命令：关闭全部按 id 快照逐个走
-  // handleCloseTab（末 tab 关闭会触发回矩阵/收起的既有逻辑，处于矩阵态时
-  // onShowMatrix 幂等）；open-plugin 按 open_mode 分派——单例聚焦已有
-  // 实例，多例每次新建。
+  // 宿主（矩阵右键菜单与 app:open_plugin / app:close_plugin）下发的实例命令队列：
+  // 按 version 单调递增顺序逐条消费，避免并发或同毫秒事件覆盖丢失。
   const lastAppCommandVersionRef = useRef(0);
   useEffect(() => {
-    if (!appCommand || appCommand.version === lastAppCommandVersionRef.current) return;
-    // 只消费当前会话的命令；切换会话后旧命令不得重新建立标签。
-    if (appCommand.sessionId && appCommand.sessionId !== terminalSessionId) {
-      lastAppCommandVersionRef.current = appCommand.version;
-      return;
-    }
+    const incoming = appCommands && appCommands.length > 0
+      ? appCommands
+      : appCommand
+        ? [appCommand]
+        : [];
+    if (incoming.length === 0) return;
     if (!terminalSessionId || mountedSessionIdRef.current !== terminalSessionId) return;
-    lastAppCommandVersionRef.current = appCommand.version;
-    if (appCommand.action === 'open-plugin' && appCommand.app) {
-      const { pluginId, contributionId, title, sandbox, multi, instanceId, focusExisting } =
-        appCommand.app;
-      if (sandbox === 'webview') {
-        void openWebviewPluginTab(appCommand.app, instanceId);
-        return;
+
+    const pending = incoming
+      .filter((command) => command.version > lastAppCommandVersionRef.current)
+      .sort((a, b) => a.version - b.version);
+    if (pending.length === 0) return;
+
+    let maxConsumedVersion = lastAppCommandVersionRef.current;
+    for (const command of pending) {
+      maxConsumedVersion = Math.max(maxConsumedVersion, command.version);
+      // 只消费当前会话的命令；切换会话后旧命令不得重新建立标签。
+      if (command.sessionId && command.sessionId !== terminalSessionId) {
+        continue;
       }
-      // 调用方指定了实例编号时按编号幂等聚焦（重开同一实例）；未指定时
-      // multi 且非聚焦语义（矩阵新建实例）才跳过查重直接新建。
-      const existing = instanceId
-        ? tabsRef.current.find((tab) => tab.id === instanceId)
-        : multi && !focusExisting
-          ? null
-          : tabsRef.current.find(
-            (tab) => tab.kind === 'plugin'
-              && tab.plugin_id === pluginId
-              && tab.contribution_id === contributionId,
-          );
-      if (existing) {
-        focusTab(existing);
-        return;
-      }
-      const sessionAtOpen = terminalSessionId;
-      void (async () => {
-        // 实例编号由宿主生成（scru128），资源方以同一编号归属资源。
-        let id = instanceId;
-        if (!id) {
-          try {
-            id = await api.pluginInstanceReserve();
-          } catch (error) {
-            console.error('预留插件实例编号失败：', error);
+      if (command.action === 'open-plugin' && command.app) {
+        const app = command.app;
+        const { pluginId, contributionId, title, sandbox, multi, instanceId, focusExisting, background } = app;
+        if (sandbox === 'webview') {
+          void openWebviewPluginTab(app, instanceId);
+          continue;
+        }
+        // 调用方指定了实例编号时按编号幂等聚焦（重开同一实例）；未指定时
+        // multi 且非聚焦语义（矩阵新建实例）才跳过查重直接新建。
+        const existing = instanceId
+          ? tabsRef.current.find((tab) => tab.id === instanceId)
+          : multi && !focusExisting
+            ? null
+            : tabsRef.current.find(
+              (tab) => tab.kind === 'plugin'
+                && tab.plugin_id === pluginId
+                && tab.contribution_id === contributionId,
+            );
+        if (existing) {
+          // 静默拉起且该实例已弹出到独立窗口时保持原窗口状态，不抢占主窗系统焦点。
+          if (!(background && isPopped(existing.id))) {
+            focusTab(existing);
+          }
+          continue;
+        }
+        const sessionAtOpen = terminalSessionId;
+        void (async () => {
+          // 实例编号由宿主生成（scru128），资源方以同一编号归属资源。
+          let id = instanceId;
+          if (!id) {
+            try {
+              id = await api.pluginInstanceReserve();
+            } catch (error) {
+              console.error('预留插件实例编号失败：', error);
+              return;
+            }
+          }
+          if (mountedSessionIdRef.current !== sessionAtOpen) return;
+          const existingAfterReserve = tabsRef.current.find((tab) => tab.id === id);
+          if (existingAfterReserve) {
+            if (!(background && isPopped(existingAfterReserve.id))) {
+              focusTab(existingAfterReserve);
+            }
             return;
           }
-        }
-        if (mountedSessionIdRef.current !== sessionAtOpen) return;
-        const existing = tabsRef.current.find((tab) => tab.id === id);
-        if (existing) {
-          focusTab(existing);
-          return;
-        }
-        const nextTab: TabState = {
-          id,
-          kind: 'plugin',
-          title,
-          url: '',
-          created_at: new Date().toISOString(),
-          plugin_id: pluginId,
-          contribution_id: contributionId,
-          sandbox,
-          instance_resources: Boolean(appCommand.app?.instanceResources),
-        };
-        const nextTabs = [...tabsRef.current, nextTab];
-        tabsRef.current = nextTabs;
-        activeTabIdRef.current = nextTab.id;
-        setTabs(nextTabs);
-        setActiveTabId(nextTab.id);
-        if (appCommand.app?.popoutTarget) await joinPopout(nextTab, appCommand.app.popoutTarget);
-      })();
-      return;
-    }
-    if (appCommand.action === 'close-plugin' && appCommand.app?.pluginId) {
-      // app.close 原语落地：instanceId 精确关一个实例，缺省关闭该插件在
-      // 本会话的全部实例（宿主已校验调用方显式声明 all）。
-      const pluginId = appCommand.app.pluginId;
-      const targetIds = appCommand.app.instanceId
-        ? tabsRef.current
-          .filter((tab) => tab.id === appCommand.app!.instanceId
-            && tab.kind === 'plugin'
-            && tab.plugin_id === pluginId)
-          .map((tab) => tab.id)
-        : tabsRef.current
-          .filter((tab) => tab.kind === 'plugin' && tab.plugin_id === pluginId)
-          .map((tab) => tab.id);
+          const nextTab: TabState = {
+            id,
+            kind: 'plugin',
+            title,
+            url: '',
+            created_at: new Date().toISOString(),
+            plugin_id: pluginId,
+            contribution_id: contributionId,
+            sandbox,
+            instance_resources: Boolean(app.instanceResources),
+          };
+          const nextTabs = [...tabsRef.current, nextTab];
+          tabsRef.current = nextTabs;
+          activeTabIdRef.current = nextTab.id;
+          setTabs(nextTabs);
+          setActiveTabId(nextTab.id);
+          if (app.popoutTarget) await joinPopout(nextTab, app.popoutTarget);
+        })();
+        continue;
+      }
+      if (command.action === 'close-plugin' && command.app?.pluginId) {
+        // app.close 原语落地：instanceId 精确关一个实例，缺省关闭该插件在
+        // 本会话的全部实例（宿主已校验调用方显式声明 all）。
+        const pluginId = command.app.pluginId;
+        const targetId = command.app.instanceId;
+        const targetIds = targetId
+          ? tabsRef.current
+            .filter((tab) => tab.id === targetId
+              && tab.kind === 'plugin'
+              && tab.plugin_id === pluginId)
+            .map((tab) => tab.id)
+          : tabsRef.current
+            .filter((tab) => tab.kind === 'plugin' && tab.plugin_id === pluginId)
+            .map((tab) => tab.id);
+        void (async () => {
+          for (const tabId of targetIds) {
+            await handleCloseTab(tabId);
+          }
+        })();
+        continue;
+      }
+      const targetIds = tabsRef.current
+        .filter((tab) => tab.kind === command.kind)
+        .map((tab) => tab.id);
       void (async () => {
         for (const tabId of targetIds) {
           await handleCloseTab(tabId);
         }
       })();
-      return;
     }
-    const targetIds = tabsRef.current
-      .filter((tab) => tab.kind === appCommand.kind)
-      .map((tab) => tab.id);
-    void (async () => {
-      for (const tabId of targetIds) {
-        await handleCloseTab(tabId);
-      }
-    })();
+
+    lastAppCommandVersionRef.current = maxConsumedVersion;
+    onAppCommandsConsumed?.(maxConsumedVersion);
   }, [
     activationRetryVersion,
     appCommand,
+    appCommands,
     focusTab,
     handleCloseTab,
+    isPopped,
     joinPopout,
+    onAppCommandsConsumed,
     sessionResetVersion,
     openWebviewPluginTab,
     terminalSessionId,
