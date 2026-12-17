@@ -3943,8 +3943,9 @@ mod tests {
 
     use super::{
         cached_session_workspace, cancel_after_session_send_boundary,
-        done_event_keeps_turn_running, normalize_path_list, seed_session_workspace,
-        validate_editable_message,
+        done_event_keeps_turn_running, normalize_path_list, seed_missing_session,
+        seed_session_workspace, validate_editable_message, CachedWorkspace, SESSION_MISSING_TTL,
+        SESSION_WORKSPACE_TTL,
     };
 
     #[test]
@@ -3975,22 +3976,37 @@ mod tests {
     fn session_workspace_cache_serves_recent_values_and_expires() {
         let id = format!("test-cache-{}", scru128::new());
         let workspace = PathBuf::from("/tmp/workspace");
-        assert_eq!(cached_session_workspace(&id, Instant::now()), None);
+        assert!(cached_session_workspace(&id, Instant::now()).is_none());
         seed_session_workspace(&id, Some(workspace.clone()), Duration::from_secs(30));
         // 命中缓存：不读盘就能拿到工作区。
-        assert_eq!(
-            cached_session_workspace(&id, Instant::now()),
-            Some(Some(workspace))
-        );
+        match cached_session_workspace(&id, Instant::now()) {
+            Some(CachedWorkspace::Loaded(Some(cached))) => assert_eq!(cached, workspace),
+            _ => panic!("应命中已加载缓存"),
+        }
         // TTL 之后必须重新读盘（此处用已过期的时间点模拟）。
-        assert_eq!(
-            cached_session_workspace(&id, Instant::now() + Duration::from_secs(31)),
-            None
-        );
+        assert!(cached_session_workspace(&id, Instant::now() + Duration::from_secs(31)).is_none());
         // 空工作区同样要缓存，否则每个新对话都要重复读盘。
         let empty = format!("test-cache-empty-{}", scru128::new());
         seed_session_workspace(&empty, None, Duration::from_secs(30));
-        assert_eq!(cached_session_workspace(&empty, Instant::now()), Some(None));
+        assert!(matches!(
+            cached_session_workspace(&empty, Instant::now()),
+            Some(CachedWorkspace::Loaded(None))
+        ));
+    }
+
+    #[test]
+    fn a_session_that_has_not_been_persisted_is_cached_so_the_hot_path_stops_reading_disk() {
+        // 原始告警来自「会话文件不存在」这一分支。它必须在热路径上被缓存，
+        // 否则浏览器等面板每几百毫秒都会再读一次盘。
+        let id = format!("test-missing-{}", scru128::new());
+        seed_missing_session(&id);
+        assert!(matches!(
+            cached_session_workspace(&id, Instant::now()),
+            Some(CachedWorkspace::Missing)
+        ));
+        // 缺失态的缓存比已加载态短得多：新对话首条消息发出后要尽快识别为可用。
+        assert!(SESSION_MISSING_TTL < SESSION_WORKSPACE_TTL);
+        assert!(cached_session_workspace(&id, Instant::now() + SESSION_MISSING_TTL).is_none());
     }
 
     #[test]
@@ -4795,55 +4811,119 @@ pub async fn reload_plugin(
 /// 重新读盘既浪费又是热点。工作区在会话生命周期内几乎不变，几秒的陈旧窗口
 /// 足够安全；切换工作区时最迟 TTL 后生效。
 const SESSION_WORKSPACE_TTL: Duration = Duration::from_secs(3);
+/// 「会话尚未落盘」的缓存更短：新对话首条消息发出后要尽快识别为可用。
+const SESSION_MISSING_TTL: Duration = Duration::from_millis(1000);
 /// 缓存条目上限，避免长时间运行时按会话数无限增长。
 const SESSION_WORKSPACE_CACHE_LIMIT: usize = 256;
 
+/// 缓存条目。`Missing` 记录「会话尚未落盘」这一正常态，避免热路径反复读盘。
+#[derive(Clone)]
+enum CachedWorkspace {
+    Loaded(Option<PathBuf>),
+    Missing,
+}
+
 type SessionWorkspaceCache =
-    std::sync::Mutex<std::collections::HashMap<String, (Option<PathBuf>, Instant)>>;
+    std::sync::Mutex<std::collections::HashMap<String, (CachedWorkspace, Instant)>>;
 
 fn session_workspace_cache() -> &'static SessionWorkspaceCache {
     static CACHE: std::sync::OnceLock<SessionWorkspaceCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
+fn cache_put(session_id: &str, entry: CachedWorkspace, now: Instant, ttl: Duration) {
+    let Ok(mut cache) = session_workspace_cache().lock() else {
+        return;
+    };
+    if cache.len() >= SESSION_WORKSPACE_CACHE_LIMIT {
+        cache.retain(|_, (_, until)| now < *until);
+    }
+    cache.insert(session_id.to_owned(), (entry, now + ttl));
+}
+
+/// 会话工作区查找失败的原因。
+///
+/// 区分两者是为了让热路径既不必再查盘判断，又能只在真异常时告警。
+enum WorkspaceLookup {
+    /// 会话尚未落盘（新对话首条消息发出前）。这是正常态。
+    Missing,
+    /// 会话文件存在但读取失败（损坏或权限问题）。
+    Unreadable(String),
+}
+
 /// 取会话的权威工作区，命中缓存时不再读盘。
 ///
-/// 返回 `Err` 表示会话确实读不出来（未落盘或已损坏），由调用方决定降级方式。
-fn session_workspace(app: &TiangongApp, session_id: &str) -> Result<Option<PathBuf>, String> {
+/// 返回 `Err` 表示会话确实读不出来，由调用方决定降级方式。
+fn session_workspace(
+    app: &TiangongApp,
+    session_id: &str,
+) -> Result<Option<PathBuf>, WorkspaceLookup> {
     let now = Instant::now();
-    if let Some(workspace) = cached_session_workspace(session_id, now) {
-        return Ok(workspace);
+    match cached_session_workspace(session_id, now) {
+        Some(CachedWorkspace::Loaded(workspace)) => return Ok(workspace),
+        Some(CachedWorkspace::Missing) => return Err(WorkspaceLookup::Missing),
+        None => {}
     }
-    let session = app.core_manager.load_session(session_id)?;
+    let session = match app.core_manager.load_session(session_id) {
+        Ok(session) => session,
+        Err(error) => {
+            // 只有「文件确实不存在」才是可缓存的正常态；损坏的会话文件保持
+            // 每次重试并告警，避免把可修复的问题永久降级成通用可写域。
+            return Err(if app.core_manager.session_exists(session_id) {
+                WorkspaceLookup::Unreadable(error)
+            } else {
+                cache_put_missing(session_id, now);
+                WorkspaceLookup::Missing
+            });
+        }
+    };
     let cwd = session.cwd.trim();
     let workspace = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
-    if let Ok(mut cache) = session_workspace_cache().lock() {
-        if cache.len() >= SESSION_WORKSPACE_CACHE_LIMIT {
-            cache.retain(|_, (_, until)| now < *until);
-        }
-        cache.insert(
-            session_id.to_owned(),
-            (workspace.clone(), now + SESSION_WORKSPACE_TTL),
-        );
-    }
+    cache_put_loaded(session_id, workspace.clone(), now);
     Ok(workspace)
 }
 
-fn cached_session_workspace(session_id: &str, now: Instant) -> Option<Option<PathBuf>> {
+fn cache_put_missing(session_id: &str, now: Instant) {
+    cache_put(
+        session_id,
+        CachedWorkspace::Missing,
+        now,
+        SESSION_MISSING_TTL,
+    );
+}
+
+fn cache_put_loaded(session_id: &str, workspace: Option<PathBuf>, now: Instant) {
+    cache_put(
+        session_id,
+        CachedWorkspace::Loaded(workspace),
+        now,
+        SESSION_WORKSPACE_TTL,
+    );
+}
+
+fn cached_session_workspace(session_id: &str, now: Instant) -> Option<CachedWorkspace> {
     let cache = session_workspace_cache().lock().ok()?;
     cache
         .get(session_id)
         .filter(|(_, until)| now < *until)
-        .map(|(workspace, _)| workspace.clone())
+        .map(|(entry, _)| entry.clone())
 }
 
-/// 测试用：写入一条缓存并返回剩余有效时间（便于断言 TTL 生效）。
+/// 测试用：写入一条缓存，便于断言 TTL 与缺失态缓存生效。
 #[cfg(test)]
 fn seed_session_workspace(session_id: &str, workspace: Option<PathBuf>, ttl: Duration) {
-    session_workspace_cache()
-        .lock()
-        .expect("cache lock")
-        .insert(session_id.to_owned(), (workspace, Instant::now() + ttl));
+    cache_put(
+        session_id,
+        CachedWorkspace::Loaded(workspace),
+        Instant::now(),
+        ttl,
+    );
+}
+
+/// 测试用：写入「会话尚未落盘」缓存。
+#[cfg(test)]
+fn seed_missing_session(session_id: &str) {
+    cache_put_missing(session_id, Instant::now());
 }
 
 /// 桥接调用：`method` 按命名空间路由。
@@ -4875,22 +4955,20 @@ pub async fn bridge_call(
         match session_id.filter(|id| !id.trim().is_empty()) {
             Some(session_id) => match session_workspace(state.inner(), &session_id) {
                 Ok(workspace) => workspace,
-                Err(error) => {
-                    // 新对话在首条消息发出前只有前端本地编号（尚未落盘），这是
-                    // 正常态而非异常：浏览器等 sidecar 的热路径会每几百毫秒调用
-                    // 一次，这里必须降到 debug，否则日志被无意义告警淹没。
-                    if state.inner().core_manager.session_exists(&session_id) {
-                        tracing::warn!(
+                Err(lookup) => {
+                    match lookup {
+                        // 新对话在首条消息发出前只有前端本地编号（尚未落盘），这是
+                        // 正常态而非异常：浏览器等 sidecar 的热路径会每几百毫秒调用
+                        // 一次，这里必须降到 debug，否则日志被无意义告警淹没。
+                        WorkspaceLookup::Missing => tracing::debug!(
+                            session_id = %session_id,
+                            "会话尚未落盘，sidecar 调用按无会话处理"
+                        ),
+                        WorkspaceLookup::Unreadable(error) => tracing::warn!(
                             session_id = %session_id,
                             %error,
                             "sidecar 调用所属会话读取失败，降级为通用可写域"
-                        );
-                    } else {
-                        tracing::debug!(
-                            session_id = %session_id,
-                            %error,
-                            "会话尚未落盘，sidecar 调用按无会话处理"
-                        );
+                        ),
                     }
                     None
                 }
