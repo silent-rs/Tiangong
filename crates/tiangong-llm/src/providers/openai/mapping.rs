@@ -2,7 +2,7 @@
 //!
 //! Responses API 与 Chat Completions 在结构上差异较大：
 //! - 顶层用 `input`（items 列表）替代 `messages`
-//! - 系统提示放入 `instructions`
+//! - 默认将系统提示放入 `instructions`；SIWC 使用 developer 消息
 //! - 工具定义为 `{type:"function", name, description, parameters}`
 //! - 响应输出为 `output` items 列表（message/function_call/reasoning）
 //!
@@ -25,6 +25,20 @@ pub fn normalize_api_base(base_url: &str) -> Result<String> {
 
 /// 构建 Responses API 请求 JSON。
 pub fn build_request_json(req: &ProviderRequest, stream: bool) -> Result<Value> {
+    build_request(req, stream, SystemPlacement::Instructions)
+}
+
+pub(crate) fn build_developer_request(req: &ProviderRequest) -> Result<Value> {
+    build_request(req, true, SystemPlacement::Developer)
+}
+
+#[derive(Clone, Copy)]
+enum SystemPlacement {
+    Instructions,
+    Developer,
+}
+
+fn build_request(req: &ProviderRequest, stream: bool, placement: SystemPlacement) -> Result<Value> {
     let mut payload = serde_json::Map::new();
     payload.insert("model".to_string(), json!(req.model));
     if let Some(key) = req
@@ -39,12 +53,13 @@ pub fn build_request_json(req: &ProviderRequest, stream: bool) -> Result<Value> 
     // Responses API 的 instructions 只能承载单个系统提示，而消息流中可能
     // 插入额外 System 消息（记忆检索结果、错误提示等）。将主 system 与流中
     // System 消息按出现顺序拼接到 instructions，避免静默丢弃。
-    let instructions = collect_instructions(req);
-    if !instructions.trim().is_empty() {
-        payload.insert("instructions".to_string(), json!(instructions));
+    if matches!(placement, SystemPlacement::Instructions) {
+        let instructions = collect_instructions(req);
+        if !instructions.trim().is_empty() {
+            payload.insert("instructions".to_string(), json!(instructions));
+        }
     }
-
-    payload.insert("input".to_string(), build_input_items(req)?);
+    payload.insert("input".to_string(), build_input_items(req, placement)?);
 
     if stream {
         payload.insert("stream".to_string(), json!(true));
@@ -154,12 +169,25 @@ fn build_tool_choice(choice: &ToolChoice) -> Option<Value> {
     }
 }
 
-fn build_input_items(req: &ProviderRequest) -> Result<Value> {
+fn build_input_items(req: &ProviderRequest, placement: SystemPlacement) -> Result<Value> {
     let mut items = Vec::new();
+    let developer =
+        |text: &str| json!({"type":"message", "role":"developer", "content":text.trim()});
+    if matches!(placement, SystemPlacement::Developer)
+        && let Some(text) = req.system.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        items.push(developer(text));
+    }
     for message in &req.messages {
         match message.role {
             MessageRole::System => {
-                // System 消息已由 collect_instructions 拼入 instructions，此处不重复入 input。
+                // SIWC 的临时指令原位追加，不改写此前已发送的前缀。
+                if matches!(placement, SystemPlacement::Developer) {
+                    let text = collect_text(message);
+                    if !text.trim().is_empty() {
+                        items.push(developer(&text));
+                    }
+                }
             }
             MessageRole::User => {
                 if let Some(item) = build_user_item(message)? {

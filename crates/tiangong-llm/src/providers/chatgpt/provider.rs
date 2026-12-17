@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::error::LlmError;
 use crate::model::ProviderModelInfo;
 use crate::provider::{LlmProvider, ModelCatalog, ProviderCapabilities};
-use crate::providers::openai::mapping::{build_request_json, parse_complete_response};
+use crate::providers::openai::mapping::{build_developer_request, parse_complete_response};
 use crate::providers::openai::{ResponsesStreamResponse, map_responses_stream};
 use crate::request::ProviderRequest;
 use crate::stream::{ProviderStream, ProviderStreamEvent};
@@ -48,11 +48,17 @@ impl ChatGptProvider {
     }
 }
 
+fn build_siwc_request(req: &ProviderRequest) -> anyhow::Result<Value> {
+    let mut payload = build_developer_request(req)?;
+    adapt_payload(&mut payload);
+    Ok(payload)
+}
+
 /// 按 OpenAI SIWC 规范改写 Responses 请求体：
 /// - 强制 `store=false`、`stream=true`；
 /// - 剔除 SIWC 预览阶段不支持的顶层参数；
 /// - 函数工具统一 `strict=false`，兼容不满足结构化输出约束的动态 schema；
-/// - 防御性保证 `input[]` 不含 `role="system"` 项（系统提示已放入 `instructions`）。
+/// - 防御性保证 `input[]` 不含 `role="system"` 项。
 fn adapt_payload(payload: &mut Value) {
     let Some(object) = payload.as_object_mut() else {
         return;
@@ -97,9 +103,8 @@ impl LlmProvider for ChatGptProvider {
 
     async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, LlmError> {
         let model = req.model.clone();
-        let mut payload = build_request_json(&req, true)
-            .map_err(|err| LlmError::InvalidRequest(err.to_string()))?;
-        adapt_payload(&mut payload);
+        let payload =
+            build_siwc_request(&req).map_err(|err| LlmError::InvalidRequest(err.to_string()))?;
         match self.client.stream(&model, payload).await? {
             ResponsesStreamResponse::Complete(value) => {
                 let response =
@@ -138,11 +143,124 @@ impl ModelCatalog for ChatGptProvider {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "真实 SIWC 额度；仅手动运行"]
+    async fn live_siwc_append_only_cache() {
+        use crate::message::{ChatMessage, MessageContent, MessageRole};
+        use crate::tool::{ToolChoice, ToolResult, ToolResultContent, ToolSpec};
+        assert_eq!(std::env::var("TIANGONG_LIVE_SIWC").as_deref(), Ok("1"));
+        let mut cfg = ChatGptConfig::new("");
+        cfg.max_retries = 0;
+        let provider = ChatGptProvider::new(cfg);
+        let mut req = sample_request();
+        req.model = "gpt-6.3-astra".into();
+        req.session_id = Some(scru128::new().to_string());
+        req.system = Some(format!(
+            "Call sample_color once per question. After the result reply only OK. Reference:\n{}",
+            "blue green red amber white black.\n".repeat(1450)
+        ));
+        req.tools = vec![ToolSpec {
+            name: "sample_color".into(),
+            description: "Get a sample color".into(),
+            input_schema: serde_json::json!({"type":"object","properties":{}}),
+        }];
+        req.tool_choice = Some(ToolChoice::Auto);
+        req.messages.clear();
+        for turn in 1..=2 {
+            req.messages.push(ChatMessage::text(
+                MessageRole::User,
+                format!("Call sample_color for sample {turn}."),
+            ));
+            for step in 1..=2 {
+                let Ok(stream) = provider.stream(req.clone()).await else {
+                    panic!("SIWC request failed")
+                };
+                let out = crate::collect::collect_response(stream).await;
+                assert!(out.error.is_none());
+                let u = out.response.usage.unwrap();
+                println!(
+                    "turn={turn} step={step} input={} hit={:?} output={}",
+                    u.prompt_tokens, u.prompt_cache_hit_tokens, u.completion_tokens
+                );
+                let answer = out.response.assistant_message;
+                let calls: Vec<_> = answer
+                    .content
+                    .iter()
+                    .filter_map(|c| {
+                        if let MessageContent::ToolCall(call) = c {
+                            Some(call.id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                req.messages.push(answer);
+                assert_eq!(calls.len(), usize::from(step == 1));
+                for id in calls {
+                    req.messages.push(ChatMessage::new(
+                        MessageRole::Tool,
+                        vec![MessageContent::ToolResult(ToolResult {
+                            tool_call_id: id,
+                            content: ToolResultContent::Text("blue".into()),
+                            is_error: false,
+                        })],
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        }
+    }
+
+    #[test]
+    fn developer_prefix_is_stable_across_turns() {
+        use crate::message::{ChatMessage, MessageRole};
+        let mut req = sample_request();
+        req.model = "gpt-6.3-astra".into();
+        req.session_id = Some("session".into());
+        let first = build_siwc_request(&req).unwrap();
+        assert!(first.get("instructions").is_none());
+        assert_eq!(
+            first["input"][0],
+            serde_json::json!({"type":"message", "role":"developer", "content":"系统指令"})
+        );
+        assert_eq!(first["input"][1]["role"], "user");
+        req.messages
+            .push(ChatMessage::text(MessageRole::Assistant, "OK"));
+        req.messages
+            .push(ChatMessage::text(MessageRole::User, "继续"));
+        req.messages
+            .push(ChatMessage::text(MessageRole::System, "本轮指令"));
+        let next = build_siwc_request(&req).unwrap();
+        assert!(next.get("instructions").is_none());
+        assert_eq!(next["input"][4]["role"], "developer");
+        assert_eq!(next["input"][4]["content"], "本轮指令");
+        assert_eq!(next["prompt_cache_key"], "session");
+        assert_eq!(next["input"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            first["input"].as_array().unwrap(),
+            &next["input"].as_array().unwrap()[..2]
+        );
+    }
+
+    #[test]
+    fn developer_prefix_for_all_models_and_empty_prompt() {
+        for model in ["gpt-5.4", "gpt-6.1-sol", "gpt-6.3-astra", "custom"] {
+            let mut req = sample_request();
+            req.model = model.into();
+            let body = build_siwc_request(&req).unwrap();
+            assert!(body.get("instructions").is_none());
+            assert_eq!(body["input"][0]["role"], "developer");
+            req.system = Some("  ".into());
+            let body = build_siwc_request(&req).unwrap();
+            assert!(body.get("instructions").is_none());
+            assert_eq!(body["input"][0]["role"], "user");
+        }
+    }
+
     #[test]
     fn adapt_payload_strips_siwc_unsupported_fields_and_relaxes_tools() {
         let mut payload = serde_json::json!({
             "model": "gpt-5.5",
-            "instructions": "你是助手",
             "input": [
                 { "type": "message", "role": "system", "content": "extra" },
                 { "type": "message", "role": "user", "content": "你好" }
@@ -162,8 +280,7 @@ mod tests {
             payload,
             serde_json::json!({
                 "model": "gpt-5.5",
-                "instructions": "你是助手",
-                "input": [
+                    "input": [
                     { "type": "message", "role": "developer", "content": "extra" },
                     { "type": "message", "role": "user", "content": "你好" }
                 ],
@@ -259,10 +376,13 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/responses"))
             .and(header("authorization", "Bearer siwc-access-token"))
+            .and(header("session-id", "session-a"))
+            .and(header("thread-id", "session-a"))
+            .and(header("x-client-request-id", "session-a"))
             .and(body_json(serde_json::json!({
                 "model": "gpt-5.4",
-                "instructions": "系统指令",
-                "input": [{ "type": "message", "role": "user", "content": "你好" }],
+                "prompt_cache_key": "session-a",
+                "input": [{"type":"message", "role":"developer", "content":"系统指令"}, { "type": "message", "role": "user", "content": "你好" }],
                 "store": false,
                 "stream": true
             })))
@@ -313,7 +433,9 @@ mod tests {
         assert_eq!(models[0].id, "gpt-5.4");
         assert_eq!(models[0].context_window, Some(400_000));
 
-        let mut stream = provider.stream(sample_request()).await.unwrap();
+        let mut req = sample_request();
+        req.session_id = Some(" session-a ".into());
+        let mut stream = provider.stream(req).await.unwrap();
         let mut collected = String::new();
         while let Some(item) = stream.next().await {
             if let crate::stream::ProviderStreamEvent::TextDelta(delta) = item.unwrap() {
