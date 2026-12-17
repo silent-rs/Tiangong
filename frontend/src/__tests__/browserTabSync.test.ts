@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TabAnchor } from '../../../plugins/sdk/src/index';
 import {
-  anchorLayout, tabPresentationStatus, tabStatusMessage,
+  anchorLayout, tabStatusMessage,
 } from '../plugin-host/nativeTabSync';
 
 const tracked = {
@@ -21,7 +21,6 @@ describe('浏览器停靠状态', () => {
     expect(tabStatusMessage(null, '')).toBe('正在连接原生窗口…');
     for (const mode of ['tracked', 'hidden', 'tracked'] as const) {
       expect(tabStatusMessage({ mode, follow: true }, '')).toBe('');
-      expect(tabPresentationStatus({ mode, follow: true })).toBe('docked');
     }
   });
 
@@ -29,8 +28,6 @@ describe('浏览器停靠状态', () => {
     const floating = { mode: 'window', follow: false } as const;
     const closed = { mode: 'hidden', follow: false } as const;
     expect(tabStatusMessage(floating, '')).toContain('独立窗口');
-    expect(tabPresentationStatus(floating)).toBe('window');
-    expect(tabPresentationStatus(closed)).toBe('window-hidden');
     expect(tabStatusMessage(closed, '')).toBe('');
     expect(tabStatusMessage(closed, '同步失败')).toBe('同步失败');
   });

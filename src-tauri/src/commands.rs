@@ -4952,8 +4952,8 @@ pub async fn bridge_call(
     // 发出前只有前端本地编号（未落盘）或工作区未定：此时按无会话处理，
     // 走通用可写域——终端等面板在新对话中立即可用，不因会话未就绪被拒。
     let authoritative_workspace = if method.starts_with("sidecar.") {
-        match session_id.filter(|id| !id.trim().is_empty()) {
-            Some(session_id) => match session_workspace(state.inner(), &session_id) {
+        match session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            Some(session_id) => match session_workspace(state.inner(), session_id) {
                 Ok(workspace) => workspace,
                 Err(lookup) => {
                     match lookup {
@@ -4990,7 +4990,32 @@ pub async fn bridge_call(
         || method.starts_with("sidecar.")
     {
         let label = webview.label().to_owned();
+        let app = webview.app_handle().clone();
+        let native_session = if method == "sidecar.syncAnchor" {
+            Some(session_id.ok_or("缺少原生窗口会话")?)
+        } else {
+            None
+        };
         return tokio::task::spawn_blocking(move || {
+            let payload = if let Some(session) = native_session {
+                match crate::plugin_popout::native_sync_payload(
+                    &app,
+                    &label,
+                    &plugin_id,
+                    &session,
+                    instance_id
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("缺少原生窗口实例"))?,
+                    &payload,
+                )
+                .map_err(anyhow::Error::msg)?
+                {
+                    Some(payload) => payload,
+                    None => return Ok(r#"{"mode":"hidden","follow":true}"#.to_owned()),
+                }
+            } else {
+                payload
+            };
             crate::plugin_popout::with_bridge_window(label, instance_id, || {
                 tiangong_plugin_runtime::bridge_call_with_workspace(
                     &plugin_id,

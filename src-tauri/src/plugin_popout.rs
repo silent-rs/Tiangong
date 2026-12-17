@@ -1939,6 +1939,75 @@ pub(crate) fn with_bridge_window<T>(
     call()
 }
 
+/// Never take a layout destination from plugin JS. The bridge sets this on its worker.
+#[cfg(target_os = "macos")]
+pub(crate) fn layout_window() -> Option<String> {
+    CALLER.with(|caller| {
+        let origin = caller.borrow();
+        let (label, _) = origin.as_ref()?;
+        (label == "main" || label.starts_with(PREFIX)).then(|| label.clone())
+    })
+}
+
+impl Registry {
+    fn owns_native_tab(
+        &self,
+        label: &str,
+        plugin: &str,
+        session: &str,
+        instance: &str,
+        hidden: bool,
+    ) -> bool {
+        let owner = self.groups.iter().find(|(_, group)| {
+            group.tabs.iter().any(|entry| {
+                let key = &entry.context.key;
+                key.plugin_id == plugin
+                    && key.session_id == session
+                    && key.instance_id == instance
+                    && !entry.returning
+            })
+        });
+        match owner {
+            None => label == "main",
+            Some((owner, group)) => {
+                owner == label
+                    && (hidden
+                        || group
+                            .active()
+                            .is_some_and(|tab| tab.context.key.instance_id == instance))
+            }
+        }
+    }
+}
+
+/// Check again at dispatch: the tab may have moved since sampling or unmount.
+pub(crate) fn native_sync_payload(
+    app: &AppHandle,
+    label: &str,
+    plugin: &str,
+    session: &str,
+    instance: &str,
+    payload: &str,
+) -> Result<Option<String>, String> {
+    let mut data: serde_json::Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+    if data["instance_id"] != instance || data["session_id"] != session {
+        return Err("原生窗口实例归属不匹配".into());
+    }
+    let hidden = data["anchor"]["state"] == "hidden";
+    let state = entries(app)?;
+    let registry = state.0.lock().map_err(|e| e.to_string())?;
+    if !registry.owns_native_tab(label, plugin, session, instance, hidden) {
+        return Ok(None);
+    }
+    // Serialize ownership decisions, not IPC. Delivery across main and Pop queues can reorder.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    drop(registry);
+    data["layout_seq"] = seq.into();
+    data["layout_owner"] = label.into();
+    Ok(Some(data.to_string()))
+}
+
 pub(crate) fn is_layout_caller(label: &str) -> bool {
     CALLER.with(|caller| {
         caller
@@ -2147,6 +2216,31 @@ mod tests {
             assert!(!allows_app_command("plugin-popout-1", command));
             assert!(allows_app_command("main", command));
         }
+    }
+
+    #[test]
+    fn native_anchor_follows_only_its_current_window() {
+        let mut registry = Registry::default();
+        let owns =
+            |r: &Registry, label: &str, hidden| r.owns_native_tab(label, "a", "s", "a", hidden);
+        assert!(owns(&registry, "main", false));
+        registry.insert_group(
+            "plugin-popout-one".into(),
+            Group {
+                tabs: vec![sample_entry("s", "a", "A"), sample_entry("s", "b", "B")],
+                active: "a".into(),
+                ..Group::default()
+            },
+        );
+        assert!(!owns(&registry, "main", true));
+        assert!(owns(&registry, "plugin-popout-one", false));
+        assert!(!owns(&registry, "plugin-popout-two", false));
+        registry.groups.get_mut("plugin-popout-one").unwrap().active = "b".into();
+        assert!(!owns(&registry, "plugin-popout-one", false));
+        assert!(owns(&registry, "plugin-popout-one", true));
+        registry.remove_group("plugin-popout-one");
+        assert!(!owns(&registry, "plugin-popout-one", true));
+        assert!(owns(&registry, "main", false));
     }
 
     #[test]

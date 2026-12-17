@@ -294,22 +294,35 @@ impl State {
                     return Ok(json!({"mode":"hidden", "follow":true}));
                 }
                 let active = !matches!(anchor, Anchor::Hidden);
+                let origin: tiangong_plugin_sidecar::docking::LayoutOrigin =
+                    serde_json::from_value(value.clone())?;
+                if let Some(tab) = self.tabs.get(&key)
+                    && !tab.accepts(&origin)
+                {
+                    return Ok(Self::status(tab));
+                }
+                // A Pop and the main window can each have an active native tab.
                 if active {
                     for (other, tab) in &mut self.tabs {
-                        if *other != key && tab.has_anchor() {
+                        if *other != key && tab.occupies(&origin) {
+                            if !tab.accepts(&origin) {
+                                return Ok(json!({"mode":"hidden", "follow":true}));
+                            }
                             tab.update_anchor(Anchor::Hidden, host_pid)?;
                         }
                     }
                 }
                 let tab = self.ensure_tab(&key, target)?;
-                tab.update_anchor(anchor, host_pid)?;
+                let activated = active && (!tab.occupies(&origin) || tab.mode() == Mode::Hidden);
+                tab.sync_anchor(origin, anchor, host_pid)?;
                 let theme = serde_json::from_value::<Theme>(value["theme"].clone()).ok();
                 if theme != tab.content.theme {
                     tab.content.theme = theme;
                     tab.content.toolbar(tab.follows_host());
                 }
                 let state = Self::status(tab);
-                if active {
+                // A lease renewal in another Pop must not steal the tool target.
+                if activated {
                     self.active.insert(key.session_id, key.instance_id);
                 }
                 return Ok(state);

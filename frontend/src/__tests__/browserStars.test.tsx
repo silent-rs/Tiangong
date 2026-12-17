@@ -14,6 +14,7 @@ import {
 import type { TabState } from '@/api/tauri';
 import { BackgroundPluginHost } from '@/components/BackgroundPluginHost';
 import { PluginAppTabContent } from '@/components/PluginAppTabContent';
+import { PluginPopout } from '@/components/PluginPopout';
 import { PluginSandbox, runPluginBeforeClose } from '@/components/PluginSandbox';
 import {
   RegisteredTabPresentationButton,
@@ -61,6 +62,9 @@ const subscriptionCounts = vi.hoisted(() => new Map<string, number>());
 
 const api = vi.hoisted(() => ({
   onPluginsChanged: vi.fn(),
+  pluginPopoutContext: vi.fn(),
+  onPluginPopoutChanged: vi.fn(),
+  pluginPopoutReturn: vi.fn(),
   listSlotContributions: vi.fn(),
   pluginOpenEntry: vi.fn(),
   pluginReadEntryResource: vi.fn(),
@@ -73,6 +77,7 @@ vi.mock('@/api/tauri', () => ({ api }));
 
 const themeState = vi.hoisted(() => ({ current: 'light' as 'light' | 'dark' }));
 vi.mock('@/hooks/useTheme', () => ({
+  useTheme: () => {},
   useResolvedTheme: () => themeState.current,
 }));
 
@@ -545,6 +550,27 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       expect(entry).not.toMatch(/<script|import\.meta/);
     });
 
+    it('浏览器在宿主 Pop 中使用原实例，并由统一标题栏融合回主窗口', async () => {
+      const label = 'plugin-popout-test';
+      api.onPluginPopoutChanged.mockResolvedValue(() => {});
+      api.pluginPopoutContext.mockResolvedValue({
+        active: 'tab-1',
+        tabs: [{ title: '浏览器', sandbox: 'shadow', key: {
+          plugin_id: 'browser', contribution_id: 'browser', session_id: 'sess-1', instance_id: 'tab-1',
+        } }],
+      });
+      api.pluginPopoutReturn.mockResolvedValue(undefined);
+      const view = mountView(<TiangongStarsRoot role="popout"><PluginPopout label={label} /></TiangongStarsRoot>);
+      await waitForCondition(() => calls.some(c => c.method === 'sidecar.syncAnchor'));
+      expect(view.container.querySelector('#pop-panel-tab-1 [data-native-tab="tab-1"]')).toBeTruthy();
+      expect(calls.find(c => c.method === 'sidecar.syncAnchor')).toMatchObject({
+        pluginId: 'browser', sessionId: 'sess-1', instanceId: 'tab-1', payload: { anchor: { state: 'tracked' } },
+      });
+      await act(async () => view.container.querySelector<HTMLButtonElement>('[aria-label="融合回主窗口"]')!.click());
+      expect(api.pluginPopoutReturn).toHaveBeenCalledWith(label);
+      expect(calls.some(c => c.method === 'sidecar.setPresentation')).toBe(false);
+    });
+
     it('通用原生协议仅操作实例自身；切走后丢弃迟到的采样', async () => {
       let finish!: (raw: string) => void;
       const sample = new Promise<string>(resolve => { finish = resolve; });
@@ -696,7 +722,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       ).toBe(true);
     });
 
-    it('繁星 Slot 完整打通 registerTabPresentation（弹出/收回/恢复）与关闭前隐藏，不影响同会话其他实例', async () => {
+    it('原生标签让宿主接管 Pop，不注册自管按钮与关闭前隐藏，不影响同会话其他实例', async () => {
       const tab1 = browserTab('tab-1');
       const tab2 = browserTab('tab-2');
       const key1 = tabPresentationKey('browser', 'browser', 'sess-1', 'tab-1');
@@ -723,53 +749,14 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       const view = mountView(renderTabs([tab1, tab2], 'tab-1'));
       await waitForCondition(
         () =>
-          Boolean(view.container.querySelector('[aria-label="弹出标签页"]'))
+          nativeSlots(view.container).length > 0
           && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-1'),
       );
 
       const popBtn = () => view.container.querySelector<HTMLButtonElement>('[aria-label="弹出标签页"]');
-      const dockBtn = () => view.container.querySelector<HTMLButtonElement>('[aria-label="收回标签页"]');
-      expect(popBtn()).not.toBeNull();
-
-      // 1) 点击「弹出标签页」→ 刷新锚点并调用 sidecar.setPresentation(window)
-      await act(async () => {
-        popBtn()!.click();
-        await flushMicrotasks();
-      });
-      expect(
-        calls.some(
-          (c) =>
-            c.method === 'sidecar.setPresentation'
-            && c.payload.instance_id === 'tab-1'
-            && c.payload.presentation === 'window',
-        ),
-      ).toBe(true);
-      expect(dockBtn()).not.toBeNull();
-      expect(nativeSlots(view.container)[0].textContent).toContain('此标签页在独立窗口中。');
-
-      // 2) 原生窗被用户关闭但实例仍保留（window-hidden）→ 出现「显示独立窗口」恢复按钮
-      presentationByInstance.set('tab-1', { mode: 'hidden', follow: false });
-      await waitForCondition(() =>
-        Boolean(view.container.querySelector('[aria-label="显示独立窗口"]')),
-      );
-      expect(view.container.querySelector('[aria-label="显示独立窗口"]')).not.toBeNull();
-
-      // 3) 点击「收回标签页」→ 调用 sidecar.setPresentation(docked)
-      await act(async () => {
-        dockBtn()!.click();
-        await flushMicrotasks();
-      });
-      expect(
-        calls.some(
-          (c) =>
-            c.method === 'sidecar.setPresentation'
-            && c.payload.instance_id === 'tab-1'
-            && c.payload.presentation === 'docked',
-        ),
-      ).toBe(true);
-      expect(popBtn()).not.toBeNull();
-
-      // 4) 明确关闭 tab-1：先执行 registerBeforeClose 发送 hidden，卸载 tab-1 后 tab-2 完全不受影响
+      expect(popBtn()).toBeNull();
+      expect(calls.some(c => c.method === 'sidecar.setPresentation')).toBe(false);
+      // 明确关闭 tab-1：先执行 registerBeforeClose 发送 hidden，卸载 tab-1 后 tab-2 完全不受影响
       const tab2SlotBefore = nativeSlots(view.container)[1];
       const beforeCloseCalls = calls.length;
       await act(async () => {
@@ -800,7 +787,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       const remainingSlots = nativeSlots(view.container);
       expect(remainingSlots).toHaveLength(1);
       expect(remainingSlots[0]).toBe(tab2SlotBefore);
-      expect(popBtn()).not.toBeNull();
+      expect(popBtn()).toBeNull();
       expect(
         calls
           .slice(beforeCloseCalls)
@@ -839,12 +826,12 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       );
       await waitForCondition(
         () =>
-          Boolean(view.container.querySelector('[aria-label="弹出标签页"]'))
+          nativeSlots(view.container).length > 0
           && calls.some((c) => c.method === 'sidecar.syncAnchor' && c.payload.instance_id === 'tab-1'),
       );
 
       // bg-browser 不得注册呈现按钮，也不得调用 window-anchor / sidecar.syncAnchor
-      expect(view.container.querySelectorAll('[aria-label="弹出标签页"]')).toHaveLength(1);
+      expect(view.container.querySelectorAll('[aria-label="弹出标签页"]')).toHaveLength(0);
       expect(
         calls.some(
           (c) =>
@@ -868,14 +855,14 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       });
       expect(calls.length).toBe(callsWhileSafe);
 
-      // 退出安全模式：自动恢复挂载、重新注册呈现按钮并恢复锚点同步
+      // 退出安全模式：自动恢复挂载、恢复锚点同步
       await act(async () => {
         runtime.engine.setSafeMode(false);
         await flushMicrotasks();
       });
       await waitForCondition(
         () =>
-          Boolean(view.container.querySelector('[aria-label="弹出标签页"]'))
+          nativeSlots(view.container).length > 0
           && calls
             .slice(callsWhileSafe)
             .some(
@@ -885,7 +872,7 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
                 && (c.payload.anchor as { state?: string })?.state === 'tracked',
             ),
       );
-      expect(view.container.querySelector('[aria-label="弹出标签页"]')).not.toBeNull();
+      expect(view.container.querySelector('[aria-label="弹出标签页"]')).toBeNull();
       expect(
         calls
           .slice(callsWhileSafe)

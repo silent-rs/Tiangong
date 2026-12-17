@@ -1,10 +1,6 @@
-import type { TabAnchor, TabPresentationStatus } from '../../../plugins/sdk/src/index';
+import type { TabAnchor } from '../../../plugins/sdk/src/index';
 
 export type NativeTabStatus = { mode: 'tracked' | 'hidden' | 'window'; follow: boolean };
-
-export function tabPresentationStatus(status: NativeTabStatus): TabPresentationStatus {
-  return status.follow ? 'docked' : status.mode === 'hidden' ? 'window-hidden' : 'window';
-}
 
 export function tabStatusMessage(status: NativeTabStatus | null, error: string): string {
   if (error) return error;

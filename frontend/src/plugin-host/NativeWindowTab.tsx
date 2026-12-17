@@ -40,9 +40,9 @@ function NativeSlot({ runtime, pluginId, contributionId, instanceId, sessionId, 
   useEffect(() => {
     if (!slot.current) return;
     const ctx = { ownerId: pluginId, mountId, anchor: 'extension.tab', scopeId: sessionId, trust: 'trusted' as const };
-    // Only the host can issue the three fixed protocol calls, never the entry document.
+    // Only the host can issue the two fixed protocol calls, never the entry document.
     const connection = connectNativeTab({
-      ...current.current, pluginId, contributionId, sessionId, instanceId, slot: slot.current,
+      ...current.current, sessionId, instanceId, slot: slot.current,
       message: setMessage,
       call: (method, payload) => runtime.engine.callBridge(ctx, method, payload),
     });

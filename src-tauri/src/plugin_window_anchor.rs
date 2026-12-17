@@ -76,11 +76,14 @@ fn macos_sample(app: &tauri::AppHandle, rect: TabRect) -> anyhow::Result<Anchor>
     use objc2_app_kit::{NSView, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use tauri::Manager;
-    let Some(main) = app.get_webview("main") else {
-        return Ok(Anchor::Unavailable);
+    let Some(view) =
+        crate::plugin_popout::layout_window().and_then(|label| app.get_webview(&label))
+    else {
+        // A closing Pop must not fall back to the main window or a floating panel.
+        return Ok(Anchor::Hidden);
     };
     let (send, receive) = std::sync::mpsc::sync_channel(1);
-    main.with_webview(move |native| {
+    view.with_webview(move |native| {
         let sample = || {
             // These pointers are retained by Tauri for the duration of this main-thread closure.
             let Some(window) = (unsafe { native.ns_window().cast::<NSWindow>().as_ref() }) else {

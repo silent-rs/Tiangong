@@ -119,6 +119,50 @@ pub(super) fn translate_unchecked(slot: NSRect, sampled: NSRect, current: NSRect
     )
 }
 
+/// Estimate only the small translation between sampling and compositing. Use
+/// measured frames, never predicted ones, so a correction cannot accumulate.
+#[derive(Default)]
+pub(super) struct Motion {
+    last: Option<(NSRect, std::time::Instant)>,
+    delta: NSPoint,
+}
+impl Motion {
+    pub(super) fn project(&mut self, frame: NSRect, now: std::time::Instant) -> NSRect {
+        let Some((previous, at)) = self.last.replace((frame, now)) else {
+            return frame;
+        };
+        let dt = now.saturating_duration_since(at).as_secs_f64();
+        if !(0.003..=0.035).contains(&dt) || !super::same_size(frame.size, previous.size) {
+            self.delta = NSPoint::new(0.0, 0.0);
+            return frame;
+        }
+        let delta = NSPoint::new(
+            frame.origin.x - previous.origin.x,
+            frame.origin.y - previous.origin.y,
+        );
+        let old = std::mem::replace(&mut self.delta, delta);
+        let speed = delta.x.hypot(delta.y);
+        let prior = old.x.hypot(old.y);
+        if speed < 2.0
+            || prior < 2.0
+            || speed > 6000.0 * dt
+            || delta.x * old.x + delta.y * old.y < 0.9 * speed * prior
+        {
+            return frame;
+        }
+        // At most half a sample, 8 ms or 12 pt. Stops, turns and stale samples
+        // immediately use the measured frame instead of coasting.
+        let lead = 0.5_f64.min(0.008 / dt).min(12.0 / speed);
+        NSRect::new(
+            NSPoint::new(
+                frame.origin.x + delta.x * lead,
+                frame.origin.y + delta.y * lead,
+            ),
+            frame.size,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +206,29 @@ mod tests {
                 Some(ns(x, appkit_y, 600.0, 230.0))
             );
         }
+    }
+
+    #[test]
+    fn drag_lead_is_bounded_and_never_accumulates_or_coasts() {
+        let t = std::time::Instant::now();
+        let mut motion = Motion::default();
+        let mut x = |ms, px| {
+            motion
+                .project(
+                    ns(px, 0., 800., 600.),
+                    t + std::time::Duration::from_millis(ms),
+                )
+                .origin
+                .x
+        };
+        assert_eq!(x(0, 0.), 0.);
+        assert_eq!(x(8, 32.), 32.);
+        assert_eq!(x(16, 64.), 76.);
+        assert_eq!(x(24, 96.), 108.);
+        assert_eq!(x(32, 72.), 72.);
+        assert_eq!(x(40, 72.), 72.);
+        assert_eq!(x(48, 84.), 84.);
+        assert_eq!(x(96, 120.), 120.);
     }
 
     #[test]

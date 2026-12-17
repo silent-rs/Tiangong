@@ -635,8 +635,8 @@ registerCleanup(stop);
 
 仅在支持该协议的 macOS 桌面宿主使用。`extension.tab` 保持 `sandbox: "shadow"` 的既有信任要求和 `instance_resources: true`，入口 `<head>` 声明 `<meta name="stars-data" content="native-window-v1">`。Host 只读取声明，不挂载 Stars 视图或执行入口脚本；这不会授予额外权限。旧宿主不支持此声明，需要配套升级。
 
-- Host 按实例管理可见区域、主题、弹出/收回、隐藏与续租。Stars 数据桥向该插件发送 `sidecar.syncAnchor {session_id, instance_id, anchor, theme}` 和 `sidecar.setPresentation {session_id, instance_id, presentation: "docked" | "window"}`，返回 `{mode: "tracked" | "hidden" | "window", follow: boolean}`。锚点结构见 SDK `TabAnchor`。切换标签只撤销停靠锚点，不销毁独立窗。
-- 持窗端开启 `tiangong-plugin-sidecar` 的 `docking` feature。用 `DockWindow::new(window, content)` 包装隐藏的 Tao 窗口，`DockContent::layout` 只布局自己的客户区；把消息交给 `update_anchor`、`set_presentation`，宿主 PID 来自启动环境。Tao 主线程在 `MainEventsCleared` 用 `DockDriver::update` 返回值设置 `WaitUntil`，一个驱动管理同一进程的窗口；同一时刻最多一个有效停靠锚点。不要另建坐标轮询或全局置顶。
+- 原生标签与其他 App 一样由宿主 Pop 负责拆分、合并、融合回主窗口和关闭，不注册自管弹出按钮。Stars 数据桥发送 `sidecar.syncAnchor {session_id, instance_id, anchor, theme}`，宿主校验窗口归属后补充 `layout_owner` 与 `layout_seq`，防止旧窗口的延迟消息覆盖新布局。锚点结构见 SDK `TabAnchor`，返回 `{mode: "tracked" | "hidden" | "window", follow: boolean}`。
+- 持窗端开启 `tiangong-plugin-sidecar` 的 `docking` feature。`DockWindow::new(window, content)` 包装隐藏的 Tao 窗口，`DockContent::layout` 只布局客户区。解析 `LayoutOrigin`，用 `accepts` 校验顺序，`occupies` 限定同一宿主窗口的互斥范围，`sync_anchor` 应用布局。宿主 PID 来自启动环境。主线程在 `MainEventsCleared` 用 `DockDriver::update` 返回值设置 `WaitUntil`。每个主窗或 Pop 都可有自己的活动锚点。
 - 生命周期按下节处理。参考 `plugins/tiangong-plugin-browser/sidecar/src/desktop.rs`，插件只需处理业务实例、内容和协议分发。
 
 ### 实例资源与生命周期（`instance_resources`）

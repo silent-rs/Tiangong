@@ -158,10 +158,23 @@ fn suppress_hide(pending: &mut bool, until: &mut Option<Instant>, now: Instant) 
 }
 
 impl TrackedAnchor {
+    fn same_layout(self, next: Self) -> bool {
+        let (Some(old), Some(new)) = (self.host_frame, next.host_frame) else {
+            return false;
+        };
+        let offset = |slot: NSRect, host: NSRect| {
+            NSPoint::new(slot.origin.x - host.origin.x, slot.origin.y - host.origin.y)
+        };
+        self.number == next.number
+            && same_size(old.size, new.size)
+            && same_size(self.rect.size, next.rect.size)
+            && same_origin(offset(self.rect, old), offset(next.rect, new))
+    }
+
     /// 空闲时降低层级查询频率；拖动时按显示帧校验，仅在层级损坏时重排。
     fn placement(self, host_pid: u32, child_window: isize, check_stack: bool) -> Option<Placement> {
-        let frame = self.frame(|number| window_tracking::host_frame(number, host_pid))?;
         let reorder = check_stack && !window_tracking::immediately_above(child_window, self.number);
+        let frame = self.frame(|number| window_tracking::host_frame(number, host_pid))?;
         Some(Placement::Tracked {
             number: self.number,
             frame,
@@ -211,9 +224,30 @@ struct AnchorLease {
     until: Instant,
 }
 
+/// Host-stamped layout identity. A new shell can take over the same window;
+/// late teardown from the old shell cannot revoke the new lease.
+#[derive(Default, Deserialize)]
+pub struct LayoutOrigin {
+    #[serde(default)]
+    layout_owner: String,
+    #[serde(default)]
+    layout_seq: u64,
+}
+impl LayoutOrigin {
+    fn supersedes(&self, previous: &Self) -> bool {
+        self.layout_seq > previous.layout_seq || (self.layout_seq == 0 && previous.layout_seq == 0)
+    }
+    fn same_shell(&self, other: &Self) -> bool {
+        self.layout_owner == other.layout_owner
+    }
+}
+
 /// 持有窗口并保证内部视图先释放。只能在创建窗口的主线程使用。
 pub struct DockWindow<T> {
     pub content: T,
+    timing: WindowTiming,
+    origin: LayoutOrigin,
+    motion: window_tracking::Motion,
     _main: objc2::MainThreadMarker,
     window: Window,
     mode: Mode,
@@ -234,6 +268,9 @@ impl<T: DockContent> DockWindow<T> {
         let floating_style = native.styleMask();
         Self {
             content,
+            timing: WindowTiming::default(),
+            origin: LayoutOrigin::default(),
+            motion: window_tracking::Motion::default(),
             _main: main,
             window,
             floating_frame,
@@ -254,8 +291,28 @@ impl<T: DockContent> DockWindow<T> {
     pub fn follows_host(&self) -> bool {
         self.follow
     }
-    pub fn has_anchor(&self) -> bool {
-        self.anchor.is_some()
+    pub fn accepts(&self, incoming: &LayoutOrigin) -> bool {
+        incoming.supersedes(&self.origin)
+    }
+    pub fn occupies(&self, incoming: &LayoutOrigin) -> bool {
+        self.anchor.is_some() && self.origin.same_shell(incoming)
+    }
+    pub fn sync_anchor(
+        &mut self,
+        origin: LayoutOrigin,
+        anchor: Anchor,
+        host_pid: u32,
+    ) -> Result<()> {
+        if !self.accepts(&origin) {
+            return Ok(());
+        }
+        if !self.origin.same_shell(&origin) {
+            self.motion = window_tracking::Motion::default();
+            self.timing = WindowTiming::default();
+        }
+        self.update_anchor(anchor, host_pid)?;
+        self.origin = origin;
+        Ok(())
     }
     pub fn hide_window(&mut self) {
         self.follow = false;
@@ -387,7 +444,7 @@ impl<T: DockContent> DockWindow<T> {
                     until: Instant::now() + LEASE,
                 });
                 if self.follow {
-                    self.refresh_tracking(host_pid, true);
+                    self.refresh_tracking(host_pid, true, false);
                 }
             }
             Anchor::Tracked {
@@ -400,17 +457,29 @@ impl<T: DockContent> DockWindow<T> {
                     anchor_pid == host_pid && window_number > 0,
                     "锚点不属于当前宿主"
                 );
+                let target = TrackedAnchor {
+                    number: window_number,
+                    rect: rect.native()?,
+                    host_frame: host_frame.map(Frame::native).transpose()?,
+                };
+                let now = Instant::now();
+                // A heartbeat must not insert an unprojected move between display frames.
+                if self.mode == Mode::Tracked
+                    && self.follow
+                    && let Some(lease) = &mut self.anchor
+                    && lease.until > now
+                    && lease.target.is_some_and(|old| old.same_layout(target))
+                {
+                    lease.until = now + LEASE;
+                    return Ok(());
+                }
                 self.anchor = Some(AnchorLease {
-                    target: Some(TrackedAnchor {
-                        number: window_number,
-                        rect: rect.native()?,
-                        host_frame: host_frame.map(Frame::native).transpose()?,
-                    }),
-                    until: Instant::now() + LEASE,
+                    target: Some(target),
+                    until: now + LEASE,
                 });
                 if self.follow {
                     // 新布局立即生效，无需等待下一个显示帧。
-                    self.refresh_tracking(host_pid, true);
+                    self.refresh_tracking(host_pid, true, false);
                 }
             }
         }
@@ -426,7 +495,7 @@ impl<T: DockContent> DockWindow<T> {
                 .is_some_and(|target| target.host_frame.is_some())
     }
     /// 拖动时同一显示帧校验叠放并平移；空闲时才降低叠放检查频率。
-    fn refresh_tracking(&mut self, host_pid: u32, check_stack: bool) {
+    fn refresh_tracking(&mut self, host_pid: u32, check_stack: bool, dragging: bool) {
         if !self.follow {
             return;
         }
@@ -441,7 +510,7 @@ impl<T: DockContent> DockWindow<T> {
             return;
         }
         let child = self.native().windowNumber();
-        let placement = tracking_placement(
+        let mut placement = tracking_placement(
             expired,
             front,
             self.mode == Mode::Tracked,
@@ -449,6 +518,14 @@ impl<T: DockContent> DockWindow<T> {
             |target| target.placement(host_pid, child, check_stack),
             |target| target.background_placement(host_pid, child),
         );
+        match &mut placement {
+            Placement::Tracked { frame, .. }
+                if front && dragging && lease.target.is_some_and(|t| t.host_frame.is_some()) =>
+            {
+                *frame = self.motion.project(*frame, Instant::now());
+            }
+            _ => self.motion = window_tracking::Motion::default(),
+        }
         self.apply(placement);
     }
 }
@@ -474,13 +551,14 @@ impl DragClock {
         }
     }
 
-    fn retain<T: DockContent>(&mut self, tab: &DockWindow<T>, dragging: bool) {
-        let id = tab.window.id();
+    fn retain(&mut self, window: &Window, dragging: bool) {
+        let id = window.id();
         if !dragging {
             self.reset();
         } else if self.window != Some(id) {
             self.window = Some(id);
-            self.clock = DisplayClock::new(tab.native());
+            // SAFETY: the owning DockWindow pins the Tao window to the main thread.
+            self.clock = DisplayClock::new(unsafe { &*window.ns_window().cast::<NSWindow>() });
         }
     }
 
@@ -513,11 +591,22 @@ fn same_origin(a: NSPoint, b: NSPoint) -> bool {
 /// 每个进程一个驱动。显示帧是拖动期间的唯一正常节拍；定时器只兜底。
 pub struct DockDriver {
     next: Instant,
+}
+impl Default for DockDriver {
+    fn default() -> Self {
+        Self {
+            next: Instant::now(),
+        }
+    }
+}
+
+struct WindowTiming {
+    next: Instant,
     next_stack: Instant,
     was_dragging: bool,
     drag: DragClock,
 }
-impl Default for DockDriver {
+impl Default for WindowTiming {
     fn default() -> Self {
         let now = Instant::now();
         Self {
@@ -531,10 +620,7 @@ impl Default for DockDriver {
         }
     }
 }
-impl DockDriver {
-    pub fn deadline(&self) -> Instant {
-        self.next
-    }
+impl WindowTiming {
     fn schedule(
         &mut self,
         now: Instant,
@@ -559,42 +645,33 @@ impl DockDriver {
             .unwrap_or_else(|| now + tracking_interval(native, || dragging && !tick.retry));
         Some(check_stack)
     }
+}
+impl DockDriver {
+    pub fn deadline(&self) -> Instant {
+        self.next
+    }
     pub fn update<'a, T: DockContent + 'a>(
         &mut self,
         host_pid: u32,
         windows: impl Iterator<Item = &'a mut DockWindow<T>>,
     ) -> Instant {
         let now = Instant::now();
-        let mut active = None;
-        let mut pending = None;
+        let mut pressed = None;
+        self.next = now + IDLE_TICK;
         for window in windows {
-            if window.tracks_native_position() {
-                active = Some(window);
-            } else if now >= self.next {
-                window.refresh_tracking(host_pid, true);
-                if let Some(at) = window.hide_deadline() {
-                    pending = Some(at);
-                }
+            let native = window.tracks_native_position();
+            let dragging =
+                native && *pressed.get_or_insert_with(|| NSEvent::pressedMouseButtons() & 1 != 0);
+            let tick = window.timing.drag.tick(Some(window.id()), dragging, now);
+            if let Some(stack) = window.timing.schedule(now, native, dragging, tick) {
+                window.refresh_tracking(host_pid, stack, dragging);
             }
-        }
-        let id = active.as_ref().map(|w| w.id());
-        let dragging = id.is_some() && NSEvent::pressedMouseButtons() & 1 != 0;
-        let tick = self.drag.tick(id, dragging, now);
-        let refresh = self.schedule(now, id.is_some(), dragging, tick);
-        if let Some(window) = active {
-            if let Some(check_stack) = refresh {
-                window.refresh_tracking(host_pid, check_stack);
-            }
-            self.drag
-                .retain(window, dragging && window.tracks_native_position());
+            let retain = dragging && window.tracks_native_position();
+            window.timing.drag.retain(&window.window, retain);
             if let Some(at) = window.hide_deadline() {
-                self.next = self.next.min(at);
+                window.timing.next = window.timing.next.min(at);
             }
-        } else {
-            self.drag.reset();
-        }
-        if let Some(at) = pending {
-            self.next = self.next.min(at);
+            self.next = self.next.min(window.timing.next);
         }
         self.next
     }
@@ -605,8 +682,39 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn layout_handoff_rejects_delayed_cleanup_and_keeps_other_shells_separate() {
+        let main = LayoutOrigin {
+            layout_owner: "main".into(),
+            layout_seq: 3,
+        };
+        let pop = LayoutOrigin {
+            layout_owner: "plugin-popout-1".into(),
+            layout_seq: 4,
+        };
+        assert!(!main.same_shell(&pop));
+        assert!(pop.supersedes(&main));
+        assert!(!main.supersedes(&pop));
+        assert!(!pop.supersedes(&pop));
+        assert!(LayoutOrigin::default().supersedes(&LayoutOrigin::default()));
+    }
+
+    #[test]
+    fn renewals_ignore_only_pure_host_translation() {
+        let original = test_anchor();
+        let mut next = original;
+        next.rect.origin.x += 200.0;
+        next.host_frame.as_mut().unwrap().origin.x += 200.0;
+        assert!(original.same_layout(next));
+        next.number += 1;
+        assert!(!original.same_layout(next));
+        next.number = original.number;
+        next.rect.size.width -= 1.0;
+        assert!(!original.same_layout(next));
+    }
+
+    #[test]
     fn drag_updates_stack_on_each_frame_without_interleaved_timer_refresh() {
-        let mut driver = DockDriver::default();
+        let mut driver = WindowTiming::default();
         let now = Instant::now();
         assert_eq!(
             driver.schedule(now, true, true, FrameTick::default()),
@@ -628,7 +736,7 @@ mod tests {
                 ),
                 Some(true)
             );
-            assert_eq!(driver.deadline(), deadline);
+            assert_eq!(driver.next, deadline);
             assert_eq!(
                 driver.schedule(
                     at + Duration::from_millis(7),
@@ -640,7 +748,7 @@ mod tests {
             );
         }
         assert_eq!(
-            driver.schedule(driver.deadline(), true, true, FrameTick::default()),
+            driver.schedule(driver.next, true, true, FrameTick::default()),
             Some(true)
         );
         assert_eq!(
