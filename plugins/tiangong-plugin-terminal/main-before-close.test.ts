@@ -1,35 +1,50 @@
 /**
- * Terminal GC 链路验证：tab 新建/关闭维护前端存活集合，关闭处理器向
- * sidecar.terminalGc 提交集合后立即返回，后台异常不阻止标签删除。
- *
- * 验证点：
- * - 前台与隐藏的精确终端实例都参与对账；
- * - 无实例编号的通用隐藏壳不参与，不误杀工具持有的终端。
+ * 终端实例生命周期与繁星 Shadow 契约单测：
+ * - 支持繁星 `AnchorContext`（data.session / data.app）与旧容器顶层字段；
+ * - 视图重挂（弹出、停靠、安全模式旁路、切会话）只执行 registerCleanup，不断开 PTY；
+ * - 明确关闭标签（registerBeforeClose）仅按业务 `app.instance_id` 精确调用 sidecar.terminalClose，
+ *   绝不向 sidecar 发送窗口局部 terminalGc，防止跨窗口弹出/关闭误杀其他窗口中的终端；
+ * - 通用后台壳（bg-terminal / 无 instance_id 且不可见）不建 xterm、不订阅、不误杀；
+ * - 隐藏精确标签立即订阅并附着，且在不可见时不抢占焦点；切回可见时触发一次 reveal。
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
+const terminalMocks = vi.hoisted(() => ({
+  instances: [] as Array<{
+    focus: ReturnType<typeof vi.fn>;
+    dispose: ReturnType<typeof vi.fn>;
+    refresh: ReturnType<typeof vi.fn>;
+    write: ReturnType<typeof vi.fn>;
+    reset: ReturnType<typeof vi.fn>;
+  }>,
+}));
+
 vi.mock('@xterm/xterm', () => {
   const TerminalMock = vi.fn().mockImplementation(function () {
-    return {
+    const instance = {
       loadAddon: vi.fn(),
       open: vi.fn(),
       reset: vi.fn(),
       focus: vi.fn(),
       write: vi.fn(),
       dispose: vi.fn(),
-      onData: vi.fn(),
-      buffer: { active: { baseY: 0 } },
+      onData: vi.fn(() => ({ dispose: vi.fn() })),
+      buffer: { active: { baseY: 0, getLine: vi.fn() } },
       rows: 24,
       cols: 80,
       scrollToBottom: vi.fn(),
       refresh: vi.fn(),
     };
+    terminalMocks.instances.push(instance);
+    return instance;
   });
   return { Terminal: TerminalMock };
 });
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: vi.fn().mockImplementation(function () {
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: vi.fn().mockImplementation(function () {
     return { fit: vi.fn() };
-  }) }));
+  }),
+}));
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
 
 // SDK 桩：各用例注入 bridge 与 shadow runtime 后动态加载 main.ts。
@@ -42,29 +57,53 @@ vi.mock('@tiangong/plugin-sdk', () => ({
   getShadowHostRuntime: () => sdk.runtime,
 }));
 
-/** shadow runtime 桩：捕获 beforeClose 注册以便模拟宿主关闭通知。 */
-function makeRuntime(context: Record<string, unknown>) {
+/** shadow runtime 桩：捕获 cleanup / beforeClose / contextChange 监听以便模拟宿主行为。 */
+function makeRuntime(context: Record<string, unknown>, replayOnSubscribe = true) {
+  const cleanups: Array<() => void> = [];
   const beforeCloseHandlers: Array<() => void | Promise<void>> = [];
-  return {
-    runtime: {
-      root: document,
-      context,
-      registerCleanup: vi.fn(),
-      registerBeforeClose: (fn: () => void | Promise<void>) => {
-        beforeCloseHandlers.push(fn);
-      },
-      onContextChange: vi.fn(() => () => {}),
+  const contextHandlers = new Set<(ctx: Record<string, unknown>) => void>();
+  let currentContext = context;
+  const runtime = {
+    root: document,
+    get context() {
+      return currentContext;
     },
+    registerCleanup: vi.fn((fn: () => void) => {
+      cleanups.push(fn);
+    }),
+    registerBeforeClose: vi.fn((fn: () => void | Promise<void>) => {
+      beforeCloseHandlers.push(fn);
+    }),
+    onContextChange: vi.fn((handler: (ctx: Record<string, unknown>) => void) => {
+      contextHandlers.add(handler);
+      if (replayOnSubscribe) handler(currentContext);
+      return () => {
+        contextHandlers.delete(handler);
+      };
+    }),
+  };
+  return {
+    runtime,
+    cleanups,
     beforeCloseHandlers,
+    emitContext(next: Record<string, unknown>) {
+      currentContext = next;
+      for (const handler of contextHandlers) handler(next);
+    },
+    runCleanups() {
+      for (const fn of [...cleanups].reverse()) fn();
+      cleanups.length = 0;
+    },
+    contextHandlerCount: () => contextHandlers.size,
   };
 }
 
 /** 挂载带真实尺寸的 #terminal-root（waitSized 依赖 clientWidth/Height）。 */
-function mountRoot() {
+function mountRoot(width = 800, height = 600) {
   document.body.innerHTML = '<div id="terminal-root"></div>';
   const host = document.getElementById('terminal-root')!;
-  Object.defineProperty(host, 'clientWidth', { value: 800, configurable: true });
-  Object.defineProperty(host, 'clientHeight', { value: 600, configurable: true });
+  Object.defineProperty(host, 'clientWidth', { value: width, configurable: true });
+  Object.defineProperty(host, 'clientHeight', { value: height, configurable: true });
   return host;
 }
 
@@ -72,73 +111,85 @@ function mountRoot() {
 function makeBridge(
   findSessionId: string | null,
   spawnSessionId = 'spawned-new',
-  failGc = false,
+  options: {
+    failClose?: boolean;
+    findError?: Error;
+    spawnError?: Error;
+    history?: string;
+  } = {},
 ) {
+  const unsub = vi.fn();
   return {
     call: vi.fn(async (method: string) => {
-      if (method === 'sidecar.terminalGc' && failGc) {
+      if (method === 'sidecar.terminalClose' && options.failClose) {
         throw new Error('sidecar unavailable');
       }
       if (method === 'sidecar.terminalFind') {
-        return JSON.stringify({ session_id: findSessionId, history: '' });
+        if (options.findError) throw options.findError;
+        return JSON.stringify({ session_id: findSessionId, history: options.history ?? '' });
       }
       if (method === 'sidecar.terminalSpawn') {
+        if (options.spawnError) throw options.spawnError;
         return JSON.stringify({ session_id: spawnSessionId, boot_output: '' });
       }
       return '{}';
     }),
-    on: vi.fn(() => () => {}),
+    on: vi.fn(() => unsub),
+    unsub,
   };
 }
 
 beforeEach(() => {
-  const timers = (window as Record<string, unknown>).__tiangongTerminalGcTimers as
-    Map<string, number> | undefined;
-  timers?.forEach((timer) => window.clearTimeout(timer));
   delete (window as Record<string, unknown>).__tiangongTerminalSessions;
-  delete (window as Record<string, unknown>).__tiangongTerminalFrontendTabs;
-  delete (window as Record<string, unknown>).__tiangongTerminalGcTimers;
+  terminalMocks.instances.length = 0;
   vi.resetModules();
 });
 
-describe('Terminal GC 前端存活集合对账', () => {
-  it('关闭唯一终端时提交空集合且不等待后台结果', async () => {
+describe('Terminal 繁星 Shadow 生命周期与实例资源归属', () => {
+  it('繁星 AnchorContext 下关闭标签仅精确调用 sidecar.terminalClose 且不发 terminalGc', async () => {
     mountRoot();
     const bridge = makeBridge('tty-9');
     sdk.bridge = bridge as unknown as typeof sdk.bridge;
     const { runtime, beforeCloseHandlers } = makeRuntime({
-      session: { id: 'session-a', workspace: '/tmp' },
-      app: { instance_id: 'tty-9', visible: true },
+      theme: 'dark',
+      scopeId: 'session-a',
+      data: {
+        session: { id: 'session-a', workspace: '/tmp' },
+        app: { instance_id: 'tty-9', visible: true },
+      },
     });
     sdk.runtime = runtime;
 
     const main = await import('./src/main');
-    // 等待异步 bootstrap 完成：视图建立并附着 tty-9。
     await vi.waitFor(() => {
       expect(main.terminalView?.sessionId()).toBe('tty-9');
     });
     expect(beforeCloseHandlers.length).toBeGreaterThan(0);
 
-    // 模拟宿主关闭通知（TabsContainer 关 tab 前调用）。
     await Promise.all(beforeCloseHandlers.map((handler) => handler()));
 
-    const gc = bridge.call.mock.calls.find(
-      ([method]: [string]) => method === 'sidecar.terminalGc',
+    const closeCall = bridge.call.mock.calls.find(
+      ([method]: [string]) => method === 'sidecar.terminalClose',
     );
-    expect(gc).toBeDefined();
-    expect(JSON.parse(gc![1])).toEqual({
-      session_id: 'session-a',
-      live_terminal_ids: [],
+    expect(closeCall).toBeDefined();
+    expect(JSON.parse(closeCall![1])).toEqual({
+      scope_id: 'session-a',
+      session_id: 'tty-9',
     });
+    expect(
+      bridge.call.mock.calls.some(([method]: [string]) => method === 'sidecar.terminalGc'),
+    ).toBe(false);
   });
 
-  it('GC 请求失败也不阻止关闭处理完成', async () => {
+  it('terminalClose 请求失败也不阻止关闭处理完成', async () => {
     mountRoot();
-    const bridge = makeBridge('tty-9', 'spawned-new', true);
+    const bridge = makeBridge('tty-9', 'spawned-new', { failClose: true });
     sdk.bridge = bridge as unknown as typeof sdk.bridge;
     const { runtime, beforeCloseHandlers } = makeRuntime({
-      session: { id: 'session-a', workspace: '/tmp' },
-      app: { instance_id: 'tty-9', visible: true },
+      data: {
+        session: { id: 'session-a', workspace: '/tmp' },
+        app: { instance_id: 'tty-9', visible: true },
+      },
     });
     sdk.runtime = runtime;
 
@@ -149,175 +200,237 @@ describe('Terminal GC 前端存活集合对账', () => {
     ).resolves.toBeDefined();
   });
 
-  it('隐藏但有精确编号的终端关闭时同样提交 GC', async () => {
+  it('视图卸载/重挂（registerCleanup）不断开或关闭 PTY，重挂后经 terminalFind 直接恢复历史', async () => {
     mountRoot();
-    const bridge = makeBridge('tty-1');
-    sdk.bridge = bridge as unknown as typeof sdk.bridge;
-    const { runtime, beforeCloseHandlers } = makeRuntime({
-      session: { id: 'session-b', workspace: '/tmp' },
-      app: { instance_id: 'tty-1', visible: false },
+    const bridge1 = makeBridge('tty-pop', 'spawned-unused', { history: 'prompt$ echo ok\r\nok\r\n' });
+    sdk.bridge = bridge1 as unknown as typeof sdk.bridge;
+    const mount1 = makeRuntime({
+      scopeId: 'session-pop',
+      data: {
+        session: { id: 'session-pop', workspace: '/repo/a' },
+        app: { instance_id: 'tty-pop', visible: true },
+      },
     });
-    sdk.runtime = runtime;
+    sdk.runtime = mount1.runtime;
 
-    await import('./src/main');
-    await vi.waitFor(() => {
-      expect(beforeCloseHandlers.length).toBeGreaterThan(0);
+    const main1 = await import('./src/main');
+    await vi.waitFor(() => expect(main1.terminalView?.sessionId()).toBe('tty-pop'));
+
+    // 模拟弹出/停靠/安全模式旁路：只跑 registerCleanup，不触发 registerBeforeClose。
+    mount1.runCleanups();
+    expect(mount1.contextHandlerCount()).toBe(0);
+    expect(bridge1.unsub).toHaveBeenCalledTimes(1);
+    expect(
+      bridge1.call.mock.calls.some(
+        ([method]: [string]) =>
+          method === 'sidecar.terminalClose'
+          || method === 'sidecar.terminalKill'
+          || method === 'sidecar.terminalGc',
+      ),
+    ).toBe(false);
+
+    // 重挂到新窗口（或安全模式恢复）：复用同一业务 instance_id 经 terminalFind 直接恢复，不重新 spawn。
+    vi.resetModules();
+    mountRoot();
+    const bridge2 = makeBridge('tty-pop', 'spawned-unused', { history: 'prompt$ echo ok\r\nok\r\n' });
+    sdk.bridge = bridge2 as unknown as typeof sdk.bridge;
+    const mount2 = makeRuntime({
+      scopeId: 'session-pop',
+      data: {
+        session: { id: 'session-pop', workspace: '/repo/a' },
+        app: { instance_id: 'tty-pop', visible: true },
+      },
     });
-    await Promise.all(beforeCloseHandlers.map((handler) => handler()));
-    const gc = bridge.call.mock.calls.find(
-      ([method]: [string]) => method === 'sidecar.terminalGc',
+    sdk.runtime = mount2.runtime;
+
+    const main2 = await import('./src/main');
+    await vi.waitFor(() => expect(main2.terminalView?.sessionId()).toBe('tty-pop'));
+    expect(
+      bridge2.call.mock.calls.some(([method]: [string]) => method === 'sidecar.terminalFind'),
+    ).toBe(true);
+    expect(
+      bridge2.call.mock.calls.some(([method]: [string]) => method === 'sidecar.terminalSpawn'),
+    ).toBe(false);
+    expect(
+      bridge2.call.mock.calls.some(([method]: [string]) => method === 'sidecar.terminalAttach'),
+    ).toBe(true);
+    const secondTerminal = terminalMocks.instances.at(-1)!;
+    expect(secondTerminal.write).toHaveBeenCalledWith(
+      'prompt$ echo ok\r\nok\r\n',
+      expect.any(Function),
     );
-    expect(gc).toBeDefined();
-    expect(JSON.parse(gc![1])).toEqual({
-      session_id: 'session-b',
-      live_terminal_ids: [],
-    });
   });
 
-  it('Agent 静默创建的隐藏标签立即订阅并附着精确终端', async () => {
+  it('Agent 静默创建的隐藏精确标签立即订阅并附着，不可见时不抢焦点，切回可见再 reveal', async () => {
     mountRoot();
     const bridge = makeBridge('tty-agent');
     sdk.bridge = bridge as unknown as typeof sdk.bridge;
-    const { runtime } = makeRuntime({
-      session: { id: 'session-agent', workspace: '/tmp' },
-      app: { instance_id: 'tty-agent', visible: false },
+    const { runtime, emitContext, beforeCloseHandlers } = makeRuntime({
+      scopeId: 'session-agent',
+      data: {
+        session: { id: 'session-agent', workspace: '/tmp' },
+        app: { instance_id: 'tty-agent', visible: false },
+      },
     });
     sdk.runtime = runtime;
 
     const main = await import('./src/main');
     await vi.waitFor(() => expect(main.terminalView?.sessionId()).toBe('tty-agent'));
     expect(bridge.on).toHaveBeenCalledWith('sidecar.event', expect.any(Function));
-    const find = bridge.call.mock.calls.find(
-      ([method]: [string]) => method === 'sidecar.terminalFind',
-    );
-    expect(find).toBeDefined();
-    expect(JSON.parse(find![1])).toEqual({
-      scope_id: 'session-agent',
-      session_id: 'tty-agent',
-    });
-    const attach = bridge.call.mock.calls.find(
-      ([method]: [string]) => method === 'sidecar.terminalAttach',
-    );
-    expect(attach).toBeDefined();
-    expect(JSON.parse(attach![1])).toEqual({
-      scope_id: 'session-agent',
-      session_id: 'tty-agent',
-    });
-  });
 
-  it('无实例编号的通用隐藏壳不触发 Terminal GC', async () => {
-    mountRoot();
-    const bridge = makeBridge(null);
-    sdk.bridge = bridge as unknown as typeof sdk.bridge;
-    const { runtime, beforeCloseHandlers } = makeRuntime({
-      session: { id: 'session-b', workspace: '/tmp' },
-      app: { visible: false },
-    });
-    sdk.runtime = runtime;
+    const term = terminalMocks.instances[0]!;
+    expect(term.focus).not.toHaveBeenCalled();
 
-    await import('./src/main');
-    await vi.waitFor(() => expect(beforeCloseHandlers.length).toBeGreaterThan(0));
+    // 切到前台可见：触发 reveal 并聚焦；仅主题变更不重复抢焦点。
+    emitContext({
+      scopeId: 'session-agent',
+      theme: 'light',
+      data: {
+        session: { id: 'session-agent', workspace: '/tmp' },
+        app: { instance_id: 'tty-agent', visible: true },
+      },
+    });
+    expect(term.refresh).toHaveBeenCalledTimes(1);
+    expect(term.focus).toHaveBeenCalledTimes(1);
+
+    emitContext({
+      scopeId: 'session-agent',
+      theme: 'dark',
+      data: {
+        session: { id: 'session-agent', workspace: '/tmp' },
+        app: { instance_id: 'tty-agent', visible: true },
+      },
+    });
+    expect(term.refresh).toHaveBeenCalledTimes(1);
+    expect(term.focus).toHaveBeenCalledTimes(1);
+
+    // 关闭该标签精确释放 tty-agent。
     await Promise.all(beforeCloseHandlers.map((handler) => handler()));
-    expect(
-      bridge.call.mock.calls.some(([method]: [string]) => method === 'sidecar.terminalGc'),
-    ).toBe(false);
-  });
-
-  it('通用后台壳不创建终端视图或登记虚假终端', async () => {
-    mountRoot();
-    const bridge = makeBridge(null);
-    sdk.bridge = bridge as unknown as typeof sdk.bridge;
-    const { runtime } = makeRuntime({
-      session: { id: 'session-background', workspace: '/tmp' },
-      app: { instance_id: 'bg-terminal', visible: false },
+    const closeCall = bridge.call.mock.calls.find(
+      ([method]: [string]) => method === 'sidecar.terminalClose',
+    );
+    expect(JSON.parse(closeCall![1])).toEqual({
+      scope_id: 'session-agent',
+      session_id: 'tty-agent',
     });
-    sdk.runtime = runtime;
-
-    const main = await import('./src/main');
-    await vi.waitFor(() => expect(runtime.onContextChange).toHaveBeenCalled());
-    expect(main.terminalView).toBeNull();
-    expect(bridge.on).not.toHaveBeenCalled();
-    await new Promise((resolve) => window.setTimeout(resolve, 550));
-    expect(
-      bridge.call.mock.calls.some(([method]: [string]) => method === 'sidecar.terminalGc'),
-    ).toBe(false);
   });
 
-  it('新建标签（编号无对应终端）按编号新建终端而非附着旧终端', async () => {
+  it('通用后台壳（缺 instance_id 或 bg-terminal）不建视图、不订阅也不触发关闭', async () => {
+    for (const app of [{ visible: false }, { instance_id: 'bg-terminal', visible: false }]) {
+      vi.resetModules();
+      mountRoot();
+      const bridge = makeBridge(null);
+      sdk.bridge = bridge as unknown as typeof sdk.bridge;
+      const { runtime, beforeCloseHandlers } = makeRuntime({
+        scopeId: 'session-bg',
+        data: {
+          session: { id: 'session-bg', workspace: '/tmp' },
+          app,
+        },
+      });
+      sdk.runtime = runtime;
+
+      const main = await import('./src/main');
+      await vi.waitFor(() => expect(runtime.onContextChange).toHaveBeenCalled());
+      expect(main.terminalView).toBeNull();
+      expect(bridge.on).not.toHaveBeenCalled();
+
+      await Promise.all(beforeCloseHandlers.map((handler) => handler()));
+      expect(bridge.call).not.toHaveBeenCalled();
+    }
+  });
+
+  it('新建标签（精确查找未命中）按业务实例编号新建 PTY 而非附着旧终端', async () => {
     mountRoot();
-    // 终端精确查找不中：手动新建标签的编号（plugin-uuid）没有对应终端。
-    const bridge = makeBridge(null, 'spawned-new');
+    const bridge = makeBridge(null, 'plugin-manual-tab');
     sdk.bridge = bridge as unknown as typeof sdk.bridge;
     const { runtime } = makeRuntime({
-      session: { id: 'session-a', workspace: '/tmp' },
-      app: { instance_id: 'plugin-manual-tab', visible: true },
+      scopeId: 'session-a',
+      data: {
+        session: { id: 'session-a', workspace: '/repo/demo' },
+        app: { instance_id: 'plugin-manual-tab', visible: true },
+      },
     });
     sdk.runtime = runtime;
 
     const main = await import('./src/main');
     await vi.waitFor(() => {
-      expect(main.terminalView?.sessionId()).toBe('spawned-new');
+      expect(main.terminalView?.sessionId()).toBe('plugin-manual-tab');
     });
 
-    // 新建终端的 spawn 必须携带标签编号（App 实例与 PTY 一一对应）。
     const spawn = bridge.call.mock.calls.find(
       ([method]: [string]) => method === 'sidecar.terminalSpawn',
     );
     expect(spawn).toBeDefined();
-    expect(JSON.parse(spawn![1]).session_id).toBe('plugin-manual-tab');
-  });
-
-  it('多标签关闭只从存活集合移除目标终端', async () => {
-    const bridge = makeBridge(null);
-    const shell = await import('./src/shell');
-    shell.registerFrontendTerminalTab(
-      bridge as unknown as Parameters<typeof shell.registerFrontendTerminalTab>[0],
-      'session-a',
-      'tty-1',
-    );
-    shell.registerFrontendTerminalTab(
-      bridge as unknown as Parameters<typeof shell.registerFrontendTerminalTab>[0],
-      'session-a',
-      'tty-2',
-    );
-    shell.closeFrontendTerminalTab(
-      bridge as unknown as Parameters<typeof shell.closeFrontendTerminalTab>[0],
-      'session-a',
-      'tty-1',
-    );
-
-    const calls = bridge.call.mock.calls.filter(
-      ([method]: [string]) => method === 'sidecar.terminalGc',
-    );
-    expect(calls).toHaveLength(1);
-    expect(JSON.parse(calls[0][1])).toEqual({
-      session_id: 'session-a',
-      live_terminal_ids: ['tty-2'],
+    expect(JSON.parse(spawn![1])).toMatchObject({
+      scope_id: 'session-a',
+      session_id: 'plugin-manual-tab',
+      cwd: '/repo/demo',
     });
   });
 
-  it('新建标签合并后提交完整存活集合', async () => {
-    vi.useFakeTimers();
-    try {
-      const bridge = makeBridge(null);
-      const shell = await import('./src/shell');
-      const typedBridge = bridge as unknown as Parameters<
-        typeof shell.registerFrontendTerminalTab
-      >[0];
-      shell.registerFrontendTerminalTab(typedBridge, 'session-a', 'tty-2');
-      shell.registerFrontendTerminalTab(typedBridge, 'session-a', 'tty-1');
-      await vi.advanceTimersByTimeAsync(500);
+  it('繁星与旧容器桥接销毁错误均静默吞并，真正启动失败时以纯文本安全展示（无 HTML 注入）', async () => {
+    // 1) 繁星桥接销毁错误：不展示红字错误条。
+    const host1 = mountRoot();
+    const starsDisposedBridge = makeBridge(null, 'unused', {
+      findError: new Error('桥接已随挂载容器销毁'),
+      spawnError: new Error('桥接已随挂载容器销毁'),
+    });
+    sdk.bridge = starsDisposedBridge as unknown as typeof sdk.bridge;
+    sdk.runtime = makeRuntime({
+      data: {
+        session: { id: 'session-a' },
+        app: { instance_id: 'tty-1', visible: true },
+      },
+    }).runtime;
+    await import('./src/main');
+    await vi.waitFor(() => expect(starsDisposedBridge.call).toHaveBeenCalled());
+    expect(host1.querySelector('[data-terminal-boot-error="true"]')).toBeNull();
 
-      const calls = bridge.call.mock.calls.filter(
-        ([method]: [string]) => method === 'sidecar.terminalGc',
-      );
-      expect(calls).toHaveLength(1);
-      expect(JSON.parse(calls[0][1])).toEqual({
-        session_id: 'session-a',
-        live_terminal_ids: ['tty-1', 'tty-2'],
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+    // 2) 真实启动失败含 HTML 标签：按纯文本渲染，不插入 <img>。
+    vi.resetModules();
+    const host2 = mountRoot();
+    const failingBridge = makeBridge(null, 'unused', {
+      spawnError: new Error('<img src=x onerror=alert(1)>'),
+    });
+    sdk.bridge = failingBridge as unknown as typeof sdk.bridge;
+    sdk.runtime = makeRuntime({
+      data: {
+        session: { id: 'session-a' },
+        app: { instance_id: 'tty-2', visible: true },
+      },
+    }).runtime;
+    await import('./src/main');
+    await vi.waitFor(() => {
+      expect(host2.querySelector('[data-terminal-boot-error="true"]')).not.toBeNull();
+    });
+    const banner = host2.querySelector('[data-terminal-boot-error="true"]')!;
+    expect(banner.querySelector('img')).toBeNull();
+    expect(banner.textContent).toContain('<img src=x onerror=alert(1)>');
+  });
+
+  it('兼容旧容器顶层 session / app 上下文形态', async () => {
+    mountRoot();
+    const bridge = makeBridge('tty-legacy');
+    sdk.bridge = bridge as unknown as typeof sdk.bridge;
+    const { runtime, beforeCloseHandlers } = makeRuntime(
+      {
+        session: { id: 'session-legacy', workspace: '/tmp' },
+        app: { instance_id: 'tty-legacy', visible: true },
+      },
+      false,
+    );
+    sdk.runtime = runtime;
+
+    const main = await import('./src/main');
+    await vi.waitFor(() => expect(main.terminalView?.sessionId()).toBe('tty-legacy'));
+    await Promise.all(beforeCloseHandlers.map((handler) => handler()));
+    const closeCall = bridge.call.mock.calls.find(
+      ([method]: [string]) => method === 'sidecar.terminalClose',
+    );
+    expect(JSON.parse(closeCall![1])).toEqual({
+      scope_id: 'session-legacy',
+      session_id: 'tty-legacy',
+    });
   });
 });

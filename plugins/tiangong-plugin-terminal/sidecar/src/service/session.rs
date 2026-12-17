@@ -417,6 +417,20 @@ impl TerminalService {
                     .lock()
                     .expect("前端附着表锁损坏")
                     .remove(&session_id);
+                self.active_tools
+                    .lock()
+                    .expect("活动工具表锁损坏")
+                    .retain(|_, active| active.terminal_id != session_id);
+                let mut confirmed = self
+                    .confirmed_frontend_tabs
+                    .lock()
+                    .expect("前端终端标签表锁损坏");
+                if let Some(tabs) = confirmed.get_mut(&request.scope_id) {
+                    tabs.remove(&session_id);
+                    if tabs.is_empty() {
+                        confirmed.remove(&request.scope_id);
+                    }
+                }
             }
             let _ = session.killer.kill();
         }

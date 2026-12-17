@@ -41,7 +41,7 @@
 - [x] `subagent` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">` 并关闭 `modulePreload`（确保 Shadow 经典脚本无 `import.meta`）；新增 `src/host-context.ts` 归一化繁星 `data.session` / `data.app` 与旧容器上下文（隐藏态不冗余拉取快照，切回可见或切换会话/工作区时刷新）；移除阻塞式 `window.confirm` 改用页内确认框并补齐表单提交锁、代际防乱序、选中展开项保持/失效清理、消息发送失败保留草稿、`host.notify` 提醒及卸载同步退订 `sidecar.event` 与上下文监听。
 - [x] `subagent` · `session.message-item` — 接入繁星原位 Shadow 视图，适配 `context.data.message` 上下文读取与 `registerCleanup` 退订清理，写入 `agent_id` / `agent_name` / `kind` / `run_tag` 匹配对应智能体，补齐段落折叠事件委托、复制反馈态与附件链接协议安全过滤，验证多智能体消息卡片与双会话切换无串话。
 - [ ] `browser` · `extension.tab` — 重挂后浏览实例仍可用，关闭一个标签不影响其他实例。
-- [ ] `terminal` · `extension.tab` — 重挂不断开 PTY，关闭实例后释放对应资源。
+- [x] `terminal` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">`（无外部目标，仍渲染在拓展区标签与独立弹出窗口内），新增 `src/host-context.ts` 归一化繁星 `data.session` / `data.app` 与旧容器顶层上下文，兼容繁星桥接销毁报错口径；重挂（弹出、停靠、切会话、安全模式旁路）仅销毁视图与订阅不断开 PTY，重挂后按 `app.instance_id` 经 `terminalFind` 直接复连并重放历史；移除跨窗口会误杀其他窗口 PTY 的局部 `terminalGc` 对账，明确关闭标签仅按单实例精确调用 `terminalClose` 并配合宿主幂等 `instanceClosed` 释放对应资源（sidecar 同步清理附着表与活动工具表）。
 
 ## 第四批：火山引擎语音联动
 
