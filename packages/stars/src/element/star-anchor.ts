@@ -8,6 +8,7 @@ import type {
   StarMount,
 } from '../types';
 import type { StarsEngine } from '../core/engine';
+import { focusFirstInRoot } from '../sandbox/focus';
 import type { MountedSandboxHandle } from '../sandbox/iframe-host';
 import { mountView } from '../core/mount-view';
 import { boundary, nearestEngine } from '../host/scope';
@@ -413,6 +414,27 @@ export class StarAnchorElement extends HTMLElement {
       fontFamily: engine?.getFontFamily() ?? '',
       data: this.contextData,
     };
+  }
+
+  /**
+   * 显式将焦点移入当前锚点挂载的活动视图内容（优先 `replace` / `overlay`，其次其余插槽，
+   * 无替换视图且默认槽可见时回落到 Light DOM 默认内容）。
+   */
+  focusContent(options?: FocusOptions): boolean {
+    if (!this.isConnected) return false;
+    const priorityOrder = ['replace', 'overlay', 'prepend', 'append', 'before', 'after', 'backdrop'];
+    const ordered = [...this.rendered.values()].sort((a, b) => {
+      const ia = priorityOrder.indexOf(a.slotKey);
+      const ib = priorityOrder.indexOf(b.slotKey);
+      return (ia === -1 ? priorityOrder.length : ia) - (ib === -1 ? priorityOrder.length : ib);
+    });
+    for (const active of ordered) {
+      if (active.handle.focus(options)) return true;
+    }
+    if (!this.slotDefault.hidden) {
+      return focusFirstInRoot(this, options);
+    }
+    return false;
   }
 
   /** 根据当前引擎状态增量同步本锚点的五算子投影与故障回退。 */

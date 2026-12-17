@@ -1,7 +1,8 @@
 <!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <meta name="stars-ui" content="1" />
   <title>语音消息</title>
   <style>
     /* all: initial 隔离宿主样式，但 visibility / pointer-events 必须继承宿主容器，
@@ -36,6 +37,7 @@
       color: hsl(var(--muted-foreground, 215 16% 47%) / .6);
     }
     .vb-copy:hover { color: hsl(var(--foreground, 222 47% 11%)); background: hsl(var(--foreground, 222 47% 11%) / .05); }
+    .vb-copy[data-copied="true"] { color: hsl(var(--status-success, 142 70% 35%)); }
     .vb-body { padding: 10px 16px; }
     .vb-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
     .vb-bubble {
@@ -59,14 +61,15 @@
 </head>
 <body>
   <div class="vb-root">
-    <div class="vb-card">
+    <div class="vb-card" id="vb-card">
       <div class="vb-head">
         <span class="vb-badge" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
         </span>
         <span class="vb-title">语音输入</span>
         <button type="button" class="vb-copy" id="vb-copy" title="复制识别文本" aria-label="复制">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+          <svg id="vb-copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+          <svg id="vb-copied-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M20 6 9 17l-5-5"/></svg>
         </button>
       </div>
       <div class="vb-body">
@@ -75,21 +78,83 @@
       </div>
     </div>
   </div>
-  <script>
-    // 语音输入消息卡片（session.message-item，render=replace）：按住说话发送时
-    // 携带渲染声明，宿主据此以本视图替换默认显示——录音附件渲染为可播放的
-    // 语音气泡，正文为识别文本。本视图只挂在声明了 voice-bubble 的消息上，
-    // 消息内的音频附件即录音，不再按文件名识别；无渲染声明的消息由宿主按
-    // 普通附件显示。
+  <script>(() => {
+    'use strict';
+
+    // 语音输入消息卡片（session.message-item，原位繁星 Shadow 视图，render=replace）：
+    // 按住说话发送时携带渲染声明，繁星通过 context.data.message（兼容旧容器 context.message）
+    // 传入消息与 render.data，录音附件渲染为可播放的语音气泡，正文为识别文本。
+    const PLAYBACK_OWNER_KEY = Symbol.for('tiangong.volcengine.playback-owner');
     const uiRoot = typeof pluginRoot !== 'undefined' && pluginRoot ? pluginRoot : document;
-    const list = uiRoot.getElementById('vb-list');
-    const textEl = uiRoot.getElementById('vb-text');
-    let playingPath = null;
+    const $ = (id) => uiRoot.getElementById(id);
+    const card = $('vb-card');
+    const list = $('vb-list');
+    const textEl = $('vb-text');
+    const copyBtn = $('vb-copy');
+    const copyIcon = $('vb-copy-icon');
+    const copiedIcon = $('vb-copied-icon');
+
+    const lifecycleController = new AbortController();
+    const { signal } = lifecycleController;
+    const instanceKey = `vb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    let disposed = false;
     let current = typeof hostContext !== 'undefined' ? hostContext : null;
+    let currentMessageId = '';
+    let playingPath = null;
+    let playGeneration = 0;
+    let activeOwnerId = null;
+    let pollTimer = null;
+    let pollResolve = null;
+    let copyTimer = null;
+
+    function getPlaybackRegistry() {
+      return (window[PLAYBACK_OWNER_KEY] ||= { active: null });
+    }
+
+    function claimPlayback(id, onPreempt) {
+      const registry = getPlaybackRegistry();
+      const prev = registry.active;
+      if (prev && prev.id !== id) {
+        registry.active = null;
+        try { prev.onPreempt(); } catch (_) { /* 忽略 */ }
+      }
+      registry.active = { id, onPreempt };
+    }
+
+    function isPlaybackOwner(id) {
+      return Boolean(id) && getPlaybackRegistry().active?.id === id;
+    }
+
+    function releasePlayback(id) {
+      if (!id) return;
+      const registry = getPlaybackRegistry();
+      if (registry.active?.id === id) {
+        registry.active = null;
+      }
+    }
+
+    function readMessage(context) {
+      return (context && context.data && context.data.message)
+        || (context && context.message)
+        || {};
+    }
 
     function voiceAttachments(context) {
-      const attachments = (context && context.message && context.message.attachments) || [];
-      return attachments.filter((item) => item.kind === 'audio');
+      const attachments = readMessage(context).attachments || [];
+      return attachments.filter(
+        (item) => item && item.kind === 'audio' && typeof item.path === 'string' && item.path.trim(),
+      );
+    }
+
+    function notifyHost(type, title, message) {
+      if (disposed || typeof bridge?.execute !== 'function') return;
+      const args = message ? { type, title, message } : { type, title };
+      void bridge.execute('host.notify', args).catch(() => {});
+    }
+
+    function errorText(error) {
+      return error instanceof Error ? error.message : String(error || '未知错误');
     }
 
     async function call(method, payload) {
@@ -97,34 +162,121 @@
       return raw ? JSON.parse(raw) : null;
     }
 
+    function cancelPollWait() {
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (pollResolve !== null) {
+        const resolve = pollResolve;
+        pollResolve = null;
+        resolve();
+      }
+    }
+
+    function waitPoll(ms) {
+      cancelPollWait();
+      return new Promise((resolve) => {
+        pollResolve = resolve;
+        pollTimer = window.setTimeout(() => {
+          pollTimer = null;
+          pollResolve = null;
+          resolve();
+        }, ms);
+      });
+    }
+
+    function clearCopyTimer() {
+      if (copyTimer !== null) {
+        window.clearTimeout(copyTimer);
+        copyTimer = null;
+      }
+    }
+
+    function setCopiedState(copied) {
+      if (disposed) return;
+      copyBtn.dataset.copied = copied ? 'true' : 'false';
+      copyBtn.title = copied ? '已复制' : '复制识别文本';
+      copyBtn.setAttribute('aria-label', copied ? '已复制' : '复制');
+      copyIcon.hidden = copied;
+      copiedIcon.hidden = !copied;
+    }
+
+    function stopLocalPlayback(stopSidecar, { rerender = true } = {}) {
+      const ownerId = activeOwnerId;
+      const owns = isPlaybackOwner(ownerId);
+      playGeneration += 1;
+      playingPath = null;
+      activeOwnerId = null;
+      cancelPollWait();
+      if (owns) releasePlayback(ownerId);
+      if (rerender && !disposed) render(current);
+      if (stopSidecar && owns) {
+        call('sidecar.stop', {}).catch(() => {});
+      }
+    }
+
     async function toggle(path) {
+      if (disposed || !path) return;
       if (playingPath === path) {
-        playingPath = null;
-        render(current);
-        await call('sidecar.stop', {}).catch(() => {});
+        stopLocalPlayback(true);
         return;
       }
+      const gen = ++playGeneration;
+      const ownerId = `${instanceKey}:${gen}`;
+      cancelPollWait();
       playingPath = path;
+      activeOwnerId = ownerId;
+      claimPlayback(ownerId, () => {
+        if (activeOwnerId !== ownerId) return;
+        playGeneration += 1;
+        playingPath = null;
+        activeOwnerId = null;
+        cancelPollWait();
+        if (!disposed) render(current);
+      });
       render(current);
       try {
-        await call('sidecar.stop', {}).catch(() => {});
         await call('sidecar.play', { file_path: path });
+        if (disposed || gen !== playGeneration) return;
         for (;;) {
           const status = await call('sidecar.play_status', {});
-          if (!status || !status.playing || playingPath !== path) break;
-          await new Promise((resolve) => setTimeout(resolve, 200));
+          if (disposed || gen !== playGeneration) return;
+          if (status && status.error) throw new Error(status.error);
+          if (!status || !status.playing) break;
+          await waitPoll(200);
+          if (disposed || gen !== playGeneration) return;
         }
       } catch (error) {
-        window.alert(`播放语音失败：${(error && error.message) || error}`);
+        if (!disposed && gen === playGeneration) {
+          notifyHost('error', '播放语音失败', errorText(error));
+        }
       } finally {
-        if (playingPath === path) playingPath = null;
-        render(current);
+        if (gen === playGeneration) {
+          if (activeOwnerId === ownerId) {
+            releasePlayback(ownerId);
+            activeOwnerId = null;
+          }
+          playingPath = null;
+          if (!disposed) render(current);
+        }
       }
     }
 
     function render(context) {
-      const message = (context && context.message) || {};
-      const data = (message.render && message.render.data) || {};
+      if (disposed) return;
+      const message = readMessage(context);
+      const nextMessageId = typeof message.id === 'string' ? message.id : '';
+      if (currentMessageId && nextMessageId && nextMessageId !== currentMessageId && playingPath) {
+        stopLocalPlayback(true, { rerender: false });
+      }
+      currentMessageId = nextMessageId;
+      if (card) card.dataset.messageId = nextMessageId;
+
+      const data =
+        message.render && message.render.data && typeof message.render.data === 'object' && !Array.isArray(message.render.data)
+          ? message.render.data
+          : {};
       const duration = Number.isFinite(data.duration_s) && data.duration_s > 0 ? `${data.duration_s}″` : '';
       const items = voiceAttachments(context);
       list.replaceChildren(...items.map((item) => {
@@ -132,7 +284,10 @@
         const bubble = document.createElement('button');
         bubble.type = 'button';
         bubble.className = `vb-bubble${playing ? ' is-playing' : ''}`;
+        bubble.dataset.path = item.path;
+        bubble.dataset.playing = playing ? 'true' : 'false';
         bubble.title = playing ? '停止播放' : '播放语音';
+        bubble.setAttribute('aria-label', playing ? '停止播放' : '播放语音');
         bubble.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'
           + (playing
             ? '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>'
@@ -141,28 +296,57 @@
         const label = document.createElement('span');
         label.textContent = playing ? '播放中' : (duration || '播放录音');
         bubble.append(label);
-        bubble.addEventListener('click', () => toggle(item.path));
+        bubble.addEventListener('click', () => void toggle(item.path), { signal });
         return bubble;
       }));
       list.hidden = items.length === 0;
-      textEl.textContent = message.text || '';
+      textEl.textContent = typeof message.text === 'string' ? message.text : '';
     }
 
-    uiRoot.getElementById('vb-copy').addEventListener('click', () => {
-      const text = (current && current.message && current.message.text) || '';
-      navigator.clipboard?.writeText(text).catch(() => {});
-    });
+    copyBtn.addEventListener('click', () => {
+      if (disposed || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+      const text = readMessage(current).text || '';
+      void navigator.clipboard.writeText(String(text)).then(() => {
+        if (disposed) return;
+        setCopiedState(true);
+        clearCopyTimer();
+        copyTimer = window.setTimeout(() => {
+          copyTimer = null;
+          setCopiedState(false);
+        }, 1500);
+      }).catch(() => {});
+    }, { signal });
 
-    if (typeof onHostContextChange === 'function') {
-      onHostContextChange((context) => { current = context; render(context); });
-    } else {
+    const stopContext = typeof onHostContextChange === 'function'
+      ? onHostContextChange((context) => {
+          if (disposed) return;
+          current = context;
+          render(context);
+        })
+      : null;
+    if (!stopContext) {
       render(current);
     }
+
     if (typeof registerCleanup === 'function') {
       registerCleanup(() => {
-        if (playingPath) call('sidecar.stop', {}).catch(() => {});
+        const ownerId = activeOwnerId;
+        const owns = isPlaybackOwner(ownerId);
+        disposed = true;
+        playGeneration += 1;
+        playingPath = null;
+        activeOwnerId = null;
+        cancelPollWait();
+        clearCopyTimer();
+        stopContext?.();
+        lifecycleController.abort();
+        if (owns) {
+          releasePlayback(ownerId);
+          call('sidecar.stop', {}).catch(() => {});
+        }
       });
     }
+  })();
   </script>
 </body>
 </html>

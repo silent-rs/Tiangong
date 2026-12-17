@@ -151,7 +151,7 @@ export class PopoverHost implements PopoverController {
       });
     } else {
       onFault('trust-violation', '浮层载体不受当前信任级别支持');
-      sandbox = { updateContext() {}, setVisible() {}, dispose() {} };
+      sandbox = { updateContext() {}, setVisible() {}, focus() { return false; }, dispose() {} };
     }
 
     this.active.set(popId, {

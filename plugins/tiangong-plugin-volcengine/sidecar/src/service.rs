@@ -21,7 +21,7 @@ use tiangong_plugin_volcengine_protocol::{
     STOP_OPERATION, SYNTHESIZE_OPERATION, SynthesizeRequest, SynthesizeResponse,
     TOOL_SPEECH_TO_TEXT, TOOL_TEXT_TO_SPEECH, TRANSCRIBE_OPERATION, TURN_FINISHED_OPERATION,
     TranscribeRequest, TranscribeResponse, TurnFinishedRequest, VOLCENGINE_PROTOCOL_VERSION,
-    VideoRequest, VideoResponse, VideoStatus, VoiceInfo, VolcengineConfig,
+    VideoRequest, VideoResponse, VideoStatus, VoiceInfo, VolcengineConfig, VolcengineConfigView,
 };
 
 use crate::ark::{self, Endpoint, VideoOptions};
@@ -157,13 +157,20 @@ async fn dispatch_operation(operation: &str, payload: Value) -> Result<Value> {
 
         GET_CONFIG_OPERATION => {
             let _: Empty = serde_json::from_value(payload).unwrap_or_default();
-            serde_json::to_value(config::load()?).context("序列化配置失败")
+            let loaded = config::load()?;
+            serde_json::to_value(VolcengineConfigView::from(&loaded)).context("序列化配置失败")
         }
 
         SET_CONFIG_OPERATION => {
-            let config: VolcengineConfig =
+            let submitted: VolcengineConfig =
                 serde_json::from_value(payload).context("解析配置失败")?;
-            config::save(&normalize_config(config))?;
+            let existing = config::load()?;
+            let merged = merge_preserved_secret(submitted, &existing);
+            let normalized = normalize_config(merged);
+            if normalized.api_key.is_empty() {
+                bail!("请填写 Agent Plan API Key");
+            }
+            config::save(&normalized)?;
             serde_json::to_value(Ack {}).context("序列化响应失败")
         }
 
@@ -302,6 +309,17 @@ async fn dispatch_operation(operation: &str, payload: Value) -> Result<Value> {
 
         other => bail!("未知的 Volcengine 操作: {other}"),
     }
+}
+
+/// 保存时 `api_key` 留空则沿用磁盘中已保存的原密钥；填入非空值时覆盖。
+fn merge_preserved_secret(
+    mut submitted: VolcengineConfig,
+    existing: &VolcengineConfig,
+) -> VolcengineConfig {
+    if submitted.api_key.trim().is_empty() && !existing.api_key.trim().is_empty() {
+        submitted.api_key = existing.api_key.clone();
+    }
+    submitted
 }
 
 /// 保存前规范化：去除首尾空白，空值回落默认值，轮询上限至少 30 秒。
@@ -790,5 +808,126 @@ mod tests {
         let encoded = image_input(path.to_str().unwrap()).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(encoded, "data:image/jpeg;base64,QUJD");
+    }
+
+    #[test]
+    fn merge_preserved_secret_keeps_existing_when_blank_and_overrides_when_provided() {
+        let existing = VolcengineConfig {
+            api_key: "ark-existing-key".to_string(),
+            ..VolcengineConfig::default()
+        };
+        let kept = merge_preserved_secret(
+            VolcengineConfig {
+                api_key: "   ".to_string(),
+                image_model: "doubao-seedream-5.0-pro".to_string(),
+                ..VolcengineConfig::default()
+            },
+            &existing,
+        );
+        assert_eq!(kept.api_key, "ark-existing-key");
+        assert_eq!(kept.image_model, "doubao-seedream-5.0-pro");
+
+        let replaced = merge_preserved_secret(
+            VolcengineConfig {
+                api_key: "ark-new-key".to_string(),
+                ..VolcengineConfig::default()
+            },
+            &existing,
+        );
+        assert_eq!(replaced.api_key, "ark-new-key");
+    }
+
+    #[tokio::test]
+    async fn config_roundtrip_redacts_secret_and_preserves_on_empty_submit() {
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
+
+        let dir = std::env::temp_dir().join(format!("tiangong-volc-cfg-{}", scru128::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os(tiangong_plugin_sidecar::env::PLUGIN_DATA_DIR_ENV);
+        // SAFETY: 串行锁保护仅本测试读写的插件数据目录环境变量。
+        unsafe { std::env::set_var(tiangong_plugin_sidecar::env::PLUGIN_DATA_DIR_ENV, &dir) };
+
+        let result: Result<()> = async {
+            // 1) 未保存前 get_config 返回 has_api_key=false，不含 api_key 字段。
+            let initial = dispatch_operation(GET_CONFIG_OPERATION, serde_json::json!({})).await?;
+            assert_eq!(initial["has_api_key"], false);
+            assert!(initial.get("api_key").is_none());
+
+            // 2) 未保存密钥且提交空密钥应拒绝。
+            let missing = dispatch_operation(
+                SET_CONFIG_OPERATION,
+                serde_json::json!({ "api_key": "   ", "image_model": "doubao-seedream-5.0-pro" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(missing.contains("Agent Plan API Key"), "{missing}");
+
+            // 3) 首次保存写入密钥；再次 get_config 仅返回 has_api_key=true 不回传明文。
+            dispatch_operation(
+                SET_CONFIG_OPERATION,
+                serde_json::json!({
+                    "api_key": "  ark-secret-v1  ",
+                    "image_model": "doubao-seedream-5.0-pro",
+                    "video_model": "doubao-seedance-2.0",
+                    "watermark": true,
+                    "video_poll_timeout_secs": 120,
+                    "tts_model": "doubao-seed-tts-2.0",
+                    "tts_speaker": "zh_female_vv_uranus_bigtts",
+                    "asr_model": "doubao-seed-asr-2.0"
+                }),
+            )
+            .await?;
+            let view = dispatch_operation(GET_CONFIG_OPERATION, serde_json::json!({})).await?;
+            assert_eq!(view["has_api_key"], true);
+            assert!(view.get("api_key").is_none());
+            assert!(!view.to_string().contains("ark-secret-v1"));
+            assert_eq!(view["video_poll_timeout_secs"], 120);
+            assert_eq!(view["watermark"], true);
+
+            // 4) 修改音色、留空 api_key：原密钥保留在磁盘。
+            dispatch_operation(
+                SET_CONFIG_OPERATION,
+                serde_json::json!({
+                    "api_key": "",
+                    "image_model": "doubao-seedream-5.0-pro",
+                    "video_model": "",
+                    "watermark": false,
+                    "video_poll_timeout_secs": 15,
+                    "tts_model": "",
+                    "tts_speaker": "zh_male_m191_uranus_bigtts",
+                    "asr_model": ""
+                }),
+            )
+            .await?;
+            let persisted = config::load()?;
+            assert_eq!(persisted.api_key, "ark-secret-v1");
+            assert_eq!(persisted.tts_speaker, "zh_male_m191_uranus_bigtts");
+            assert_eq!(persisted.video_poll_timeout_secs, 30);
+            assert_eq!(persisted.tts_model, VolcengineConfig::default().tts_model);
+
+            // 5) 填入新密钥时覆盖。
+            dispatch_operation(
+                SET_CONFIG_OPERATION,
+                serde_json::json!({ "api_key": "ark-secret-v2" }),
+            )
+            .await?;
+            assert_eq!(config::load()?.api_key, "ark-secret-v2");
+            Ok(())
+        }
+        .await;
+
+        // SAFETY: 恢复环境变量。
+        unsafe {
+            match prev {
+                Some(value) => {
+                    std::env::set_var(tiangong_plugin_sidecar::env::PLUGIN_DATA_DIR_ENV, value)
+                }
+                None => std::env::remove_var(tiangong_plugin_sidecar::env::PLUGIN_DATA_DIR_ENV),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
     }
 }

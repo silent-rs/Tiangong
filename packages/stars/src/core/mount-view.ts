@@ -1,5 +1,6 @@
 import type { AnchorContext, InsertMount, LayerMount, ReplaceMount, StarFaultCode, ViewIdentity } from '../types';
 import type { StarsEngine } from './engine';
+import { focusFirstInRoot } from '../sandbox/focus';
 import { mountIframeHost, type MountedSandboxHandle } from '../sandbox/iframe-host';
 import { mountShadowHost } from '../sandbox/shadow-host';
 
@@ -66,6 +67,10 @@ export function mountView(
         try { update?.(next); } catch (error) { onFault('runtime-error', String(error)); }
       },
       setVisible: bridge.setVisible,
+      focus(options?: FocusOptions): boolean {
+        if (disposed || !container.isConnected) return false;
+        return focusFirstInRoot(container, options);
+      },
       dispose() {
         try { cleanup?.(); } catch (error) { console.warn('[stars:cleanup]', error); }
         bridge.dispose();
@@ -76,6 +81,7 @@ export function mountView(
   return {
     updateContext: next => view.updateContext(project(next)),
     setVisible: visible => view.setVisible(visible),
+    focus: options => (disposed ? false : view.focus(options)),
     dispose() {
       if (disposed) return;
       disposed = true;

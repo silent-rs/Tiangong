@@ -3,136 +3,240 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="stars-ui" content="1" />
   <title>火山引擎</title>
   <style>
-:root {
-  color-scheme: light;
-  --bg: hsl(var(--host-background, 210 20% 98%));
-  --surface: hsl(var(--host-card, 0 0% 100%));
-  --text: hsl(var(--host-foreground, 222 47% 11%));
-  --muted: hsl(var(--host-muted-foreground, 215 16% 47%));
-  --border: hsl(var(--host-border, 214 18% 88%));
-  --primary: hsl(var(--host-primary, 222 47% 11%));
-  --primary-foreground: hsl(var(--host-primary-foreground, 210 40% 98%));
-  --accent: hsl(var(--host-accent, 210 40% 96%));
-}
-:root[data-theme="dark"] { color-scheme: dark; }
+    /* 火山引擎设置页（繁星 Stars iframe 沙箱，沿用 host token 体系）。 */
+    :root {
+      color-scheme: light;
+      --bg: hsl(var(--host-background, 210 20% 98%));
+      --surface: hsl(var(--host-card, 0 0% 100%));
+      --surface-subtle: hsl(var(--host-muted, 210 20% 96%));
+      --text: hsl(var(--host-foreground, 222 47% 11%));
+      --muted: hsl(var(--host-muted-foreground, 215 16% 47%));
+      --border: hsl(var(--host-border, 214 18% 88%));
+      --primary: hsl(var(--host-primary, 222 47% 11%));
+      --primary-foreground: hsl(var(--host-primary-foreground, 210 40% 98%));
+      --primary-hover: color-mix(in srgb, var(--primary) 88%, var(--text));
+      --accent: hsl(var(--host-accent, 210 40% 96%));
+      --success: hsl(var(--host-status-success, 142 71% 45%));
+      --danger: hsl(var(--host-destructive, 0 84% 60%));
+    }
 
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
+    :root[data-theme="dark"] { color-scheme: dark; }
 
-html, body { margin: 0; min-height: 100%; }
-body {
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--host-font-family, Inter, ui-sans-serif, system-ui, sans-serif);
-  font-size: 14px;
-  line-height: 1.5;
-}
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
-.page {
-  width: 100%;
-  max-width: 960px;
-  padding: 24px 24px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
+    html,
+    body {
+      width: 100%;
+      min-height: 100%;
+      margin: 0;
+    }
 
-.header h2 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
-.header .desc { margin: 0; color: var(--muted); font-size: 13px; }
-.header a, .hint a, .card-desc a { color: inherit; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--host-font-family, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      font-size: 14px;
+      line-height: 1.5;
+    }
 
-.card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-}
-.card-head {
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-.card-title { margin: 0; font-size: 14px; font-weight: 600; }
-.card-desc { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
-.card-body {
-  padding: 16px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 16px;
-  align-items: start;
-}
-.span-2 { grid-column: 1 / -1; }
-@media (max-width: 640px) {
-  .card-body { grid-template-columns: minmax(0, 1fr); }
-}
+    .page {
+      width: 100%;
+      max-width: 960px;
+      min-height: 100vh;
+      padding: 24px 24px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
 
-.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.label { font-size: 13px; font-weight: 500; }
-.hint { color: var(--muted); font-size: 12px; }
-.hint.error { color: hsl(0 84% 60%); }
+    .header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .header-main { min-width: 0; flex: 1 1 auto; }
+    .header h2 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
+    .header .desc { margin: 0; color: var(--muted); font-size: 13px; }
+    .header a, .hint a, .card-desc a { color: inherit; }
 
-.input {
-  width: 100%;
-  height: 36px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
-}
-.input:focus { outline: none; border-color: var(--primary); }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+    .card-head {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .card-title { margin: 0; font-size: 14px; font-weight: 600; }
+    .card-desc { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    .card-body {
+      padding: 16px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px 16px;
+      align-items: start;
+    }
+    .span-2 { grid-column: 1 / -1; }
+    @media (max-width: 640px) {
+      .page { padding: 16px 16px 0; }
+      .header { flex-direction: column; }
+      .card-body { grid-template-columns: minmax(0, 1fr); }
+    }
 
-.check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 36px;
-  cursor: pointer;
-  font-size: 13px;
-}
-.check input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); }
+    .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .field-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .label { font-size: 13px; font-weight: 500; }
+    .hint { color: var(--muted); font-size: 12px; margin: 0; }
+    .hint.error { color: var(--danger); }
 
-.actions {
-  position: sticky;
-  bottom: 0;
-  margin: 0 -24px;
-  padding: 12px 24px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  background: var(--bg);
-  border-top: 1px solid var(--border);
-}
-.status { color: var(--muted); font-size: 13px; flex: 1; }
-.status.error { color: hsl(0 84% 60%); }
-.status.success { color: hsl(142 71% 40%); }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--surface-subtle);
+      color: var(--muted);
+    }
+    .badge-saved {
+      background: color-mix(in srgb, var(--success) 14%, var(--surface));
+      color: var(--success);
+    }
 
-.btn {
-  height: 34px;
-  padding: 0 16px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text);
-  cursor: pointer;
-  font: inherit;
-  font-weight: 500;
-  white-space: nowrap;
-}
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); padding: 0 20px; }
+    .secret-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .secret-input-wrap .input {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .input {
+      width: 100%;
+      height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+    .input:focus { outline: none; border-color: var(--primary); }
+    .input:disabled { opacity: 0.6; cursor: not-allowed; }
+
+    .check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 36px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .check input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); }
+
+    .actions {
+      position: sticky;
+      bottom: 0;
+      margin: auto -24px 0;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: var(--bg);
+      border-top: 1px solid var(--border);
+    }
+    @media (max-width: 640px) {
+      .actions { margin: auto -16px 0; padding: 12px 16px; }
+    }
+    .status { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; }
+    .status.error { color: var(--danger); }
+    .status.success { color: var(--success); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 16px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      font: inherit;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-subtle); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-foreground);
+      padding: 0 20px;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+    .btn-sm { height: 32px; padding: 0 10px; font-size: 13px; }
+    .btn-icon {
+      width: 36px;
+      height: 36px;
+      padding: 0;
+      flex: 0 0 auto;
+    }
+    .btn svg {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .spinning { animation: spin 0.8s linear infinite; }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
   </style>
 </head>
 <body>
   <main class="page">
     <div class="header">
-      <h2>火山引擎 · Agent Plan</h2>
-      <p class="desc">使用火山方舟 Agent Plan 订阅套餐的专属 API Key 提供图片生成、视频生成、语音合成与语音识别。</p>
+      <div class="header-main">
+        <h2>火山引擎 · Agent Plan</h2>
+        <p class="desc">使用火山方舟 Agent Plan 订阅套餐的专属 API Key 提供图片生成、视频生成、语音合成与语音识别。</p>
+      </div>
+      <button id="reload-btn" class="btn btn-sm" type="button" aria-label="刷新配置与音色列表">
+        <svg id="reload-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+          <path d="M21 3v5h-5" />
+          <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+          <path d="M8 16H3v5" />
+        </svg>
+        刷新
+      </button>
     </div>
 
     <section class="card">
@@ -143,11 +247,42 @@ body {
         </div>
       </div>
       <div class="card-body">
-        <label class="field span-2">
-          <span class="label">Agent Plan API Key</span>
-          <input id="api-key" class="input" type="password" placeholder="Agent Plan 专属 API Key（其他方舟 Key 不可用）" autocomplete="off" />
-          <span class="hint">在方舟控制台「开通管理 → Agent Plan」中获取。</span>
-        </label>
+        <div class="field span-2">
+          <div class="field-header">
+            <label class="label" for="api-key">Agent Plan API Key</label>
+            <span id="api-key-badge" class="badge badge-saved" hidden>已保存</span>
+          </div>
+          <div class="secret-input-wrap">
+            <input
+              id="api-key"
+              class="input"
+              type="password"
+              placeholder="Agent Plan 专属 API Key（其他方舟 Key 不可用）"
+              autocomplete="new-password"
+              spellcheck="false"
+            />
+            <button
+              id="toggle-api-key-btn"
+              class="btn btn-icon"
+              type="button"
+              aria-label="显示 API Key"
+              aria-pressed="false"
+              title="显示输入的 API Key"
+            >
+              <svg id="toggle-api-key-icon-show" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <svg id="toggle-api-key-icon-hide" viewBox="0 0 24 24" aria-hidden="true" hidden>
+                <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.4 18.4 0 0 1 5.06-5.94" />
+                <path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a18.4 18.4 0 0 1-2.16 3.19" />
+                <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                <path d="m1 1 22 22" />
+              </svg>
+            </button>
+          </div>
+          <span class="hint" id="api-key-hint">在方舟控制台「开通管理 → Agent Plan」中获取。</span>
+        </div>
       </div>
     </section>
 
@@ -155,7 +290,7 @@ body {
       <div class="card-head">
         <div>
           <h3 class="card-title">模型</h3>
-          <p class="card-desc">填写套餐支持的模型名称，可从候选中选择或手动输入；可用模型以<a href="https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh" target="_blank" rel="noopener noreferrer">套餐概览</a>为准。</p>
+          <p class="card-desc">填写套餐支持的模型名称，可从候选中选择或手动输入；可用模型以<a id="plan-overview-link" href="https://docs.volcengine.com/docs/ark/agent-plan-personal-plan-overview?lang=zh" target="_blank" rel="noopener noreferrer">套餐概览</a>为准。</p>
         </div>
       </div>
       <div class="card-body">
@@ -217,188 +352,363 @@ body {
     </section>
 
     <div class="actions">
-      <span id="status" class="status"></span>
-      <button id="save-btn" class="btn btn-primary" type="button">保存</button>
+      <span id="status" class="status" role="status"></span>
+      <button id="save-btn" class="btn btn-primary" type="button" disabled>保存</button>
     </div>
   </main>
-  <script>
-// 火山引擎（Agent Plan）设置页脚本（postMessage 桥接到插件 WASM → sidecar）。
+  <script>(() => {
+    "use strict";
 
-const HOST_TIMEOUT_MS = 60000;
-const DEFAULT_VIDEO_TIMEOUT = 300;
-const DEFAULT_TTS_SPEAKER = "zh_female_vv_uranus_bigtts";
-const DEFAULT_TTS_MODEL = "doubao-seed-tts-2.0";
-const DEFAULT_ASR_MODEL = "doubao-seed-asr-2.0";
-// 候选模型取自官方「Agent Plan 套餐概览 → 支持模型及 Harness」，仅作输入提示；
-// 官方模型发生较大变化时随插件版本阶段性更新，期间可直接手动填写新模型名。
-const MODEL_SUGGESTIONS = {
-  image: ["doubao-seedream-5.0-pro"],
-  video: ["doubao-seedance-2.0", "doubao-seedance-2.0-fast", "doubao-seedance-2.0-mini", "doubao-seedance-2.5"],
-  tts: ["doubao-seed-tts-2.0"],
-  asr: ["doubao-seed-asr-2.0"],
-};
-let hostChannel = null;
-let hostReadyResolve = null;
-const hostReady = new Promise((resolve) => { hostReadyResolve = resolve; });
-let requestSequence = 0;
+    // 火山引擎（Agent Plan）设置页脚本（繁星 Stars iframe 沙箱）：
+    // 主题与 --host-* 变量由繁星探针自动同步，所有 sidecar 请求经 window.stars.call，
+    // 关键结果经宿主命令 host.notify 触发天工原生 Toast 提醒。
+    // 后端 get_config 仅返回 has_api_key，绝不回传明文 api_key；保存时留空保留原密钥。
 
-function applyHostContext(context) {
-  if (hostChannel && context.channel !== hostChannel) return;
-  hostChannel = context.channel;
-  const root = document.documentElement;
-  root.dataset.theme = context.theme === "dark" ? "dark" : "light";
-  Object.entries(context.tokens || {}).forEach(([name, value]) => {
-    if (typeof value === "string" && value) root.style.setProperty(`--host-${name}`, value);
-  });
-  if (typeof context.fontFamily === "string" && context.fontFamily) {
-    root.style.setProperty("--host-font-family", context.fontFamily);
-  }
-  hostReadyResolve?.();
-  hostReadyResolve = null;
-}
-
-window.addEventListener("message", (event) => {
-  if (event.source !== window.parent || !event.data) return;
-  if (event.data.type === "tiangong_host_context" && typeof event.data.channel === "string") {
-    applyHostContext(event.data);
-  }
-});
-window.parent.postMessage({ type: "plugin_host_ready" }, "*");
-
-async function callHost(method, payload = "") {
-  if (!hostChannel) await hostReady;
-  return new Promise((resolve, reject) => {
-    const id = `volc-${Date.now()}-${++requestSequence}`;
-    const channel = hostChannel;
-    const timeout = window.setTimeout(() => {
-      window.removeEventListener("message", handler);
-      reject(new Error("插件请求超时"));
-    }, HOST_TIMEOUT_MS);
-    const handler = (event) => {
-      if (event.source !== window.parent || !event.data || event.data.id !== id || event.data.channel !== channel) return;
-      window.clearTimeout(timeout);
-      window.removeEventListener("message", handler);
-      if (event.data.error) reject(new Error(String(event.data.error)));
-      else resolve(event.data.result ?? "");
+    const SIDECAR_TIMEOUT_MS = 65000;
+    const DEFAULT_VIDEO_TIMEOUT = 300;
+    const MIN_VIDEO_TIMEOUT = 30;
+    const DEFAULT_TTS_SPEAKER = "zh_female_vv_uranus_bigtts";
+    const DEFAULT_TTS_MODEL = "doubao-seed-tts-2.0";
+    const DEFAULT_ASR_MODEL = "doubao-seed-asr-2.0";
+    // 候选模型取自官方「Agent Plan 套餐概览 → 支持模型及 Harness」，仅作输入提示；
+    // 官方模型发生较大变化时随插件版本阶段性更新，期间可直接手动填写新模型名。
+    const MODEL_SUGGESTIONS = {
+      image: ["doubao-seedream-5.0-pro"],
+      video: ["doubao-seedance-2.0", "doubao-seedance-2.0-fast", "doubao-seedance-2.0-mini", "doubao-seedance-2.5"],
+      tts: ["doubao-seed-tts-2.0"],
+      asr: ["doubao-seed-asr-2.0"],
     };
-    window.addEventListener("message", handler);
-    // v2 无 wasm 桥接：宿主方法经宿主桥 sidecar.* 直达插件 sidecar。
-    const bridgeMethod = method === "bootstrap" ? "sidecar.get_config"
-      : method === "save_config" ? "sidecar.set_config"
-      : `sidecar.${method}`;
-    window.parent.postMessage({ type: "plugin_call", channel, id, method: bridgeMethod, payload }, "*");
-  });
-}
 
-// ── DOM ──
+    const lifecycleController = new AbortController();
+    const { signal } = lifecycleController;
 
-const $ = (id) => document.getElementById(id);
-const apiKey = $("api-key");
-const videoTimeout = $("video-timeout");
-const watermark = $("watermark");
-const ttsSpeaker = $("tts-speaker");
-const ttsSpeakerList = $("tts-speaker-list");
-const modelInputs = {
-  image: $("image-model"),
-  video: $("video-model"),
-  tts: $("tts-model"),
-  asr: $("asr-model"),
-};
-const saveBtn = $("save-btn");
-const statusEl = $("status");
+    let disposed = false;
+    let loaded = false;
+    let loading = false;
+    let saving = false;
+    let loadGeneration = 0;
+    let hasSavedApiKey = false;
+    let statusTimer = null;
 
-function setStatus(message, type) {
-  statusEl.textContent = message;
-  statusEl.className = `status${type ? ` ${type}` : ""}`;
-}
+    // ── DOM ──
 
-function errorText(error) {
-  return (error && error.message) || String(error);
-}
-
-// ── 模型候选 ──
-
-function fillSuggestions() {
-  Object.entries(MODEL_SUGGESTIONS).forEach(([kind, models]) => {
-    $(`${kind}-model-list`).replaceChildren(...models.map((id) => {
-      const option = document.createElement("option");
-      option.value = id;
-      return option;
-    }));
-  });
-}
-
-// ── 加载 ──
-
-async function loadConfig() {
-  let config = {};
-  try {
-    const raw = await callHost("bootstrap", "{}");
-    config = raw ? JSON.parse(raw) : {};
-  } catch (error) {
-    setStatus(`加载失败：${errorText(error)}`, "error");
-  }
-  apiKey.value = config.api_key || "";
-  videoTimeout.value = String(config.video_poll_timeout_secs || DEFAULT_VIDEO_TIMEOUT);
-  watermark.checked = Boolean(config.watermark);
-  ttsSpeaker.value = config.tts_speaker || DEFAULT_TTS_SPEAKER;
-  modelInputs.image.value = config.image_model || "";
-  modelInputs.video.value = config.video_model || "";
-  modelInputs.tts.value = config.tts_model || DEFAULT_TTS_MODEL;
-  modelInputs.asr.value = config.asr_model || DEFAULT_ASR_MODEL;
-}
-
-async function loadVoices() {
-  try {
-    const raw = await callHost("list_voices", "{}");
-    const voices = (raw ? JSON.parse(raw).voices : []) || [];
-    ttsSpeakerList.replaceChildren(...voices.map((voice) => {
-      const option = document.createElement("option");
-      option.value = voice.id;
-      option.label = voice.name || voice.id;
-      return option;
-    }));
-  } catch {
-    // 音色候选仅为输入提示，加载失败不影响手填。
-  }
-}
-
-// ── 保存 ──
-
-async function saveConfig() {
-  if (!apiKey.value.trim()) {
-    setStatus("请填写 Agent Plan API Key", "error");
-    return;
-  }
-  const timeoutValue = Number.parseInt(videoTimeout.value, 10);
-  const model = (kind) => modelInputs[kind].value.trim();
-  saveBtn.disabled = true;
-  setStatus("保存中...", "");
-  try {
-    const payload = {
-      api_key: apiKey.value.trim(),
-      image_model: model("image"),
-      video_model: model("video"),
-      tts_model: model("tts") || DEFAULT_TTS_MODEL,
-      asr_model: model("asr") || DEFAULT_ASR_MODEL,
-      watermark: watermark.checked,
-      video_poll_timeout_secs: Number.isFinite(timeoutValue) ? Math.max(30, timeoutValue) : DEFAULT_VIDEO_TIMEOUT,
-      tts_speaker: ttsSpeaker.value.trim() || DEFAULT_TTS_SPEAKER,
+    const $ = (id) => document.getElementById(id);
+    const reloadBtn = $("reload-btn");
+    const reloadIcon = $("reload-icon");
+    const apiKey = $("api-key");
+    const apiKeyBadge = $("api-key-badge");
+    const apiKeyHint = $("api-key-hint");
+    const toggleApiKeyBtn = $("toggle-api-key-btn");
+    const toggleApiKeyIconShow = $("toggle-api-key-icon-show");
+    const toggleApiKeyIconHide = $("toggle-api-key-icon-hide");
+    const planOverviewLink = $("plan-overview-link");
+    const videoTimeout = $("video-timeout");
+    const watermark = $("watermark");
+    const ttsSpeaker = $("tts-speaker");
+    const ttsSpeakerList = $("tts-speaker-list");
+    const modelInputs = {
+      image: $("image-model"),
+      video: $("video-model"),
+      tts: $("tts-model"),
+      asr: $("asr-model"),
     };
-    await callHost("save_config", JSON.stringify(payload));
-    setStatus("已保存", "success");
-    setTimeout(() => setStatus("", ""), 3000);
-  } catch (error) {
-    setStatus(`保存失败：${errorText(error)}`, "error");
-  } finally {
-    saveBtn.disabled = false;
-  }
-}
+    const saveBtn = $("save-btn");
+    const statusEl = $("status");
 
-saveBtn.addEventListener("click", saveConfig);
-fillSuggestions();
-loadConfig();
-loadVoices();
+    // ── 繁星桥接 ──
+
+    function getStarsBridge() {
+      if (!window.stars || typeof window.stars.call !== "function") {
+        throw new Error("未检测到繁星（Stars）桥接环境");
+      }
+      return window.stars;
+    }
+
+    function callSidecar(operation, payload = {}) {
+      return getStarsBridge().call(`sidecar.${operation}`, payload, {
+        timeoutMs: SIDECAR_TIMEOUT_MS,
+      });
+    }
+
+    function notifyHost(type, title, message) {
+      if (disposed) return;
+      const bridge = window.stars;
+      if (!bridge || typeof bridge.execute !== "function") return;
+      const args = message ? { type, title, message } : { type, title };
+      void bridge.execute("host.notify", args).catch(() => {});
+    }
+
+    function openExternal(url) {
+      if (disposed || !url) return false;
+      const bridge = window.stars;
+      if (bridge && typeof bridge.execute === "function") {
+        void bridge.execute("host.openExternal", { url }).catch(() => {});
+        return true;
+      }
+      return false;
+    }
+
+    function errorText(error) {
+      return error instanceof Error ? error.message : String(error || "未知错误");
+    }
+
+    function clearStatusTimer() {
+      if (statusTimer !== null) {
+        window.clearTimeout(statusTimer);
+        statusTimer = null;
+      }
+    }
+
+    function setStatus(message, type = "", { autoClear = false } = {}) {
+      if (disposed) return;
+      clearStatusTimer();
+      statusEl.textContent = message;
+      statusEl.className = `status${type ? ` ${type}` : ""}`;
+      if (autoClear && message) {
+        statusTimer = window.setTimeout(() => {
+          statusTimer = null;
+          if (!disposed) {
+            statusEl.textContent = "";
+            statusEl.className = "status";
+          }
+        }, 3000);
+      }
+    }
+
+    function setApiKeyVisible(visible) {
+      apiKey.type = visible ? "text" : "password";
+      toggleApiKeyBtn.setAttribute("aria-pressed", String(visible));
+      toggleApiKeyBtn.setAttribute("aria-label", visible ? "隐藏 API Key" : "显示 API Key");
+      toggleApiKeyBtn.title = visible ? "隐藏输入的 API Key" : "显示输入的 API Key";
+      toggleApiKeyIconShow.hidden = visible;
+      toggleApiKeyIconHide.hidden = !visible;
+    }
+
+    function updateApiKeyUi() {
+      apiKeyBadge.hidden = !hasSavedApiKey;
+      if (hasSavedApiKey) {
+        apiKey.placeholder = "已保存密钥（留空保留原值，输入新值将覆盖，支持 ${ENV_VAR}）";
+        apiKeyHint.textContent =
+          "密钥已保存在本地，页面不会回显明文；留空保存将保留原密钥，支持 ${ENV_VAR} 环境变量引用。";
+      } else {
+        apiKey.placeholder = "Agent Plan 专属 API Key（其他方舟 Key 不可用）";
+        apiKeyHint.textContent = "在方舟控制台「开通管理 → Agent Plan」中获取。";
+      }
+    }
+
+    function syncActionButtons() {
+      if (disposed) return;
+      reloadBtn.disabled = loading || saving;
+      reloadIcon.classList.toggle("spinning", loading);
+      saveBtn.disabled = !loaded || loading || saving;
+      saveBtn.textContent = saving ? "保存中..." : "保存";
+    }
+
+    // ── 模型候选 ──
+
+    function fillSuggestions() {
+      Object.entries(MODEL_SUGGESTIONS).forEach(([kind, models]) => {
+        $(`${kind}-model-list`).replaceChildren(...models.map((id) => {
+          const option = document.createElement("option");
+          option.value = id;
+          return option;
+        }));
+      });
+    }
+
+    async function loadVoices(gen) {
+      try {
+        const res = await callSidecar("list_voices", {});
+        if (disposed || gen !== loadGeneration) return;
+        const voices = Array.isArray(res?.voices) ? res.voices : [];
+        ttsSpeakerList.replaceChildren(...voices.map((voice) => {
+          const option = document.createElement("option");
+          option.value = String(voice?.id || "");
+          option.label = String(voice?.name || voice?.id || "");
+          return option;
+        }));
+      } catch {
+        // 音色候选仅为输入提示，加载失败不影响手填。
+      }
+    }
+
+    // ── 加载 ──
+
+    async function loadConfig() {
+      if (disposed) return false;
+      const gen = ++loadGeneration;
+      loading = true;
+      syncActionButtons();
+      setStatus("加载配置中...", "");
+      void loadVoices(gen);
+      try {
+        const res = await callSidecar("get_config", {});
+        if (disposed || gen !== loadGeneration) return false;
+        const config = res && typeof res === "object" ? res : {};
+        hasSavedApiKey = Boolean(config.has_api_key);
+        // 绝不把历史密钥放进输入 DOM；新输入默认隐藏。
+        apiKey.value = "";
+        setApiKeyVisible(false);
+        updateApiKeyUi();
+
+        const timeoutSecs =
+          typeof config.video_poll_timeout_secs === "number" && Number.isFinite(config.video_poll_timeout_secs)
+            ? Math.max(MIN_VIDEO_TIMEOUT, Math.floor(config.video_poll_timeout_secs))
+            : DEFAULT_VIDEO_TIMEOUT;
+        videoTimeout.value = String(timeoutSecs);
+        watermark.checked = Boolean(config.watermark);
+        ttsSpeaker.value =
+          typeof config.tts_speaker === "string" && config.tts_speaker.trim()
+            ? config.tts_speaker
+            : DEFAULT_TTS_SPEAKER;
+        modelInputs.image.value = typeof config.image_model === "string" ? config.image_model : "";
+        modelInputs.video.value = typeof config.video_model === "string" ? config.video_model : "";
+        modelInputs.tts.value =
+          typeof config.tts_model === "string" && config.tts_model.trim()
+            ? config.tts_model
+            : DEFAULT_TTS_MODEL;
+        modelInputs.asr.value =
+          typeof config.asr_model === "string" && config.asr_model.trim()
+            ? config.asr_model
+            : DEFAULT_ASR_MODEL;
+
+        loaded = true;
+        setStatus("", "");
+        return true;
+      } catch (error) {
+        if (disposed || gen !== loadGeneration) return false;
+        const errMsg = errorText(error);
+        setStatus(`加载失败：${errMsg}`, "error");
+        notifyHost("error", "加载火山引擎配置失败", errMsg);
+        return false;
+      } finally {
+        if (!disposed && gen === loadGeneration) {
+          loading = false;
+          syncActionButtons();
+        }
+      }
+    }
+
+    // ── 保存 ──
+
+    function parseVideoTimeout() {
+      const raw = videoTimeout.value.trim();
+      if (!raw) return { value: DEFAULT_VIDEO_TIMEOUT, error: null };
+      if (!/^\d+$/.test(raw)) {
+        return { value: null, error: `视频等待上限需为不少于 ${MIN_VIDEO_TIMEOUT} 秒的整数` };
+      }
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < MIN_VIDEO_TIMEOUT) {
+        return { value: null, error: `视频等待上限至少为 ${MIN_VIDEO_TIMEOUT} 秒` };
+      }
+      return { value: parsed, error: null };
+    }
+
+    async function saveConfig() {
+      if (disposed || !loaded || loading || saving) return;
+
+      const typedApiKey = apiKey.value.trim();
+      if (!typedApiKey && !hasSavedApiKey) {
+        const msg = "请填写 Agent Plan API Key";
+        setStatus(`保存失败：${msg}`, "error");
+        notifyHost("error", "火山引擎配置校验失败", msg);
+        apiKey.focus();
+        return;
+      }
+
+      const timeoutParsed = parseVideoTimeout();
+      if (timeoutParsed.error) {
+        setStatus(`保存失败：${timeoutParsed.error}`, "error");
+        notifyHost("error", "火山引擎配置校验失败", timeoutParsed.error);
+        videoTimeout.focus();
+        return;
+      }
+
+      const model = (kind) => modelInputs[kind].value.trim();
+      const ttsModel = model("tts") || DEFAULT_TTS_MODEL;
+      const asrModel = model("asr") || DEFAULT_ASR_MODEL;
+      const speaker = ttsSpeaker.value.trim() || DEFAULT_TTS_SPEAKER;
+
+      saving = true;
+      syncActionButtons();
+      setStatus("保存中...", "");
+      try {
+        const payload = {
+          // 留空时由 sidecar 保留磁盘中已保存的原密钥。
+          api_key: typedApiKey,
+          image_model: model("image"),
+          video_model: model("video"),
+          tts_model: ttsModel,
+          asr_model: asrModel,
+          watermark: watermark.checked,
+          video_poll_timeout_secs: timeoutParsed.value,
+          tts_speaker: speaker,
+        };
+        await callSidecar("set_config", payload);
+        if (disposed) return;
+
+        if (typedApiKey) {
+          hasSavedApiKey = true;
+          apiKey.value = "";
+          setApiKeyVisible(false);
+          updateApiKeyUi();
+        }
+        videoTimeout.value = String(timeoutParsed.value);
+        modelInputs.tts.value = ttsModel;
+        modelInputs.asr.value = asrModel;
+        ttsSpeaker.value = speaker;
+
+        const summary = `语音合成 ${ttsModel} · 语音识别 ${asrModel}`;
+        setStatus("已保存", "success", { autoClear: true });
+        notifyHost("success", "火山引擎配置已保存", summary);
+      } catch (error) {
+        if (disposed) return;
+        const errMsg = errorText(error);
+        setStatus(`保存失败：${errMsg}`, "error");
+        notifyHost("error", "保存火山引擎配置失败", errMsg);
+      } finally {
+        if (!disposed) {
+          saving = false;
+          syncActionButtons();
+        }
+      }
+    }
+
+    // ── 事件绑定与卸载清理 ──
+
+    toggleApiKeyBtn.addEventListener(
+      "click",
+      () => setApiKeyVisible(apiKey.type === "password"),
+      { signal },
+    );
+    reloadBtn.addEventListener("click", () => void loadConfig(), { signal });
+    saveBtn.addEventListener("click", () => void saveConfig(), { signal });
+    planOverviewLink.addEventListener(
+      "click",
+      (event) => {
+        if (openExternal(planOverviewLink.href)) {
+          event.preventDefault();
+        }
+      },
+      { signal },
+    );
+
+    window.addEventListener(
+      "pagehide",
+      () => {
+        disposed = true;
+        loadGeneration += 1;
+        clearStatusTimer();
+        lifecycleController.abort();
+      },
+      { once: true },
+    );
+
+    fillSuggestions();
+    updateApiKeyUi();
+    syncActionButtons();
+    void loadConfig();
+  })();
   </script>
 </body>
 </html>

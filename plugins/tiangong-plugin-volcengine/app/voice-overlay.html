@@ -1,7 +1,8 @@
 <!doctype html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <meta name="stars-ui" content="1" data-stars-auto-size="none" />
   <title>按住说话</title>
   <style>
     /* all: initial 隔离宿主样式，但 visibility / pointer-events 必须继承宿主容器，
@@ -75,8 +76,11 @@
       <div class="vo-toast" id="vo-toast" hidden></div>
     </div>
   </div>
-  <script>
-    // 按住说话覆盖层（session.input-overlay）：录音 → 识别 → 以文本 + 录音附件发送。
+  <script>(() => {
+    'use strict';
+
+    // 按住说话覆盖层（session.input-overlay 原位繁星 Shadow 视图）：
+    // 录音 → 边录边识别 → 以文本 + 录音附件发送。
     // 宿主只负责显隐与发送；录音、识别均在本插件 sidecar 完成。
     const uiRoot = typeof pluginRoot !== 'undefined' && pluginRoot ? pluginRoot : document;
     const $ = (id) => uiRoot.getElementById(id);
@@ -84,18 +88,58 @@
     const MIC_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
       + '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" />'
       + '<line x1="12" x2="12" y1="19" y2="22" /></svg>';
-    const state = { phase: 'idle', recordId: null, startedAt: 0, timer: null, sessionId: null, liveText: '' };
 
-    if (typeof hostContext !== 'undefined' && hostContext && hostContext.session) {
-      state.sessionId = hostContext.session.id || null;
+    const lifecycleController = new AbortController();
+    const { signal } = lifecycleController;
+
+    function readSessionId(ctx) {
+      return ctx?.data?.session?.id ?? ctx?.session?.id ?? ctx?.scopeId ?? null;
     }
-    if (typeof onHostContextChange === 'function') {
-      onHostContextChange((context) => {
-        const next = (context && context.session && context.session.id) || null;
-        if (next !== state.sessionId && state.phase === 'recording') cancel();
-        state.sessionId = next;
-      });
+
+    function errorText(error) {
+      return error instanceof Error ? error.message : String(error || '未知错误');
     }
+
+    const state = {
+      phase: 'idle',
+      recordId: null,
+      startedAt: 0,
+      timer: null,
+      sessionId: readSessionId(typeof hostContext !== 'undefined' ? hostContext : null),
+      liveText: '',
+      generation: 0,
+    };
+
+    let disposed = false;
+    let talkPressed = false;
+    let toastTimer = null;
+
+    const talk = $('vo-talk');
+    const root = $('vo-root');
+    const toastNode = $('vo-toast');
+
+    function isHiddenByAncestor(node) {
+      let cur = node;
+      while (cur) {
+        if (cur instanceof Element) {
+          if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('hidden')) {
+            return true;
+          }
+          const vis = window.getComputedStyle(cur).visibility;
+          if (vis === 'hidden' || vis === 'collapse') return true;
+        }
+        if (cur.parentNode) {
+          cur = cur.parentNode;
+        } else if (typeof ShadowRoot !== 'undefined' && cur instanceof ShadowRoot) {
+          cur = cur.host;
+        } else {
+          cur = null;
+        }
+      }
+      return false;
+    }
+
+    const overlayVisible = () => Boolean(root && root.isConnected && !isHiddenByAncestor(root));
 
     async function call(method, payload) {
       const raw = await bridge.call(method, JSON.stringify(payload || {}));
@@ -106,14 +150,30 @@
       return `rec-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     }
 
+    function stopTimer() {
+      if (state.timer !== null) {
+        window.clearInterval(state.timer);
+        state.timer = null;
+      }
+    }
+
+    function clearToastTimer() {
+      if (toastTimer !== null) {
+        window.clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+    }
+
     function render() {
-      const talk = $('vo-talk');
+      if (disposed) return;
       const sub = $('vo-sub');
+      const label = $('vo-label');
+      talk.dataset.phase = state.phase;
       talk.classList.toggle('is-recording', state.phase === 'recording');
       talk.classList.toggle('is-busy', state.phase === 'transcribing' || state.phase === 'starting');
       if (state.phase === 'recording') {
-        const seconds = Math.floor((Date.now() - state.startedAt) / 1000);
-        $('vo-label').innerHTML = '';
+        const seconds = Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000));
+        label.replaceChildren();
         const dot = document.createElement('span');
         dot.className = 'vo-dot';
         if (state.liveText) {
@@ -123,97 +183,144 @@
           const text = document.createElement('bdi');
           text.textContent = state.liveText;
           live.append(text);
-          $('vo-label').append(dot, live);
+          label.append(dot, live);
           sub.textContent = `${seconds}s · 松开发送，移出取消`;
         } else {
-          $('vo-label').append(dot, `录音中 ${seconds}s`);
+          label.append(dot, `录音中 ${seconds}s`);
           sub.textContent = '松开发送，移出取消';
         }
         sub.hidden = false;
       } else if (state.phase === 'transcribing') {
-        $('vo-label').textContent = state.liveText ? state.liveText : '识别中...';
+        label.textContent = state.liveText ? state.liveText : '识别中...';
         sub.textContent = '识别中...';
         sub.hidden = !state.liveText;
       } else {
-        $('vo-label').innerHTML = MIC_ICON + '<span>按住说话 / 按空格说话</span>';
+        label.innerHTML = MIC_ICON + '<span>按住说话 / 按空格说话</span>';
         sub.hidden = true;
       }
     }
 
-    let toastTimer = null;
     function toast(message, isError) {
-      const node = $('vo-toast');
+      if (disposed) return;
       const text = document.createElement('span');
       text.className = 'vo-toast-text';
       text.textContent = message;
-      node.replaceChildren(text);
-      node.title = message;
-      node.classList.toggle('is-error', Boolean(isError));
-      node.hidden = false;
-      if (toastTimer) clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => { node.hidden = true; }, isError ? 5000 : 1500);
+      toastNode.replaceChildren(text);
+      toastNode.title = message;
+      toastNode.classList.toggle('is-error', Boolean(isError));
+      toastNode.hidden = false;
+      clearToastTimer();
+      toastTimer = window.setTimeout(() => {
+        toastTimer = null;
+        if (!disposed) toastNode.hidden = true;
+      }, isError ? 5000 : 1500);
     }
 
     async function start() {
-      if (state.phase !== 'idle') return;
+      if (disposed || state.phase !== 'idle' || !overlayVisible()) return;
+      const gen = ++state.generation;
+      const recordId = newRecordId();
       state.phase = 'starting';
-      state.recordId = newRecordId();
+      state.recordId = recordId;
       state.liveText = '';
       render();
       try {
         // 边录边识别：录音期间即上传音频，松手后只需等待最后一包的识别结果。
-        await call('sidecar.record_start', { session_id: state.recordId, transcribe: true });
-        if (state.phase !== 'starting') {
-          // 启动期间已松开/取消：立即丢弃这次录音。
-          await call('sidecar.record_cancel', { session_id: state.recordId }).catch(() => {});
+        await call('sidecar.record_start', { session_id: recordId, transcribe: true });
+        if (
+          disposed
+          || state.generation !== gen
+          || state.phase !== 'starting'
+          || state.recordId !== recordId
+          || !overlayVisible()
+        ) {
+          // 启动期间已松开、取消、切会话或被隐藏：立即丢弃本次录音，不影响新录音。
+          if (!disposed && state.generation === gen && state.recordId === recordId) {
+            state.phase = 'idle';
+            state.recordId = null;
+            state.liveText = '';
+            talkPressed = false;
+            render();
+          }
+          await call('sidecar.record_cancel', { session_id: recordId }).catch(() => {});
           return;
         }
         state.phase = 'recording';
         state.startedAt = Date.now();
-        state.timer = setInterval(render, 500);
+        stopTimer();
+        state.timer = window.setInterval(render, 500);
       } catch (error) {
+        if (disposed || state.generation !== gen) return;
         state.phase = 'idle';
-        toast(`录音启动失败：${(error && error.message) || error}`, true);
+        state.recordId = null;
+        state.liveText = '';
+        talkPressed = false;
+        toast(`录音启动失败：${errorText(error)}`, true);
       }
-      render();
+      if (!disposed && state.generation === gen) render();
     }
 
-    function stopTimer() {
-      if (state.timer) clearInterval(state.timer);
-      state.timer = null;
-    }
-
-    async function cancel(silent) {
-      if (state.phase === 'starting') { state.phase = 'idle'; render(); return; }
-      if (state.phase !== 'recording') return;
+    async function cancel(silent = false, { abortTranscribing = false } = {}) {
+      if (state.phase === 'idle') return;
+      if (state.phase === 'transcribing') {
+        if (!abortTranscribing) return;
+        state.generation += 1;
+        state.phase = 'idle';
+        state.recordId = null;
+        state.liveText = '';
+        talkPressed = false;
+        stopTimer();
+        render();
+        return;
+      }
+      const recordId = state.recordId;
+      state.generation += 1;
       stopTimer();
       state.phase = 'idle';
+      state.recordId = null;
       state.liveText = '';
+      talkPressed = false;
       render();
-      await call('sidecar.record_cancel', { session_id: state.recordId }).catch(() => {});
-      if (!silent) toast('已取消');
+      if (recordId) {
+        await call('sidecar.record_cancel', { session_id: recordId }).catch(() => {});
+      }
+      if (!silent && !disposed) toast('已取消');
     }
 
     async function finish() {
-      if (state.phase === 'starting') { state.phase = 'idle'; render(); return; }
-      if (state.phase !== 'recording') return;
-      stopTimer();
-      const elapsed = Date.now() - state.startedAt;
-      if (elapsed < MIN_DURATION_MS) {
-        state.phase = 'idle';
-        render();
-        await call('sidecar.record_cancel', { session_id: state.recordId }).catch(() => {});
-        toast('说话时间太短');
+      if (disposed) return;
+      if (state.phase === 'starting') {
+        await cancel(true);
         return;
       }
+      if (state.phase !== 'recording') return;
+      stopTimer();
+      const recordId = state.recordId;
+      const originSessionId = state.sessionId;
+      const elapsed = Date.now() - state.startedAt;
+      if (elapsed < MIN_DURATION_MS) {
+        state.generation += 1;
+        state.phase = 'idle';
+        state.recordId = null;
+        state.liveText = '';
+        render();
+        if (recordId) {
+          await call('sidecar.record_cancel', { session_id: recordId }).catch(() => {});
+        }
+        if (!disposed) toast('说话时间太短');
+        return;
+      }
+      const gen = ++state.generation;
       state.phase = 'transcribing';
       render();
       try {
-        const recorded = await call('sidecar.record_stop', { session_id: state.recordId });
+        const recorded = await call('sidecar.record_stop', { session_id: recordId });
+        if (disposed || state.generation !== gen || state.sessionId !== originSessionId) return;
         let text = recorded && typeof recorded.text === 'string' ? recorded.text : null;
         if (text === null) {
           // 旧版 sidecar 不返回实时识别结果：回退为整段识别。
           const result = await call('sidecar.transcribe', { file_path: recorded.file_path });
+          if (disposed || state.generation !== gen || state.sessionId !== originSessionId) return;
           text = (result && result.text) || '';
         }
         text = text.trim();
@@ -223,7 +330,7 @@
         }
         // 文本与录音一并发送：录音作为音频附件保留；渲染声明让消息以本插件的
         // 语音消息卡片（voice-bubble，render=replace）显示，宿主绑定调用方插件。
-        const duration = Math.round(elapsed / 1000);
+        const duration = Math.max(1, Math.round(elapsed / 1000));
         await call('session.input.sendText', {
           text,
           attachments: [{
@@ -234,104 +341,174 @@
           render: { view: 'voice-bubble', data: { duration_s: duration } },
         });
       } catch (error) {
-        toast(`语音识别失败：${(error && error.message) || error}`, true);
+        if (disposed || state.generation !== gen) return;
+        toast(`语音识别失败：${errorText(error)}`, true);
       } finally {
-        state.phase = 'idle';
-        state.liveText = '';
-        render();
+        if (!disposed && state.generation === gen) {
+          state.phase = 'idle';
+          state.recordId = null;
+          state.liveText = '';
+          render();
+        }
       }
     }
 
     // sidecar 推送的实时识别文本（累计全文），只接收当前录音会话的结果。
     function onSidecarEvent(raw) {
+      if (disposed) return;
       let event;
       try {
         const wrapped = JSON.parse(raw);
         if (!wrapped || wrapped.channel !== 'volcengine.asr_partial') return;
         event = JSON.parse(wrapped.payload);
       } catch { return; }
-      if (!event || event.session_id !== state.recordId) return;
+      if (!event || !state.recordId || event.session_id !== state.recordId) return;
       if (state.phase !== 'recording' && state.phase !== 'transcribing') return;
       state.liveText = String(event.text || '');
       render();
     }
-    const stopSidecarEvents = typeof bridge.on === 'function'
+    const stopSidecarEvents = typeof bridge?.on === 'function'
       ? bridge.on('sidecar.event', onSidecarEvent)
       : null;
 
+    const stopContext = typeof onHostContextChange === 'function'
+      ? onHostContextChange((context) => {
+          if (disposed) return;
+          const next = readSessionId(context);
+          if (next !== state.sessionId) {
+            state.sessionId = next;
+            if (state.phase !== 'idle') {
+              void cancel(true, { abortTranscribing: true });
+            }
+            return;
+          }
+          if (!overlayVisible() && (state.phase === 'recording' || state.phase === 'starting')) {
+            void cancel(true);
+          }
+        })
+      : null;
+
     async function leave() {
-      await cancel(true);
+      if (disposed) return;
+      await cancel(true, { abortTranscribing: true });
       await call('session.input.hideOverlay', { session_id: state.sessionId }).catch(() => {});
     }
 
-    const talk = $('vo-talk');
-    const root = $('vo-root');
     const focusRoot = () => { try { root.focus({ preventScroll: true }); } catch (_) { /* 忽略 */ } };
-    let talkPressed = false;
     // mousedown 阻止默认行为后按钮不会获得焦点：显式把焦点交回根节点，空格才能继续生效。
-    talk.addEventListener('mousedown', (event) => { event.preventDefault(); focusRoot(); talkPressed = true; start(); });
-    talk.addEventListener('mouseup', () => { talkPressed = false; finish(); });
-    talk.addEventListener('mouseleave', () => { if (talkPressed) { talkPressed = false; cancel(); } });
-    talk.addEventListener('contextmenu', (event) => event.preventDefault());
-    $('vo-keyboard').addEventListener('click', () => leave());
-    // 点击提示条关闭它（长错误会盖住按钮）。
-    $('vo-toast').addEventListener('mousedown', (event) => {
+    talk.addEventListener('mousedown', (event) => {
+      if (event.button !== 0) return;
       event.preventDefault();
       focusRoot();
-      $('vo-toast').hidden = true;
-    });
+      talkPressed = true;
+      void start();
+    }, { signal });
+    talk.addEventListener('mouseup', () => {
+      if (!talkPressed) return;
+      talkPressed = false;
+      void finish();
+    }, { signal });
+    talk.addEventListener('mouseleave', () => {
+      if (talkPressed) {
+        talkPressed = false;
+        void cancel();
+      }
+    }, { signal });
+    talk.addEventListener('contextmenu', (event) => event.preventDefault(), { signal });
+    $('vo-keyboard').addEventListener('click', () => void leave(), { signal });
+    // 点击提示条关闭它（长错误会盖住按钮）。
+    toastNode.addEventListener('mousedown', (event) => {
+      event.preventDefault();
+      focusRoot();
+      clearToastTimer();
+      toastNode.hidden = true;
+    }, { signal });
 
     // 空格按住说话、Esc 取消录音。监听挂在 document 上：焦点在本覆盖层内，或页面上
-    // 没有其他聚焦元素（焦点落在 body）时生效，避免焦点丢失后空格失灵，
+    // 没有其他聚焦元素（焦点落在 body 或外层覆盖层容器）时生效，避免焦点丢失后空格失灵，
     // 同时不抢占其他输入框里的空格。
-    const overlayVisible = () => root.isConnected && getComputedStyle(root).visibility === 'visible';
     const ownsKey = (event) => {
       if (!overlayVisible()) return false;
       const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
       if (path.includes(root)) return true;
       const active = document.activeElement;
-      return !active || active === document.body || active === document.documentElement;
+      if (!active || active === document.body || active === document.documentElement) return true;
+      const outerAnchor = uiRoot.host && typeof uiRoot.host.getRootNode === 'function'
+        ? (uiRoot.host.getRootNode()?.host ?? uiRoot.host)
+        : null;
+      if (outerAnchor && (active === outerAnchor || active.contains(outerAnchor))) {
+        const tag = active.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !active.isContentEditable) {
+          return true;
+        }
+      }
+      return false;
     };
+
     const onKeyDown = (event) => {
-      if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (disposed || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.code === 'Space') {
         if (!ownsKey(event)) return;
         event.preventDefault();
-        if (!event.repeat) { focusRoot(); start(); }
+        if (!event.repeat) {
+          focusRoot();
+          void start();
+        }
       } else if (event.key === 'Escape') {
         // 只取消进行中的录音；退出语音模式需点左侧键盘按钮，避免误触丢失输入模式。
         if ((state.phase === 'recording' || state.phase === 'starting') && ownsKey(event)) {
           event.preventDefault();
-          cancel();
+          void cancel();
         }
       }
     };
+
     const onKeyUp = (event) => {
-      if (event.code !== 'Space') return;
+      if (disposed || event.code !== 'Space') return;
       const active = state.phase === 'recording' || state.phase === 'starting';
       if (!active && !ownsKey(event)) return;
       event.preventDefault();
-      if (!talkPressed) finish();
+      if (!overlayVisible()) {
+        if (active) void cancel(true);
+        return;
+      }
+      if (!talkPressed) void finish();
     };
-    document.addEventListener('keydown', onKeyDown, true);
-    document.addEventListener('keyup', onKeyUp, true);
-    // 录音中失焦（切到别的窗口等）收不到 keyup：视为取消，避免麦克风常开。
-    const onBlur = () => { if (state.phase === 'recording' && !talkPressed) cancel(); };
-    window.addEventListener('blur', onBlur);
+
+    document.addEventListener('keydown', onKeyDown, { capture: true, signal });
+    document.addEventListener('keyup', onKeyUp, { capture: true, signal });
+    // 录音中失焦（切到别的窗口等）收不到 keyup/mouseup：视为取消，避免麦克风常开。
+    window.addEventListener('blur', () => {
+      if (disposed) return;
+      if (state.phase === 'recording' || state.phase === 'starting') {
+        talkPressed = false;
+        void cancel();
+      }
+    }, { signal });
 
     if (typeof registerCleanup === 'function') {
       registerCleanup(() => {
-        if (stopSidecarEvents) stopSidecarEvents();
-        document.removeEventListener('keydown', onKeyDown, true);
-        document.removeEventListener('keyup', onKeyUp, true);
-        window.removeEventListener('blur', onBlur);
+        const activeRecordId =
+          state.phase === 'recording' || state.phase === 'starting' ? state.recordId : null;
+        disposed = true;
+        state.generation += 1;
+        state.phase = 'idle';
+        state.recordId = null;
+        state.liveText = '';
+        talkPressed = false;
         stopTimer();
-        if (state.phase === 'recording' || state.phase === 'starting') {
-          call('sidecar.record_cancel', { session_id: state.recordId }).catch(() => {});
+        clearToastTimer();
+        stopSidecarEvents?.();
+        stopContext?.();
+        lifecycleController.abort();
+        if (activeRecordId) {
+          call('sidecar.record_cancel', { session_id: activeRecordId }).catch(() => {});
         }
       });
     }
+
     render();
+  })();
   </script>
 </body>
 </html>

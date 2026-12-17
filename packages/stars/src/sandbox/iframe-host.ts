@@ -33,6 +33,7 @@ export interface IframeHostOptions {
 export interface MountedSandboxHandle {
   updateContext(ctx: AnchorContext): void;
   setVisible(visible: boolean): void;
+  focus(options?: FocusOptions): boolean;
   dispose(): void;
 }
 
@@ -88,7 +89,7 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
       resolvedRemote = engine.resolveAllowedRemoteUrl(spec.url!);
     } catch (error) {
       onFault('trust-violation', error instanceof Error ? error.message : String(error));
-      return { updateContext() {}, setVisible() {}, dispose() {} };
+      return { updateContext() {}, setVisible() {}, focus() { return false; }, dispose() {} };
     }
   }
 
@@ -507,6 +508,15 @@ export function mountIframeHost(options: IframeHostOptions): MountedSandboxHandl
     setVisible(nextVisible: boolean) {
       visible = nextVisible;
       bridge.setVisible(nextVisible);
+    },
+    focus(focusOptions?: FocusOptions): boolean {
+      if (disposed || !iframe.isConnected) return false;
+      iframe.focus(focusOptions);
+      const root = iframe.getRootNode();
+      if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot) {
+        return root.activeElement === iframe;
+      }
+      return document.activeElement === iframe;
     },
     dispose() {
       if (disposed) return;

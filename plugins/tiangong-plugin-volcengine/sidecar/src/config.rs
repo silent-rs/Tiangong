@@ -35,7 +35,16 @@ fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
             .with_context(|| format!("创建配置目录失败：{}", dir.display()))?;
     }
     let content = serde_json::to_string_pretty(value).context("序列化失败")?;
-    std::fs::write(path, content).with_context(|| format!("写入文件失败：{}", path.display()))
+    let temp = path.with_extension(format!("{}.tmp", scru128::new()));
+    if let Err(error) = std::fs::write(&temp, content) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("写入临时配置文件失败：{}", temp.display()));
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("替换配置文件失败：{}", path.display()));
+    }
+    Ok(())
 }
 
 /// 读取已保存的配置；文件不存在时返回默认配置。
