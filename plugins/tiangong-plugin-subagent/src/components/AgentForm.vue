@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   BACKEND_IMPLEMENTED,
   BACKEND_LABELS,
@@ -25,11 +25,13 @@ export interface AgentFormValue {
 interface Props {
   initial?: AgentFormValue | null;
   error?: string;
+  submitting?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   initial: null,
   error: '',
+  submitting: false,
 });
 
 const emit = defineEmits<{
@@ -55,20 +57,30 @@ const sessions = ref<SessionBrief[]>([]);
 const sessionSearch = ref('');
 const sessionLoading = ref(false);
 const sessionError = ref('');
+const localError = ref('');
+let disposed = false;
 
 async function loadSessions() {
+  if (disposed) return;
   sessionLoading.value = true;
   sessionError.value = '';
   try {
-    sessions.value = await sidecarCall<SessionBrief[]>('ui_list_sessions', {});
+    const list = await sidecarCall<SessionBrief[]>('ui_list_sessions', {});
+    if (!disposed) {
+      sessions.value = Array.isArray(list) ? list : [];
+    }
   } catch (error) {
-    sessionError.value = String((error as Error).message ?? error);
+    if (!disposed) {
+      sessionError.value = String((error as Error).message ?? error);
+    }
   } finally {
-    sessionLoading.value = false;
+    if (!disposed) {
+      sessionLoading.value = false;
+    }
   }
 }
 
-// 后端切到天工会话时才拉取会话列表。
+// 后端为天工会话时（含编辑初始回填）即拉取会话列表。
 watch(
   () => form.backend,
   (backend) => {
@@ -76,6 +88,7 @@ watch(
       void loadSessions();
     }
   },
+  { immediate: true },
 );
 
 const filteredSessions = () => {
@@ -92,29 +105,70 @@ const filteredSessions = () => {
 const selectedSessionTitle = () =>
   sessions.value.find((session) => session.id === form.sessionId)?.title ?? '';
 
-function submit() {
-  emit('submit', { ...form });
+function handleCancel() {
+  if (props.submitting) return;
+  emit('cancel');
 }
+
+function submit() {
+  if (props.submitting) return;
+  localError.value = '';
+  const name = form.name.trim();
+  if (!name) {
+    localError.value = '请填写 Subagent 名称';
+    return;
+  }
+  if (form.backend === 'cli' && !form.command.trim()) {
+    localError.value = 'CLI 后端必须填写启动命令';
+    return;
+  }
+  if (form.backend === 'tiangong_session' && !form.sessionId) {
+    localError.value = '请选择关联的天工会话';
+    return;
+  }
+  emit('submit', {
+    ...form,
+    name,
+    description: form.description.trim(),
+    command: form.command.trim(),
+  });
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && !props.submitting) {
+    event.preventDefault();
+    emit('cancel');
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown);
+});
+
+onUnmounted(() => {
+  disposed = true;
+  window.removeEventListener('keydown', onKeydown);
+});
 </script>
 
 <template>
-  <div class="form-overlay" @click.self="emit('cancel')">
+  <div class="form-overlay" role="dialog" aria-modal="true" @click.self="handleCancel">
     <form class="form-panel" @submit.prevent="submit">
       <h2>{{ editing ? '编辑 Subagent' : '新建 Subagent' }}</h2>
 
       <label class="field">
         <span>名称 *</span>
-        <input v-model="form.name" type="text" required placeholder="例如：代码审查员" />
+        <input v-model="form.name" type="text" required :disabled="submitting" placeholder="例如：代码审查员" />
       </label>
 
       <label class="field">
         <span>描述</span>
-        <input v-model="form.description" type="text" placeholder="职责一句话说明" />
+        <input v-model="form.description" type="text" :disabled="submitting" placeholder="职责一句话说明" />
       </label>
 
       <label class="field">
         <span>运行后端</span>
-        <select v-model="form.backend" :disabled="editing">
+        <select v-model="form.backend" :disabled="editing || submitting">
           <option v-for="(label, key) in BACKEND_LABELS" :key="key" :value="key">
             {{ label }}{{ BACKEND_IMPLEMENTED[key as BackendKind] ? '' : '（后续阶段）' }}
           </option>
@@ -127,6 +181,7 @@ function submit() {
           v-model="form.command"
           type="text"
           required
+          :disabled="submitting"
           placeholder="sh /path/to/agent.sh（stdin/stdout 走 JSONL 协议）"
         />
         <small>子进程从 stdin 逐行读取 JSON 指令（含长期指令与记忆摘要），向 stdout 逐行输出 message / blocked / completed / failed 事件。</small>
@@ -137,15 +192,15 @@ function submit() {
         <div v-if="form.sessionId" class="selected-session">
           <strong>{{ selectedSessionTitle() || form.sessionId }}</strong>
           <small>{{ form.sessionId }}</small>
-          <button class="btn btn-ghost" type="button" @click="form.sessionId = null">重选</button>
+          <button class="btn btn-ghost" type="button" :disabled="submitting" @click="form.sessionId = null">重选</button>
         </div>
         <template v-else>
           <input
             v-model="sessionSearch"
             class="session-search"
             type="text"
+            :disabled="submitting"
             placeholder="按标题或 ID 搜索会话…"
-            @input="() => {}"
           />
           <p v-if="sessionLoading" class="session-hint">加载会话列表…</p>
           <p v-else-if="sessionError" class="session-hint error">{{ sessionError }}</p>
@@ -155,6 +210,7 @@ function submit() {
               :key="session.id"
               class="session-item"
               type="button"
+              :disabled="submitting"
               @click="form.sessionId = session.id"
             >
               <span class="session-title">{{ session.title }}</span>
@@ -168,7 +224,7 @@ function submit() {
 
       <label class="field">
         <span>Workspace 策略</span>
-        <select v-model="form.workspacePolicy">
+        <select v-model="form.workspacePolicy" :disabled="submitting">
           <option v-for="(label, key) in WORKSPACE_POLICY_LABELS" :key="key" :value="key">
             {{ label }}
           </option>
@@ -177,7 +233,7 @@ function submit() {
       </label>
 
       <label v-if="editing" class="field field-inline">
-        <input v-model="form.enabled" type="checkbox" />
+        <input v-model="form.enabled" type="checkbox" :disabled="submitting" />
         <span>启用该 Subagent</span>
       </label>
 
@@ -187,16 +243,19 @@ function submit() {
           v-model="form.instructions"
           class="instructions-input"
           rows="12"
+          :disabled="submitting"
           placeholder="该成员的职责与工作要求（跨会话保留；每次派活与协作时自动注入）"
         />
         <small>支持多段长文；可拖拽右下角继续调整高度。</small>
       </label>
 
-      <p v-if="error" class="form-error">{{ error }}</p>
+      <p v-if="localError || error" class="form-error" role="alert">{{ localError || error }}</p>
 
       <div class="form-actions">
-        <button class="btn" type="button" @click="emit('cancel')">取消</button>
-        <button class="btn btn-primary" type="submit">保存</button>
+        <button class="btn" type="button" :disabled="submitting" @click="handleCancel">取消</button>
+        <button class="btn btn-primary" type="submit" :disabled="submitting">
+          {{ submitting ? '保存中…' : '保存' }}
+        </button>
       </div>
     </form>
   </div>
@@ -329,7 +388,7 @@ function submit() {
   cursor: pointer;
 }
 
-.session-item:hover {
+.session-item:hover:not(:disabled) {
   border-color: var(--ui-primary);
 }
 
@@ -375,6 +434,11 @@ function submit() {
   color: var(--ui-foreground);
   font-size: 12px;
   cursor: pointer;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .btn-primary {

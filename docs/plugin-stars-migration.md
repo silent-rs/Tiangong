@@ -38,8 +38,8 @@
 
 - [x] `workspace-files` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">`（无外部目标，仍渲染在拓展区标签内），上下文改为经 `data.session` / `data.app` 读取并兼容旧容器顶层字段；切工作区时清空文件树、展开集合与预览，只按新根目录重新加载，切会话不串目录。
 - [x] `plugin-creator` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">` 并关闭 `modulePreload`（确保 Shadow 经典脚本无 `import.meta`），仍渲染在拓展区单实例标签与后台工具执行壳中；新增 `src/host-context.ts` 归一化繁星 `data.session` / `data.app` 上下文（隐藏态不冗余拉取项目列表、切回可见或切换会话再刷新）与 `src/invocation-guard.ts` 同窗单次受理/闭合守卫（按会话隔离、前后台重放去重、`tool.closed` 抑制迟到结算）；补齐构建中锁定与失败日志尾部展示、页面直查 `dev:<id>` 构建日志及 `host.notify` 提醒，卸载同步退订全部事件通道。
-- [ ] `subagent` · `extension.tab` — 核对智能体列表和选中项。
-- [ ] `subagent` · `session.message-item` — 消息与对应智能体匹配。
+- [x] `subagent` · `extension.tab` — 入口声明原位 `<meta name="stars-ui" content="1">` 并关闭 `modulePreload`（确保 Shadow 经典脚本无 `import.meta`）；新增 `src/host-context.ts` 归一化繁星 `data.session` / `data.app` 与旧容器上下文（隐藏态不冗余拉取快照，切回可见或切换会话/工作区时刷新）；移除阻塞式 `window.confirm` 改用页内确认框并补齐表单提交锁、代际防乱序、选中展开项保持/失效清理、消息发送失败保留草稿、`host.notify` 提醒及卸载同步退订 `sidecar.event` 与上下文监听。
+- [x] `subagent` · `session.message-item` — 接入繁星原位 Shadow 视图，适配 `context.data.message` 上下文读取与 `registerCleanup` 退订清理，写入 `agent_id` / `agent_name` / `kind` / `run_tag` 匹配对应智能体，补齐段落折叠事件委托、复制反馈态与附件链接协议安全过滤，验证多智能体消息卡片与双会话切换无串话。
 - [ ] `browser` · `extension.tab` — 重挂后浏览实例仍可用，关闭一个标签不影响其他实例。
 - [ ] `terminal` · `extension.tab` — 重挂不断开 PTY，关闭实例后释放对应资源。
 

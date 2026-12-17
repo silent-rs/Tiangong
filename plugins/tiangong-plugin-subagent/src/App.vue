@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import type { HostContext } from '@tiangong/plugin-sdk';
+import { getShadowHostRuntime } from '@tiangong/plugin-sdk';
 import {
   BACKEND_IMPLEMENTED,
   BACKEND_LABELS,
@@ -12,12 +12,19 @@ import {
   type MemoryFileEntry,
   type StateSnapshot,
 } from './types';
-import { sidecarCall, subscribeSubagentEvents } from './api';
+import { notifyHost, sidecarCall, subscribeSubagentEvents } from './api';
+import {
+  readHostContext,
+  shouldRefreshOnContextChange,
+  type SubagentHostContext,
+} from './host-context';
 import AgentForm, { type AgentFormValue } from './components/AgentForm.vue';
 
 interface Props {
-  initialHostContext?: HostContext;
-  subscribeHostContext?: (handler: (context: HostContext) => void) => () => void;
+  /** 繁星 Shadow 注入的 AnchorContext 或旧容器的 tiangong_host_context。 */
+  initialHostContext?: unknown;
+  /** 宿主上下文变化订阅；返回取消函数。 */
+  subscribeHostContext?: (handler: (context: unknown) => void) => () => void;
   shadowContainer?: boolean;
 }
 
@@ -29,6 +36,14 @@ const props = withDefaults(defineProps<Props>(), {
 
 type FilterKind = 'all' | 'session' | 'running' | 'waiting' | 'stopped';
 
+interface ConfirmDialogState {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  error: string;
+  onConfirm: () => Promise<void>;
+}
+
 const FILTERS: Array<{ key: FilterKind; label: string }> = [
   { key: 'all', label: '全部' },
   { key: 'session', label: '当前会话' },
@@ -37,32 +52,38 @@ const FILTERS: Array<{ key: FilterKind; label: string }> = [
   { key: 'stopped', label: '已停用' },
 ];
 
+const initialRawContext = props.initialHostContext ?? getShadowHostRuntime()?.context;
+const hostContext = ref<SubagentHostContext>(readHostContext(initialRawContext));
 const snapshot = ref<StateSnapshot | null>(null);
 const loaded = ref(false);
 const filter = ref<FilterKind>('all');
-const sessionContext = ref<{ id: string; workspace: string } | null>(null);
 const connectionError = ref('');
 const busyAgentId = ref<string | null>(null);
 const messageDraft = ref<Record<string, string>>({});
 const expandedAgentId = ref<string | null>(null);
 const formVisible = ref(false);
+const formSubmitting = ref(false);
 const formInitial = ref<AgentFormValue | null>(null);
 const formError = ref('');
+const pendingConfirm = ref<ConfirmDialogState | null>(null);
+const confirmBusy = ref(false);
 
 let stopEvents: (() => void) | null = null;
 let stopHostContext: (() => void) | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let mcpCopyTimer: ReturnType<typeof setTimeout> | null = null;
+let contextReady = false;
+let refreshPending = false;
+let refreshGeneration = 0;
 let disposed = false;
 
-const sessionId = computed(() => sessionContext.value?.id ?? '');
-const workspace = computed(() => sessionContext.value?.workspace ?? '');
+const memoryGenerations = new Map<string, number>();
+const wsStateGenerations = new Map<string, number>();
 
-function applyContext(context?: HostContext) {
-  const session = context?.session;
-  sessionContext.value = session?.id
-    ? { id: session.id, workspace: session.workspace ?? '' }
-    : null;
-}
+const sessionId = computed(() => hostContext.value.sessionId);
+const workspace = computed(() => hostContext.value.workspace);
+const hasSessionContext = computed(() => Boolean(hostContext.value.sessionId));
 
 const filteredAgents = computed<AgentSummary[]>(() => {
   const agents = snapshot.value?.agents ?? [];
@@ -184,10 +205,15 @@ const mcpConfigSnippet = JSON.stringify(
 async function copyMcpConfig() {
   try {
     await navigator.clipboard.writeText(mcpConfigSnippet);
+    if (disposed) return;
     mcpCopied.value = true;
-    setTimeout(() => (mcpCopied.value = false), 1500);
+    if (mcpCopyTimer) clearTimeout(mcpCopyTimer);
+    mcpCopyTimer = setTimeout(() => {
+      mcpCopyTimer = null;
+      if (!disposed) mcpCopied.value = false;
+    }, 1500);
   } catch {
-    mcpCopied.value = false;
+    if (!disposed) mcpCopied.value = false;
   }
 }
 
@@ -200,103 +226,179 @@ const COLLAB_EVENT_LABELS: Record<string, string> = {
   user_message: '追加消息',
 };
 
-async function refresh() {
+function reconcileExpandedAgent(agents: AgentSummary[]) {
+  const selectedId = expandedAgentId.value;
+  if (!selectedId) return;
+  if (!agents.some((agent) => agent.config.id === selectedId)) {
+    expandedAgentId.value = null;
+  }
+}
+
+async function refresh(options: { force?: boolean } = {}) {
+  if (disposed) return;
+  if (!options.force && !hostContext.value.visible) {
+    refreshPending = true;
+    return;
+  }
+  refreshPending = false;
+  const gen = ++refreshGeneration;
   try {
-    console.log('[subagent] refresh: sessionId =', JSON.stringify(sessionId.value));
     const body = await sidecarCall<StateSnapshot>('ui_state_snapshot', {
       session_id: sessionId.value,
     });
-    console.log('[subagent] refresh: agents =', body?.agents?.length);
-    if (!disposed) {
-      snapshot.value = body;
-      connectionError.value = '';
-      loaded.value = true;
-    }
+    if (disposed || gen !== refreshGeneration) return;
+    snapshot.value = body;
+    reconcileExpandedAgent(body?.agents ?? []);
+    connectionError.value = '';
+    loaded.value = true;
   } catch (error) {
-    console.error('[subagent] refresh error:', error);
-    if (!disposed) {
-      connectionError.value = String((error as Error).message ?? error);
-      loaded.value = true;
-    }
+    if (disposed || gen !== refreshGeneration) return;
+    connectionError.value = String((error as Error).message ?? error);
+    loaded.value = true;
   }
 }
 
 function scheduleRefresh() {
-  if (refreshTimer || disposed) return;
+  if (disposed) return;
+  if (!hostContext.value.visible) {
+    refreshPending = true;
+    return;
+  }
+  if (refreshTimer) return;
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
     void refresh();
   }, 300);
 }
 
-async function withBusy(agentId: string, action: () => Promise<unknown>) {
+function applyContext(raw: unknown) {
+  if (disposed) return;
+  const previous = hostContext.value;
+  const next = readHostContext(raw);
+  hostContext.value = next;
+  if (!contextReady) return;
+  const sessionChanged = previous.sessionId !== next.sessionId;
+  if (sessionChanged) {
+    memoryError.value = '';
+    memoryNotice.value = '';
+  }
+  if (shouldRefreshOnContextChange(previous, next) || (next.visible && refreshPending)) {
+    void refresh();
+    if (next.visible && expandedAgentId.value && (sessionChanged || previous.workspace !== next.workspace)) {
+      void loadWorkspaceStates(expandedAgentId.value);
+    }
+  }
+}
+
+async function withBusy(
+  agentId: string,
+  action: () => Promise<unknown>,
+  notice?: { title: string; message?: string },
+): Promise<boolean> {
+  if (disposed || busyAgentId.value === agentId) return false;
   busyAgentId.value = agentId;
   try {
     await action();
-    await refresh();
+    if (disposed) return false;
+    connectionError.value = '';
+    if (notice) void notifyHost('success', notice.title, notice.message);
+    await refresh({ force: true });
+    return true;
   } catch (error) {
-    connectionError.value = String((error as Error).message ?? error);
+    if (disposed) return false;
+    const msg = String((error as Error).message ?? error);
+    connectionError.value = msg;
+    void notifyHost('error', '操作失败', msg);
+    return false;
   } finally {
-    busyAgentId.value = null;
+    if (!disposed && busyAgentId.value === agentId) {
+      busyAgentId.value = null;
+    }
   }
 }
 
 function activate(agent: AgentSummary) {
-  if (!sessionContext.value) {
+  if (!hasSessionContext.value) {
     connectionError.value = '缺少当前会话上下文，无法激活';
     return;
   }
-  void withBusy(agent.config.id, () => sidecarCall('ui_activate', {
-    agent_id: agent.config.id,
-    session_id: sessionId.value,
-    workspace: workspace.value,
-  }));
+  void withBusy(
+    agent.config.id,
+    () => sidecarCall('ui_activate', {
+      agent_id: agent.config.id,
+      session_id: sessionId.value,
+      workspace: workspace.value,
+    }),
+    { title: `已激活「${agent.config.name}」` },
+  );
 }
 
 function deactivate(agent: AgentSummary) {
-  void withBusy(agent.config.id, () => sidecarCall('ui_deactivate', {
-    agent_id: agent.config.id,
-    session_id: sessionId.value,
-  }));
+  void withBusy(
+    agent.config.id,
+    () => sidecarCall('ui_deactivate', {
+      agent_id: agent.config.id,
+      session_id: sessionId.value,
+    }),
+    { title: `已停用「${agent.config.name}」` },
+  );
 }
 
-function sendMessage(agent: AgentSummary) {
+async function sendMessage(agent: AgentSummary) {
   const content = (messageDraft.value[agent.config.id] ?? '').trim();
-  if (!content || !sessionContext.value) return;
-  messageDraft.value[agent.config.id] = '';
-  void withBusy(agent.config.id, () => sidecarCall('ui_send_message', {
-    agent_id: agent.config.id,
-    session_id: sessionId.value,
-    workspace: workspace.value,
-    content,
-  }));
+  if (!content || !hasSessionContext.value) return;
+  const ok = await withBusy(
+    agent.config.id,
+    () => sidecarCall('ui_send_message', {
+      agent_id: agent.config.id,
+      session_id: sessionId.value,
+      workspace: workspace.value,
+      content,
+    }),
+    { title: `已向「${agent.config.name}」发送消息` },
+  );
+  if (ok && !disposed) {
+    messageDraft.value[agent.config.id] = '';
+  }
 }
 
 function submitTask(agent: AgentSummary) {
-  if (!sessionContext.value) {
+  if (!hasSessionContext.value) {
     connectionError.value = '缺少当前会话上下文，无法提交任务';
     return;
   }
-  void withBusy(agent.config.id, () => sidecarCall('ui_submit_task', {
-    agent_id: agent.config.id,
-    session_id: sessionId.value,
-    workspace: workspace.value,
-    goal: `管理页触发：请执行 ${agent.config.name} 的职责`,
-  }));
+  void withBusy(
+    agent.config.id,
+    () => sidecarCall('ui_submit_task', {
+      agent_id: agent.config.id,
+      session_id: sessionId.value,
+      workspace: workspace.value,
+      goal: `管理页触发：请执行 ${agent.config.name} 的职责`,
+    }),
+    { title: `已向「${agent.config.name}」提交任务` },
+  );
 }
 
 function interruptRun(agent: AgentSummary) {
   if (!agent.active_run_id) return;
-  void withBusy(agent.config.id, () => sidecarCall('ui_interrupt_run', {
-    run_id: agent.active_run_id,
-  }));
+  void withBusy(
+    agent.config.id,
+    () => sidecarCall('ui_interrupt_run', {
+      run_id: agent.active_run_id,
+    }),
+    { title: `已发送中断指令给「${agent.config.name}」` },
+  );
 }
 
 function cancelRun(agent: AgentSummary) {
   if (!agent.active_run_id) return;
-  void withBusy(agent.config.id, () => sidecarCall('ui_cancel_run', {
-    run_id: agent.active_run_id,
-  }));
+  void withBusy(
+    agent.config.id,
+    () => sidecarCall('ui_cancel_run', {
+      run_id: agent.active_run_id,
+    }),
+    { title: `已取消「${agent.config.name}」运行` },
+  );
 }
 
 function openCreate() {
@@ -321,7 +423,16 @@ function openEdit(agent: AgentSummary) {
   formVisible.value = true;
 }
 
+function closeForm() {
+  if (formSubmitting.value) return;
+  formVisible.value = false;
+  formError.value = '';
+}
+
 async function submitForm(value: AgentFormValue) {
+  if (disposed || formSubmitting.value) return;
+  formSubmitting.value = true;
+  formError.value = '';
   try {
     if (value.agentId) {
       await sidecarCall('ui_agent_update', {
@@ -346,27 +457,79 @@ async function submitForm(value: AgentFormValue) {
         instructions: value.instructions,
       });
     }
+    if (disposed) return;
     formVisible.value = false;
-    await refresh();
+    void notifyHost('success', value.agentId ? `已更新「${value.name}」` : `已新建「${value.name}」`);
+    await refresh({ force: true });
   } catch (error) {
-    formError.value = String((error as Error).message ?? error);
+    if (disposed) return;
+    const msg = String((error as Error).message ?? error);
+    formError.value = msg;
+    void notifyHost('error', `保存「${value.name}」失败`, msg);
+  } finally {
+    if (!disposed) {
+      formSubmitting.value = false;
+    }
   }
 }
 
-async function removeAgent(agent: AgentSummary) {
-  const label = agent.config.name;
-  if (!window.confirm(`确定删除 Subagent「${label}」？身份、指令与产物目录将一并删除（任务与运行历史保留）。`)) {
-    return;
+function openConfirm(dialog: Omit<ConfirmDialogState, 'error'>) {
+  if (disposed || confirmBusy.value) return;
+  pendingConfirm.value = { ...dialog, error: '' };
+}
+
+function closeConfirm() {
+  if (confirmBusy.value) return;
+  pendingConfirm.value = null;
+}
+
+async function executeConfirm() {
+  const current = pendingConfirm.value;
+  if (!current || confirmBusy.value || disposed) return;
+  confirmBusy.value = true;
+  current.error = '';
+  try {
+    await current.onConfirm();
+    if (!disposed) {
+      pendingConfirm.value = null;
+    }
+  } catch (error) {
+    if (!disposed && pendingConfirm.value === current) {
+      const msg = String((error as Error).message ?? error);
+      current.error = msg;
+      void notifyHost('error', `${current.title}失败`, msg);
+    }
+  } finally {
+    if (!disposed) {
+      confirmBusy.value = false;
+    }
   }
-  void withBusy(agent.config.id, () => sidecarCall('ui_agent_delete', {
-    agent_id: agent.config.id,
-  }));
+}
+
+function removeAgent(agent: AgentSummary) {
+  const label = agent.config.name;
+  openConfirm({
+    title: '删除 Subagent',
+    message: `确定删除 Subagent「${label}」？身份、指令与产物目录将一并删除（任务与运行历史保留）。`,
+    confirmLabel: '删除',
+    onConfirm: async () => {
+      await sidecarCall('ui_agent_delete', { agent_id: agent.config.id });
+      if (disposed) return;
+      if (expandedAgentId.value === agent.config.id) {
+        expandedAgentId.value = null;
+      }
+      void notifyHost('success', `已删除 Subagent「${label}」`);
+      await refresh({ force: true });
+    },
+  });
 }
 
 function toggleExpand(agentId: string) {
   const expanding = expandedAgentId.value !== agentId;
   expandedAgentId.value = expanding ? agentId : null;
   if (expanding) {
+    memoryError.value = '';
+    memoryNotice.value = '';
     void loadMemory(agentId);
     void loadWorkspaceStates(agentId);
   }
@@ -390,86 +553,115 @@ interface WorkspaceState {
 const workspaceStates = ref<Record<string, WorkspaceState[]>>({});
 
 async function loadWorkspaceStates(agentId: string) {
+  if (disposed) return;
+  const gen = (wsStateGenerations.get(agentId) ?? 0) + 1;
+  wsStateGenerations.set(agentId, gen);
   try {
     const body = await sidecarCall<{ workspaces: WorkspaceState[] }>('ui_list_workspace_states', {
       agent_id: agentId,
     });
+    if (disposed || wsStateGenerations.get(agentId) !== gen) return;
     workspaceStates.value = { ...workspaceStates.value, [agentId]: body.workspaces ?? [] };
   } catch {
+    if (disposed || wsStateGenerations.get(agentId) !== gen) return;
     workspaceStates.value = { ...workspaceStates.value, [agentId]: [] };
   }
 }
 
 async function loadMemory(agentId: string) {
+  if (disposed) return;
+  const gen = (memoryGenerations.get(agentId) ?? 0) + 1;
+  memoryGenerations.set(agentId, gen);
   try {
     const body = await sidecarCall<{ files: MemoryFileEntry[] }>('ui_list_memory', {
       agent_id: agentId,
     });
+    if (disposed || memoryGenerations.get(agentId) !== gen) return;
     memoryFiles.value = { ...memoryFiles.value, [agentId]: body.files ?? [] };
   } catch (error) {
+    if (disposed || memoryGenerations.get(agentId) !== gen) return;
     memoryError.value = String((error as Error).message ?? error);
   }
 }
 
 async function openMemory(agentId: string, name: string) {
+  if (disposed) return;
   try {
     const body = await sidecarCall<{ name: string; content: string }>('ui_read_memory', {
       agent_id: agentId,
       name,
     });
+    if (disposed) return;
+    memoryError.value = '';
     memoryDrafts.value = {
       ...memoryDrafts.value,
       [agentId]: { name, content: body.content, original: body.content },
     };
   } catch (error) {
-    memoryError.value = String((error as Error).message ?? error);
+    if (!disposed) {
+      memoryError.value = String((error as Error).message ?? error);
+    }
   }
 }
 
 async function saveMemory(agentId: string) {
   const draft = memoryDrafts.value[agentId];
-  if (!draft) return;
-  void withBusy(agentId, async () => {
-    await sidecarCall('ui_write_memory', {
-      agent_id: agentId,
-      name: draft.name,
-      content: draft.content,
-    });
-    memoryDrafts.value = { ...memoryDrafts.value, [agentId]: { ...draft, original: draft.content } };
-    await loadMemory(agentId);
-  });
+  if (!draft || !draft.name.trim()) return;
+  const fileName = draft.name.trim();
+  await withBusy(
+    agentId,
+    async () => {
+      await sidecarCall('ui_write_memory', {
+        agent_id: agentId,
+        name: fileName,
+        content: draft.content,
+      });
+      if (disposed) return;
+      memoryDrafts.value = { ...memoryDrafts.value, [agentId]: { ...draft, name: fileName, original: draft.content } };
+      await loadMemory(agentId);
+    },
+    { title: `已保存记忆文件「${fileName}」` },
+  );
 }
 
-async function deleteMemory(agentId: string, name: string) {
-  if (!window.confirm(`确定删除记忆文件「${name}」？`)) return;
-  void withBusy(agentId, async () => {
-    await sidecarCall('ui_delete_memory', { agent_id: agentId, name });
-    if (memoryDrafts.value[agentId]?.name === name) {
-      const next = { ...memoryDrafts.value };
-      delete next[agentId];
-      memoryDrafts.value = next;
-    }
-    await loadMemory(agentId);
+function deleteMemory(agentId: string, name: string) {
+  openConfirm({
+    title: '删除记忆文件',
+    message: `确定删除记忆文件「${name}」？删除后无法恢复。`,
+    confirmLabel: '删除',
+    onConfirm: async () => {
+      await sidecarCall('ui_delete_memory', { agent_id: agentId, name });
+      if (disposed) return;
+      if (memoryDrafts.value[agentId]?.name === name) {
+        const next = { ...memoryDrafts.value };
+        delete next[agentId];
+        memoryDrafts.value = next;
+      }
+      void notifyHost('success', `已删除记忆文件「${name}」`);
+      await loadMemory(agentId);
+    },
   });
 }
 
 async function compileMemory(agent: AgentSummary) {
-  if (!sessionContext.value) {
+  if (!hasSessionContext.value) {
     memoryError.value = '缺少当前会话上下文，无法发送整理请求';
     return;
   }
-  void withBusy(agent.config.id, async () => {
-    await sidecarCall<{ sent: boolean }>('ui_compile_memory', {
-      agent_id: agent.config.id,
-      session_id: sessionId.value,
-      workspace: workspace.value,
-    });
-    memoryError.value = '';
-    memoryNotice.value = '';
-    // 整理请求已发送：由成员整理保存并经回报消息反馈结果，
-    // 这里不再直接生成记忆文件。
-    memoryNotice.value = `整理请求已发送给「${agent.config.name}」，结果将由成员回报。`;
-  });
+  await withBusy(
+    agent.config.id,
+    async () => {
+      await sidecarCall<{ sent: boolean }>('ui_compile_memory', {
+        agent_id: agent.config.id,
+        session_id: sessionId.value,
+        workspace: workspace.value,
+      });
+      if (disposed) return;
+      memoryError.value = '';
+      memoryNotice.value = `整理请求已发送给「${agent.config.name}」，结果将由成员回报。`;
+    },
+    { title: `已向「${agent.config.name}」发送记忆整理请求` },
+  );
 }
 
 function newMemory(agentId: string) {
@@ -491,28 +683,53 @@ function closeMemory(agentId: string) {
 }
 
 function sessionShort(agent: AgentSummary): string {
-  const sessionId = agent.workspace_session_id ?? '';
-  return sessionId ? `…${sessionId.slice(-8)}` : '';
+  const sid = agent.workspace_session_id ?? '';
+  return sid ? `…${sid.slice(-8)}` : '';
+}
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && pendingConfirm.value && !confirmBusy.value) {
+    event.preventDefault();
+    closeConfirm();
+  }
 }
 
 onMounted(async () => {
-  console.log('[subagent] mounted: initialHostContext =', JSON.stringify(props.initialHostContext?.session));
-  applyContext(props.initialHostContext);
-  if (props.subscribeHostContext) {
-    stopHostContext = props.subscribeHostContext((context) => {
+  window.addEventListener('keydown', onWindowKeydown);
+  const subscribe = props.subscribeHostContext ?? getShadowHostRuntime()?.onContextChange;
+  if (subscribe) {
+    stopHostContext = subscribe((context) => {
       applyContext(context);
-      void refresh();
     });
   }
-  await refresh();
-  // 新对话的宿主上下文可能晚于页面挂载到达——若首次刷新失败（桥接
-  // 未就绪），等上下文推送后再试一次。
-  if (connectionError.value && props.subscribeHostContext) {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    if (!disposed) await refresh();
+  contextReady = true;
+
+  if (hostContext.value.visible) {
+    await refresh();
+    // 新对话的宿主上下文可能晚于页面挂载到达——若首次刷新失败（桥接未就绪），稍后重试一次。
+    if (!disposed && connectionError.value && subscribe) {
+      await new Promise<void>((resolve) => {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          resolve();
+        }, 500);
+      });
+      if (!disposed && hostContext.value.visible) {
+        await refresh();
+      }
+    }
+  } else {
+    refreshPending = true;
   }
+
+  if (disposed) return;
   try {
-    stopEvents = await subscribeSubagentEvents(() => scheduleRefresh());
+    const stop = await subscribeSubagentEvents(() => scheduleRefresh());
+    if (disposed) {
+      stop();
+    } else {
+      stopEvents = stop;
+    }
   } catch {
     // 通知不可用时页面仍可手动刷新
   }
@@ -520,19 +737,33 @@ onMounted(async () => {
 
 onUnmounted(() => {
   disposed = true;
-  if (refreshTimer) clearTimeout(refreshTimer);
+  window.removeEventListener('keydown', onWindowKeydown);
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (mcpCopyTimer) {
+    clearTimeout(mcpCopyTimer);
+    mcpCopyTimer = null;
+  }
   stopEvents?.();
+  stopEvents = null;
   stopHostContext?.();
+  stopHostContext = null;
 });
 </script>
 
 <template>
-  <div class="subagent-app">
+  <div class="subagent-app" :data-session-id="sessionId" :data-instance-id="hostContext.instanceId">
     <header class="header">
       <div class="header-title">
         <h1>Subagent 管理</h1>
         <p class="session-line">
-          <template v-if="sessionContext">
+          <template v-if="hasSessionContext">
             当前会话 {{ sessionId.slice(0, 8) }}… · {{ workspace || '未指定 Workspace' }}
           </template>
           <template v-else>等待会话上下文…</template>
@@ -541,7 +772,7 @@ onUnmounted(() => {
       <button class="btn btn-primary" type="button" @click="openCreate">新建 Subagent</button>
     </header>
 
-    <p v-if="connectionError" class="error-line">{{ connectionError }}</p>
+    <p v-if="connectionError" class="error-line" role="alert">{{ connectionError }}</p>
 
     <nav class="filters">
       <button
@@ -550,6 +781,7 @@ onUnmounted(() => {
         type="button"
         class="filter-chip"
         :class="{ active: filter === item.key }"
+        :data-filter="item.key"
         @click="filter = item.key"
       >
         {{ item.label }}
@@ -569,7 +801,9 @@ onUnmounted(() => {
         v-for="agent in filteredAgents"
         :key="agent.config.id"
         class="agent-card"
-        :class="{ disabled: !agent.config.enabled }"
+        :class="{ disabled: !agent.config.enabled, selected: expandedAgentId === agent.config.id }"
+        :data-agent-id="agent.config.id"
+        :data-expanded="String(expandedAgentId === agent.config.id)"
       >
         <div class="card-head" @click="toggleExpand(agent.config.id)">
           <div class="identity">
@@ -657,13 +891,11 @@ onUnmounted(() => {
           >
             取消
           </button>
-          <button class="btn btn-ghost" type="button" @click="openEdit(agent)">编辑</button>
-          <button class="btn btn-ghost btn-danger-ghost" type="button" @click="removeAgent(agent)">删除</button>
+          <button class="btn btn-ghost" type="button" :disabled="busyAgentId === agent.config.id" @click="openEdit(agent)">编辑</button>
+          <button class="btn btn-ghost btn-danger-ghost" type="button" :disabled="busyAgentId === agent.config.id" @click="removeAgent(agent)">删除</button>
         </div>
 
-        <div
-          class="message-row"
-        >
+        <div class="message-row">
           <input
             v-model="messageDraft[agent.config.id]"
             class="message-input"
@@ -786,7 +1018,7 @@ onUnmounted(() => {
                 <button
                   class="btn"
                   type="button"
-                  :disabled="!memoryDrafts[agent.config.id]!.name.trim()"
+                  :disabled="busyAgentId === agent.config.id || !memoryDrafts[agent.config.id]!.name.trim()"
                   @click="saveMemory(agent.config.id)"
                 >
                   保存
@@ -835,9 +1067,31 @@ onUnmounted(() => {
       v-if="formVisible"
       :initial="formInitial"
       :error="formError"
+      :submitting="formSubmitting"
       @submit="submitForm"
-      @cancel="formVisible = false"
+      @cancel="closeForm"
     />
+
+    <!-- 页内确认模态框（替代阻塞式 window.confirm） -->
+    <div
+      v-if="pendingConfirm"
+      class="confirm-overlay"
+      role="dialog"
+      aria-modal="true"
+      @click.self="closeConfirm"
+    >
+      <div class="confirm-panel">
+        <h2>{{ pendingConfirm.title }}</h2>
+        <p class="confirm-message">{{ pendingConfirm.message }}</p>
+        <p v-if="pendingConfirm.error" class="confirm-error" role="alert">{{ pendingConfirm.error }}</p>
+        <div class="confirm-actions">
+          <button class="btn" type="button" :disabled="confirmBusy" @click="closeConfirm">取消</button>
+          <button class="btn btn-danger" type="button" :disabled="confirmBusy" @click="executeConfirm">
+            {{ confirmBusy ? '处理中…' : pendingConfirm.confirmLabel }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -959,6 +1213,10 @@ onUnmounted(() => {
   border: 1px solid var(--ui-border);
   border-radius: 10px;
   background: var(--ui-card);
+}
+
+.agent-card.selected {
+  border-color: var(--ui-primary);
 }
 
 .agent-card.disabled {
@@ -1342,5 +1600,53 @@ onUnmounted(() => {
   display: flex;
   justify-content: flex-end;
   gap: 6px;
+}
+
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: hsl(var(--background, 0 0% 100%) / 0.65);
+  backdrop-filter: blur(2px);
+}
+
+.confirm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(440px, 100%);
+  padding: 18px 20px;
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  background: var(--ui-card);
+  color: var(--ui-foreground);
+  font-size: 13px;
+}
+
+.confirm-panel h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.confirm-message {
+  margin: 0;
+  color: var(--ui-muted-foreground);
+  line-height: 1.5;
+}
+
+.confirm-error {
+  margin: 0;
+  color: var(--ui-destructive);
+  font-size: 12px;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 </style>
