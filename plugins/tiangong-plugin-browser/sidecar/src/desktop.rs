@@ -205,12 +205,18 @@ fn suppress_hide(pending: &mut bool, until: &mut Option<Instant>, now: Instant) 
 }
 
 impl TrackedAnchor {
-    fn placement(self, host_pid: u32, browser_window: isize) -> Option<Placement> {
+    /// `check_stack` 由调用方按节拍决定：叠放校验要问窗口服务器，逐帧做会把拖动
+    /// 拖慢；但点击宿主本体时 macOS 会把宿主抬到本进程窗口之上，必须及时插回，
+    /// 否则浏览器被盖住再露出就是屏闪。只有真的被破坏时才重排。
+    fn placement(
+        self,
+        host_pid: u32,
+        browser_window: isize,
+        check_stack: bool,
+    ) -> Option<Placement> {
         let frame = self.frame(|number| window_tracking::host_frame(number, host_pid))?;
-        // 点击宿主本体时 macOS 会激活宿主应用，把它的窗口抬到本进程窗口之上，
-        // 浏览器于是被盖住再抬回——就是用户看到的屏闪。因此每帧都校验叠放，
-        // 但只有真的被破坏时才 orderWindow，避免出栈入栈带来的持续闪烁。
-        let reorder = !window_tracking::immediately_above(browser_window, self.number);
+        let reorder =
+            check_stack && !window_tracking::immediately_above(browser_window, self.number);
         Some(Placement::Tracked {
             number: self.number,
             frame,
@@ -511,7 +517,7 @@ impl Tab {
                     .anchor
                     .filter(|lease| lease.until > Instant::now() && tracking_foreground(host_pid))
                     .and_then(|lease| lease.target)
-                    .and_then(|target| target.placement(host_pid, browser))
+                    .and_then(|target| target.placement(host_pid, browser, true))
                     .context("当前拓展区不能停靠，请回到可见的普通天工窗口后重试")?;
                 self.follow = true;
                 self.apply(placement);
@@ -535,7 +541,7 @@ impl Tab {
                     until: Instant::now() + LEASE,
                 });
                 if self.follow {
-                    self.refresh_tracking(host_pid);
+                    self.refresh_tracking(host_pid, true);
                 }
             }
             Anchor::Tracked {
@@ -558,7 +564,7 @@ impl Tab {
                 });
                 if self.follow {
                     // 插件每 400ms 会重发同一份布局；叠放由逐帧刷新负责，这里只对齐位置。
-                    self.refresh_tracking(host_pid);
+                    self.refresh_tracking(host_pid, true);
                 }
             }
         }
@@ -573,9 +579,10 @@ impl Tab {
                 .and_then(|lease| lease.target)
                 .is_some_and(|target| target.host_frame.is_some())
     }
-    /// `refresh_tracking` 每帧都校验窗口叠放：宿主被点击后 macOS 会把它抬到
-    /// 本进程窗口之上，必须立即把浏览器重新插回宿主正上方，否则会被遮住再露出。
-    fn refresh_tracking(&mut self, host_pid: u32) {
+    /// `refresh_tracking` 按调用方节拍工作。`check_stack` 为 true 时校验窗口叠放：
+    /// 宿主被点击后 macOS 会把它抬到本进程窗口之上，必须及时把浏览器插回，
+    /// 但这次校验要问窗口服务器，所以只在低频节拍（TICK）上做。
+    fn refresh_tracking(&mut self, host_pid: u32, check_stack: bool) {
         if !self.follow {
             return;
         }
@@ -593,7 +600,7 @@ impl Tab {
             front,
             self.mode == Mode::Tracked,
             lease.target,
-            |target| target.placement(host_pid, browser),
+            |target| target.placement(host_pid, browser, check_stack),
             |target| target.background_placement(host_pid, browser),
         );
         self.apply(placement);
@@ -623,13 +630,19 @@ impl DragClock {
         }
     }
 
-    /// 复用同一窗口的 display link，只在窗口开始原生跟随时创建一次，
-    /// 这样拖动的第一帧就有帧信号；窗口换人或停止跟随时释放。
-    fn retain(&mut self, tab: &mut Tab) {
+    /// 复用同一窗口的 display link，只在真正拖动时创建，松手即释放。
+    ///
+    /// 常驻会让窗口按屏幕刷新率持续重绘，配合每帧都问窗口服务器的叠放校验，
+    /// 就是用户看到的拖动延迟；因此这里必须跟随拖动状态。
+    fn retain(&mut self, tab: &mut Tab, dragging: bool) {
         let id = tab.window.id();
         if self.window != Some(id) {
             self.clock = None;
             self.window = Some(id);
+        }
+        if !dragging {
+            self.clock = None;
+            return;
         }
         if self.clock.is_none() {
             self.clock = DisplayClock::new(tab.native());
@@ -996,6 +1009,7 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         proxy: event_loop.create_proxy(),
     };
     let mut next = Instant::now() + TICK;
+    let mut next_stack = next;
     let mut drag = DragClock {
         window: None,
         clock: None,
@@ -1087,15 +1101,21 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
                 let tick = drag.tick(follow_window, dragging, now);
                 let refresh = tick.ready || now >= next;
                 if refresh {
+                    // 叠放校验要问窗口服务器，拖动时每帧做会把跟踪拖慢到可见延迟；
+                    // 因此只在 TICK 节拍上校验，位移则每帧照常应用。
+                    let check_stack = now >= next_stack;
+                    if check_stack {
+                        next_stack = now + TICK;
+                    }
                     for tab in state.tabs.values_mut() {
-                        tab.refresh_tracking(host_pid);
+                        tab.refresh_tracking(host_pid, check_stack);
                     }
                 }
                 match follow_window {
                     Some(id) => {
                         if let Some(tab) = state.tabs.values_mut().find(|tab| tab.window.id() == id)
                         {
-                            drag.retain(tab);
+                            drag.retain(tab, dragging);
                         }
                     }
                     None => drag.reset(),
@@ -1357,6 +1377,29 @@ mod tests {
         // 拖动中且没有 display link：交给节流重试，避免每帧新建。
         let fallback = drag.tick(None, true, now);
         assert!(!fallback.ready && fallback.retry && fallback.deadline.is_none());
+    }
+
+    #[test]
+    fn stack_checks_are_opt_in_so_dragging_never_queries_the_window_server() {
+        // 叠放校验要问窗口服务器。拖动每帧都做会带来可见延迟，所以必须由调用方
+        // 按 TICK 节拍显式开启。
+        //
+        // 用旧锚点（无 host_frame）保证不采样，从而只观察开关语义。
+        let anchor = TrackedAnchor {
+            number: 42,
+            rect: NSRect::new(NSPoint::new(200.0, 30.0), NSSize::new(600.0, 400.0)),
+            host_frame: None,
+        };
+        // 关闭校验：无论叠放如何都不重排。
+        assert!(matches!(
+            anchor.placement(std::process::id(), 0, false),
+            Some(Placement::Tracked { reorder: false, .. })
+        ));
+        // 开启校验：窗口号 0 无法通过叠放校验，因此要求重排。
+        assert!(matches!(
+            anchor.placement(std::process::id(), 0, true),
+            Some(Placement::Tracked { reorder: true, .. })
+        ));
     }
 
     #[test]
