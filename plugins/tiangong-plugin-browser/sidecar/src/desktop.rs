@@ -38,6 +38,8 @@ mod history;
 mod preview;
 #[path = "profile.rs"]
 mod profile;
+#[path = "shortcuts.rs"]
+mod shortcuts;
 #[path = "tools.rs"]
 mod tools;
 #[cfg(feature = "dev-preview")]
@@ -62,6 +64,8 @@ enum Message {
     Loaded(WindowId, bool, String),
     Title(WindowId, String),
     Navigate(WindowId, String),
+    Zoom(&'static str),
+    Annotation(WindowId, u64, u64, String),
     Stop(i32),
 }
 
@@ -72,6 +76,9 @@ struct Browser {
     preview_dock: bool,
     toolbar_height: f64,
     history_open: bool,
+    request_new: bool,
+    annotating: bool,
+    annotation_epoch: u64,
     background: bool,
     last_layout: Option<(f64, f64, f64, f64)>,
     theme: Option<Theme>,
@@ -179,6 +186,9 @@ impl Browser {
                 preview_dock: false,
                 toolbar_height: DEFAULT_TOOLBAR_HEIGHT,
                 history_open: false,
+                request_new: false,
+                annotating: false,
+                annotation_epoch: 0,
                 background: false,
                 last_layout: None,
                 theme: None,
@@ -196,11 +206,43 @@ impl Browser {
         // WKWebView is accessed only on the AppKit event-loop thread.
         let (back, forward) = unsafe { (page.canGoBack(), page.canGoForward()) };
         let payload = json!({"url": self.url, "message": self.status, "zoom": self.zoom,
-            "title": self.title, "loading": !self.loaded, "back": back, "forward": forward,
+            "title": self.title, "loading": !self.loaded, "annotating": self.annotating, "back": back, "forward": forward,
             "follow": follow, "previewDock": self.preview_dock, "theme": self.theme});
         let _ = self
             .toolbar
             .evaluate_script(&format!("window.updateToolbar?.({payload})"));
+    }
+
+    fn annotation(
+        &mut self,
+        id: WindowId,
+        proxy: EventLoopProxy<Message>,
+        extract: bool,
+    ) -> Result<()> {
+        let script = if extract {
+            r#"(() => {
+                const a = window.__tiangong_bridge.annotation;
+                const groups = a.extractAnnotatedElements().elements;
+                const rows = groups.flatMap(g => g.elements || []).slice(0, 200);
+                return {ok: true, active: true, rows: rows.map(e => ({
+                    tag: String(e.tag || '').slice(0, 80),
+                    text: String(e.text || '').slice(0, 500),
+                    selector: String(e.selector || '').slice(0, 1000)
+                }))};
+            })()"#
+        } else if self.annotating {
+            "({ok:window.__tiangong_bridge.annotation.stop().ok, active:false})"
+        } else {
+            "({ok:window.__tiangong_bridge.annotation.start('rect').ok, active:true})"
+        };
+        self.annotation_epoch = self.annotation_epoch.wrapping_add(1);
+        let epoch = self.annotation_epoch;
+        let navigation = self.navigation;
+        self.page
+            .evaluate_script_with_callback(script, move |raw| {
+                let _ = proxy.send_event(Message::Annotation(id, navigation, epoch, raw));
+            })?;
+        Ok(())
     }
 
     fn navigate(&mut self, raw: &str) -> Result<()> {
@@ -380,7 +422,10 @@ impl State {
                     tab.content.theme = theme;
                     tab.content.toolbar(tab.follows_host());
                 }
-                let state = Self::status(tab);
+                let mut state = Self::status(tab);
+                if std::mem::take(&mut tab.content.request_new) && active {
+                    state["request_new"] = json!(true);
+                }
                 // A lease renewal in another Pop must not steal the tool target.
                 if activated {
                     self.active.insert(key.session_id, key.instance_id);
@@ -464,6 +509,38 @@ impl State {
         }
     }
 
+    fn zoom_all(&mut self, action: &str) {
+        let step = match action {
+            "zoomIn" => 0.1,
+            "zoomOut" => -0.1,
+            _ => 0.0,
+        };
+        let next = if step == 0.0 {
+            1.0
+        } else {
+            ((self.zoom + step) * 100.0).round().clamp(25., 500.) / 100.0
+        };
+        if next == self.zoom {
+            return;
+        }
+        self.zoom = next;
+        let failed = self
+            .data_dir
+            .as_deref()
+            .is_some_and(|dir| profile::save_zoom(dir, next).is_err());
+        for tab in self.tabs.values_mut() {
+            if tab.content.page.zoom(next).is_ok() {
+                tab.content.zoom = next;
+                if failed {
+                    tab.content.status = "缩放设置无法保存".into();
+                }
+            } else {
+                tab.content.status = "页面缩放失败".into();
+            }
+            tab.content.toolbar(tab.follows_host());
+        }
+    }
+
     fn toolbar(&mut self, key: &InstanceKey, body: &str) {
         let Ok(value) = serde_json::from_str::<Value>(body) else {
             return;
@@ -520,18 +597,29 @@ impl State {
                 };
                 Ok(())
             }
-            Some("zoomOut" | "zoomIn" | "zoomReset") => {
-                tab.content.zoom = match value["action"].as_str() {
-                    Some("zoomOut") => (tab.content.zoom - 0.1).max(0.25),
-                    Some("zoomIn") => (tab.content.zoom + 0.1).min(5.0),
-                    _ => 1.0,
-                };
-                tab.content.page.zoom(tab.content.zoom).map_err(Into::into)
+            Some(action @ ("zoomOut" | "zoomIn" | "zoomReset")) => {
+                self.zoom_all(action);
+                return;
+            }
+            Some("newTab") => {
+                tab.content.request_new = true;
+                return;
+            }
+            Some("dismiss") => {
+                tab.content.status.clear();
+                Ok(())
+            }
+            Some("annotate" | "extract")
+                if tab.content.loaded && tab.content.url != "about:blank" =>
+            {
+                let id = tab.id();
+                tab.content
+                    .annotation(id, self.proxy.clone(), action == Some("extract"))
             }
             Some("resize") => {
                 if let Some(height) = value["height"]
                     .as_f64()
-                    .filter(|height| (28.0..=140.0).contains(height))
+                    .filter(|height| (28.0..=300.0).contains(height))
                     && tab.content.toolbar_height != height.ceil()
                 {
                     tab.content.toolbar_height = height.ceil();
@@ -659,8 +747,10 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         host_pid,
         proxy: event_loop.create_proxy(),
     };
+    let monitor = shortcuts::Monitor::install(state.proxy.clone());
     let mut driver = DockDriver::default();
     event_loop.run(move |event, target, flow| {
+        let _keep_monitor = &monitor;
         *flow = ControlFlow::WaitUntil(driver.deadline());
         #[cfg(feature = "dev-preview")]
         if let Some(preview) = options.preview.as_ref()
@@ -676,6 +766,32 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
             }
             Event::UserEvent(Message::Request(request, reply)) if !reply.is_closed() => {
                 state.request(request, target, reply)
+            }
+            Event::UserEvent(Message::Zoom(action)) => state.zoom_all(action),
+            Event::UserEvent(Message::Annotation(id, navigation, epoch, raw)) => {
+                if let Some(tab) = state.tabs.values_mut().find(|tab| tab.id() == id)
+                    && tab.content.navigation == navigation
+                    && tab.content.annotation_epoch == epoch
+                    && tab.content.loaded
+                {
+                    let result = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+                    if result["ok"] == true {
+                        tab.content.annotating = result["active"] == true;
+                        tab.content.status.clear();
+                        if let Some(rows) = result["rows"].as_array() {
+                            if rows.is_empty() {
+                                tab.content.status = "没有提取到框选元素".into();
+                            }
+                            let _ = tab.content.toolbar.evaluate_script(&format!(
+                                "window.showElements?.({})",
+                                json!(rows)
+                            ));
+                        }
+                    } else {
+                        tab.content.status = "批注操作失败，请在页面加载完成后重试".into();
+                    }
+                    tab.content.toolbar(tab.follows_host());
+                }
             }
             Event::UserEvent(Message::Toolbar(id, body)) => {
                 if let Some(key) = state.key_for_window(id) {
@@ -693,6 +809,10 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
                     }
                     if !loaded && tab.content.loaded {
                         tab.content.navigation = tab.content.navigation.wrapping_add(1);
+                    }
+                    if !loaded {
+                        tab.content.annotating = false;
+                        tab.content.annotation_epoch = tab.content.annotation_epoch.wrapping_add(1);
                     }
                     if !loaded && tab.content.url != url {
                         tab.content.title.clear();

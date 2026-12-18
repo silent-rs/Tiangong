@@ -208,6 +208,21 @@ mod tests {
     }
 
     #[test]
+    fn page_lookahead_and_deletion_keep_remaining_entries_reachable() {
+        let mut history = History::default();
+        for i in 0..42 {
+            history.record(&format!("https://example.org/{i}"), "");
+        }
+        assert_eq!(history.page("", 0).len(), 21);
+        assert_eq!(history.page("", 0)[20].url, history.page("", 20)[0].url);
+        history.remove("https://example.org/21");
+        history.finish_title("https://example.org/21", "late");
+        assert!(history.page("late", 0).is_empty());
+        assert_eq!(history.page("", 20)[0].url, "https://example.org/20");
+        assert_eq!(history.page("", 40).len(), 1);
+    }
+
+    #[test]
     fn only_safe_web_urls_enter_the_list() {
         let mut h = History::default();
         for url in [

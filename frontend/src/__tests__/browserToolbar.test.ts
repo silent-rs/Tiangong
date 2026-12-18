@@ -28,7 +28,8 @@ function mountToolbar() {
     messages,
     showHistory: (data: { query: string; offset: number; visits: Array<{ title: string; url: string; timestamp: number }> }) =>
       (page as typeof page & { showHistory(data: unknown): void }).showHistory(data),
-    update: (state: Partial<typeof defaults> = {}) => page.updateToolbar({ ...defaults, ...state }),
+    showElements: (items: unknown[]) => (page as typeof page & { showElements(items: unknown[]): void }).showElements(items),
+    update: (state: Partial<typeof defaults> & { annotating?: boolean } = {}) => page.updateToolbar({ ...defaults, ...state }),
     button: (action: string) => document.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)!,
     address: document.querySelector<HTMLInputElement>('#address')!,
     submit: () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true })),
@@ -125,4 +126,45 @@ it('历史搜索、再次访问、单条删除、二次确认清空与返回网�
   expect(bar.messages.at(-1)).toEqual({ action: 'historyClear' });
   click('#close');
   expect(bar.messages.at(-1)).toEqual({ action: 'historyClose' });
+});
+
+it('原生工具栏：新建标签、双击重置、批注与框选结果不会执行页面提供的 HTML', () => {
+  const bar = mountToolbar();
+  bar.button('newTab').click();
+  expect(bar.messages.at(-1)).toEqual({ action: 'newTab' });
+  bar.button('zoomReset').click();
+  expect(bar.messages.at(-1)).toEqual({ action: 'newTab' });
+  bar.button('zoomReset').dispatchEvent(new MouseEvent('dblclick'));
+  expect(bar.messages.at(-1)).toEqual({ action: 'zoomReset' });
+  bar.update();
+  expect(bar.button('annotate').disabled).toBe(true);
+  bar.update({ url: 'https://example.org/' });
+  bar.button('annotate').click();
+  expect(bar.messages.at(-1)).toEqual({ action: 'annotate' });
+  bar.update({ url: 'https://example.org/', annotating: true });
+  expect(bar.button('extract').hidden).toBe(false);
+  bar.button('extract').click();
+  expect(bar.messages.at(-1)).toEqual({ action: 'extract' });
+  bar.showElements([{ tag: 'a', text: '<img src=x>', selector: '#example' }]);
+  expect(document.querySelector('#elements img')).toBeNull();
+  expect(document.querySelector('#elements')?.textContent).toContain('#example');
+  bar.update({ loading: true, url: 'https://example.org/next' });
+  expect(document.querySelector('#elements')?.textContent).toBe('');
+  expect(bar.button('extract').hidden).toBe(true);
+});
+
+it('历史按 20 条追加，探测的第 21 条不会遗漏或重复；滚动不会并发加载', () => {
+  const bar = mountToolbar();
+  const visits = Array.from({length: 21}, (_, i) => ({ title: `第${i}条`, url: `https://example.org/${i}`, timestamp: Date.now() }));
+  bar.showHistory({ visits, offset: 0, query: '' });
+  const rows = document.querySelector<HTMLElement>('#rows')!;
+  expect(rows.children).toHaveLength(20);
+  expect(rows.textContent).toContain('刚刚');
+  rows.dispatchEvent(new Event('scroll'));
+  rows.dispatchEvent(new Event('scroll'));
+  expect(bar.messages).toEqual([{ action: 'ready' }, { action: 'history', query: '', offset: 20 }]);
+  bar.showHistory({ visits: visits.slice(20), offset: 20, query: '' });
+  expect(rows.children).toHaveLength(21);
+  expect(rows.lastElementChild?.textContent).toContain('第20条');
+  expect(document.querySelector<HTMLButtonElement>('#next')!.hidden).toBe(true);
 });

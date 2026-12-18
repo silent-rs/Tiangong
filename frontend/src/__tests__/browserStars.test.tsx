@@ -571,6 +571,22 @@ describe('browser 插件独立 sidecar + 繁星化验收', () => {
       expect(calls.some(c => c.method === 'sidecar.setPresentation')).toBe(false);
     });
 
+    it('原生新建请求只交给当前活动标签，按原会话与实例路由', async () => {
+      const create = vi.fn();
+      const other = vi.fn();
+      api.bridgeCall.mockImplementation(async (_plugin, method, _wire, _session, id) => {
+        if (method === 'window-anchor.sample') return JSON.stringify({ state: 'unavailable' });
+        return JSON.stringify({ mode: 'tracked', follow: true, request_new: id === 'tab-1' });
+      });
+      mountView(<TiangongStarsRoot role="main">
+        <PluginAppTabContent tab={browserTab('tab-1')} isActive sessionId="sess-1" onRequestNew={create} />
+        <PluginAppTabContent tab={browserTab('tab-2')} isActive={false} sessionId="sess-1" onRequestNew={other} />
+      </TiangongStarsRoot>);
+      await waitForCondition(() => create.mock.calls.length > 0);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(other).not.toHaveBeenCalled();
+    });
+
     it('通用原生协议仅操作实例自身；切走后丢弃迟到的采样', async () => {
       let finish!: (raw: string) => void;
       const sample = new Promise<string>(resolve => { finish = resolve; });
