@@ -76,6 +76,9 @@ impl Preview {
         false
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn sync(&self, _state: &mut State) {}
+    #[cfg(target_os = "macos")]
     fn sync(&self, state: &mut State) {
         let (Some(window), Some(key)) = (&self.window, &self.key) else {
             return;
@@ -135,7 +138,9 @@ pub fn run() -> Result<()> {
         !tools || (!dock && url.is_none()),
         "--tools 只使用内置测试页，不能与 --dock 或 --url 同用"
     );
-    // Bind before initializing AppKit: report sandbox or networking errors cleanly.
+    #[cfg(not(target_os = "macos"))]
+    ensure!(!dock, "当前平台仅支持独立窗口预览");
+    // Bind before initializing the event loop: report sandbox or networking errors cleanly.
     let mut fixture = if tools || url.is_none() {
         Some(Fixture::start()?)
     } else {
@@ -144,8 +149,13 @@ pub fn run() -> Result<()> {
     let url = url
         .or_else(|| fixture.as_ref().map(|f| f.url.clone()))
         .unwrap_or_else(|| "about:blank".into());
-    let mut event_loop = EventLoopBuilder::<Message>::with_user_event().build();
-    event_loop.set_activation_policy(ActivationPolicy::Regular);
+    let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    let event_loop = {
+        let mut el = event_loop;
+        el.set_activation_policy(ActivationPolicy::Regular);
+        el
+    };
     let window = if dock {
         Some(
             WindowBuilder::new()

@@ -10924,6 +10924,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "block2",
+ "gtk",
  "objc2",
  "objc2-app-kit",
  "objc2-web-kit",

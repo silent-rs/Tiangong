@@ -1,18 +1,32 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
+#[cfg(target_os = "macos")]
 use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
-    platform::macos::{ActivationPolicy, EventLoopExtMacOS},
     window::{Window, WindowBuilder, WindowId},
 };
+#[cfg(target_os = "macos")]
+use wry::{WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS};
+#[cfg(not(target_os = "macos"))]
+#[path = "standalone.rs"]
+mod standalone;
+#[cfg(not(target_os = "macos"))]
+use standalone::{Anchor, DockContent, DockWindow, Mode, Presentation};
+#[cfg(any(not(target_os = "macos"), test))]
+#[path = "visibility.rs"]
+mod visibility;
+#[cfg(target_os = "macos")]
 use tiangong_plugin_sidecar::docking::{
-    Anchor, DockContent, DockDriver, DockWindow, Mode, Presentation,
+    Anchor, DockContent, DockDriver, DockWindow, LayoutOrigin, Mode, Presentation,
 };
 use tiangong_plugin_sidecar::{
     SidecarService,
@@ -20,12 +34,13 @@ use tiangong_plugin_sidecar::{
 };
 use tokio::sync::oneshot;
 use url::Url;
+#[cfg(not(target_os = "macos"))]
+use visibility::LayoutOrigin;
 use wry::{
     NewWindowResponse, PageLoadEvent, PermissionResponse, Rect, WebView, WebViewBuilder,
-    WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS,
     dpi::{LogicalPosition, LogicalSize},
 };
-#[cfg(feature = "dev-preview")]
+#[cfg(all(target_os = "macos", feature = "dev-preview"))]
 use {
     objc2_app_kit::NSWindow, tao::platform::macos::WindowExtMacOS,
     tiangong_plugin_sidecar::docking::Frame,
@@ -40,6 +55,7 @@ mod history;
 mod preview;
 #[path = "profile.rs"]
 mod profile;
+#[cfg(target_os = "macos")]
 #[path = "shortcuts.rs"]
 mod shortcuts;
 #[path = "tools.rs"]
@@ -66,15 +82,23 @@ enum Message {
     Loaded(WindowId, bool, String),
     Title(WindowId, String),
     Navigate(WindowId, String),
+    #[cfg(target_os = "macos")]
     Zoom(&'static str),
     Annotation(WindowId, u64, u64, String),
     Stop(i32),
 }
 
+#[cfg(target_os = "macos")]
+type Store = Retained<WKWebsiteDataStore>;
+#[cfg(not(target_os = "macos"))]
+type Store = wry::WebContext;
 type Tab = DockWindow<Browser>;
 struct Browser {
     toolbar: WebView,
     page: WebView,
+    // WebView2 otherwise writes beside the executable, including in private mode.
+    #[cfg(windows)]
+    _private_dir: tempfile::TempDir,
     preview_dock: bool,
     toolbar_height: f64,
     history_open: bool,
@@ -122,8 +146,8 @@ impl Browser {
     fn create_tab(
         event_loop: &EventLoopWindowTarget<Message>,
         proxy: &EventLoopProxy<Message>,
-        profile_id: Option<[u8; 16]>,
-        store: &mut Option<Retained<WKWebsiteDataStore>>,
+        #[cfg(target_os = "macos")] profile_id: Option<[u8; 16]>,
+        store: &mut Option<Store>,
     ) -> Result<Tab> {
         let window = WindowBuilder::new()
             .with_title("天工 · 浏览器")
@@ -132,26 +156,61 @@ impl Browser {
             .build(event_loop)?;
         let id = window.id();
         let send = proxy.clone();
-        let toolbar = WebViewBuilder::new()
-            .with_html(TOOLBAR)
-            .with_incognito(true)
-            .with_focused(false)
-            .with_bounds(bounds(0.0, 1000.0, DEFAULT_TOOLBAR_HEIGHT))
-            .with_accept_first_mouse(true)
-            // Only bundled toolbar HTML can send native commands. It cannot navigate to a site.
-            .with_navigation_handler(|url| url == "about:blank")
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .with_ipc_handler(move |request| {
-                let _ = send.send_event(Message::Toolbar(id, request.body().clone()));
-            })
-            .build_as_child(&window)?;
+        #[cfg(target_os = "linux")]
+        let fixed = {
+            use gtk::prelude::*;
+            use tao::platform::unix::WindowExtUnix;
+            let fixed = gtk::Fixed::new();
+            window
+                .default_vbox()
+                .context("缺少 GTK 窗口容器")?
+                .pack_start(&fixed, true, true, 0);
+            fixed.show();
+            fixed
+        };
+        let build = |builder: WebViewBuilder<'_>| {
+            #[cfg(target_os = "linux")]
+            {
+                use wry::WebViewBuilderExtUnix;
+                builder.build_gtk(&fixed)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                builder.build_as_child(&window)
+            }
+        };
+        #[cfg(windows)]
+        let private_dir = tempfile::tempdir()?;
+        #[cfg(windows)]
+        let mut private_context = wry::WebContext::new(Some(private_dir.path().join("toolbar")));
+        #[cfg(windows)]
+        let toolbar = WebViewBuilder::new_with_web_context(&mut private_context);
+        #[cfg(not(windows))]
+        let toolbar = WebViewBuilder::new();
+        #[cfg(target_os = "macos")]
+        let toolbar = toolbar.with_accept_first_mouse(true);
+        let toolbar = build(
+            toolbar
+                .with_html(TOOLBAR)
+                .with_incognito(true)
+                .with_focused(false)
+                .with_bounds(bounds(0.0, 1000.0, DEFAULT_TOOLBAR_HEIGHT))
+                // Only bundled toolbar HTML can send native commands. It cannot navigate to a site.
+                .with_navigation_handler(|url| url == "about:blank")
+                .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                .with_ipc_handler(move |request| {
+                    let _ = send.send_event(Message::Toolbar(id, request.body().clone()));
+                }),
+        )?;
         let load = proxy.clone();
         let title = proxy.clone();
         let navigate = proxy.clone();
         // No IPC handler or host bridge is exposed to arbitrary web pages.
-        let builder = WebViewBuilder::new();
+        #[cfg(target_os = "macos")]
+        let builder = WebViewBuilder::new().with_accept_first_mouse(true);
         // Keep the native store alive even with zero tabs. A UUID alone does not
         // keep WebKit's network session alive. Never share the script controller.
+        #[cfg(target_os = "macos")]
         let page = match (store.as_deref(), profile_id) {
             (Some(shared), _) => {
                 let mtm = MainThreadMarker::new().context("浏览器必须在主线程创建")?;
@@ -165,34 +224,50 @@ impl Browser {
             }
             (None, Some(id)) => builder.with_data_store_identifier(id),
             (None, None) => builder.with_incognito(true),
-        }
-        .with_url("about:blank")
-        .with_focused(false)
-        .with_bounds(bounds(
-            DEFAULT_TOOLBAR_HEIGHT,
-            1000.0,
-            730.0 - DEFAULT_TOOLBAR_HEIGHT,
-        ))
-        .with_accept_first_mouse(true)
-        .with_initialization_script(PAGE_SCRIPT)
-        .with_navigation_handler(|url| Url::parse(&url).is_ok_and(|url| allowed_page_url(&url)))
-        .with_permission_handler(|_| PermissionResponse::Deny)
-        .with_download_started_handler(|_, _| false)
-        .with_document_title_changed_handler(move |value| {
-            let _ = title.send_event(Message::Title(id, value));
-        })
-        .with_on_page_load_handler(move |event, url| {
-            let _ = load.send_event(Message::Loaded(
-                id,
-                matches!(event, PageLoadEvent::Finished),
-                url,
-            ));
-        })
-        .with_new_window_req_handler(move |url, _| {
-            let _ = navigate.send_event(Message::Navigate(id, url));
-            NewWindowResponse::Deny
-        })
-        .build_as_child(&window)?;
+        };
+        #[cfg(windows)]
+        let mut preview_context;
+        #[cfg(not(target_os = "macos"))]
+        let page = match store.as_mut() {
+            Some(context) => WebViewBuilder::new_with_web_context(context),
+            #[cfg(windows)]
+            None => {
+                preview_context = wry::WebContext::new(Some(private_dir.path().join("preview")));
+                WebViewBuilder::new_with_web_context(&mut preview_context).with_incognito(true)
+            }
+            #[cfg(not(windows))]
+            None => WebViewBuilder::new().with_incognito(true),
+        };
+        let page = build(
+            page.with_url("about:blank")
+                .with_focused(false)
+                .with_bounds(bounds(
+                    DEFAULT_TOOLBAR_HEIGHT,
+                    1000.0,
+                    730.0 - DEFAULT_TOOLBAR_HEIGHT,
+                ))
+                .with_initialization_script(PAGE_SCRIPT)
+                .with_navigation_handler(|url| {
+                    Url::parse(&url).is_ok_and(|url| allowed_page_url(&url))
+                })
+                .with_permission_handler(|_| PermissionResponse::Deny)
+                .with_download_started_handler(|_, _| false)
+                .with_document_title_changed_handler(move |value| {
+                    let _ = title.send_event(Message::Title(id, value));
+                })
+                .with_on_page_load_handler(move |event, url| {
+                    let _ = load.send_event(Message::Loaded(
+                        id,
+                        matches!(event, PageLoadEvent::Finished),
+                        url,
+                    ));
+                })
+                .with_new_window_req_handler(move |url, _| {
+                    let _ = navigate.send_event(Message::Navigate(id, url));
+                    NewWindowResponse::Deny
+                }),
+        )?;
+        #[cfg(target_os = "macos")]
         if let Some(expected) = profile_id {
             // SAFETY: only macOS 14+ produces a profile ID. Read the configuration
             // actually bound by WebKit, not a new store looked up by identifier.
@@ -213,6 +288,8 @@ impl Browser {
             Self {
                 toolbar,
                 page,
+                #[cfg(windows)]
+                _private_dir: private_dir,
                 preview_dock: false,
                 toolbar_height: DEFAULT_TOOLBAR_HEIGHT,
                 history_open: false,
@@ -232,9 +309,8 @@ impl Browser {
         ))
     }
     fn toolbar(&self, follow: bool) {
-        let page = self.page.webview();
-        // WKWebView is accessed only on the AppKit event-loop thread.
-        let (back, forward) = unsafe { (page.canGoBack(), page.canGoForward()) };
+        let back = self.page.can_go_back().unwrap_or(false);
+        let forward = self.page.can_go_forward().unwrap_or(false);
         let payload = json!({"url": self.url, "message": self.status, "zoom": self.zoom,
             "title": self.title, "loading": !self.loaded, "annotating": self.annotating, "back": back, "forward": forward,
             "follow": follow, "previewDock": self.preview_dock, "theme": self.theme});
@@ -310,11 +386,13 @@ fn bounds(y: f64, width: f64, height: f64) -> Rect {
 struct State {
     history: history::History,
     initialized: bool,
+    #[cfg(target_os = "macos")]
     profile_id: Option<[u8; 16]>,
-    store: Option<Retained<WKWebsiteDataStore>>,
     zoom: f64,
     data_dir: Option<std::path::PathBuf>,
     tabs: HashMap<InstanceKey, Tab>,
+    // Keep the native context alive until every page is dropped.
+    store: Option<Store>,
     active: HashMap<String, String>,
     host_pid: u32,
     proxy: EventLoopProxy<Message>,
@@ -328,7 +406,19 @@ impl State {
             return Ok(());
         }
         if let Some(dir) = self.data_dir.as_deref() {
-            self.profile_id = profile::store(Some(dir), objc2::available!(macos = 14.0))?;
+            #[cfg(target_os = "macos")]
+            {
+                self.profile_id = profile::store(Some(dir), objc2::available!(macos = 14.0))?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let id = profile::store(Some(dir), true)?.context("缺少站点数据仓标识")?;
+                let path = dir
+                    .join(std::env::consts::OS)
+                    .join(uuid::Uuid::from_bytes(id).to_string());
+                std::fs::create_dir_all(&path)?;
+                self.store = Some(wry::WebContext::new(Some(path)));
+            }
             let root = tiangong_plugin_sidecar::storage::storage_root();
             self.zoom = profile::zoom(dir, &root.join("browser-zoom.json"));
             self.history = history::History::open(dir, &root.join("browser-history.json"))
@@ -356,8 +446,13 @@ impl State {
         if !self.tabs.contains_key(key) {
             ensure!(self.tabs.len() < 48, "浏览器标签数已达上限");
             self.open_data()?;
-            let mut tab =
-                Browser::create_tab(target, &self.proxy, self.profile_id, &mut self.store)?;
+            let mut tab = Browser::create_tab(
+                target,
+                &self.proxy,
+                #[cfg(target_os = "macos")]
+                self.profile_id,
+                &mut self.store,
+            )?;
             if self.zoom != 1.0 {
                 tab.content.page.zoom(self.zoom)?;
                 tab.content.zoom = self.zoom;
@@ -368,8 +463,14 @@ impl State {
     }
 
     fn status(tab: &Tab) -> Value {
-        json!({"url": tab.content.url, "title": tab.content.title, "loaded": tab.content.loaded, "navigation": tab.content.navigation, "follow": tab.follows_host(),
-            "mode": match tab.mode() { Mode::Tracked => "tracked", Mode::Floating => "window", Mode::Hidden => "hidden" }})
+        let mode = match tab.mode() {
+            #[cfg(target_os = "macos")]
+            Mode::Tracked => "tracked",
+            Mode::Floating => "window",
+            Mode::Hidden => "hidden",
+        };
+        json!({"url": tab.content.url, "title": tab.content.title, "loaded": tab.content.loaded,
+            "navigation": tab.content.navigation, "follow": tab.follows_host(), "mode":mode})
     }
 
     fn remove(&mut self, key: &InstanceKey) {
@@ -425,8 +526,7 @@ impl State {
                     return Ok(json!({"mode":"hidden", "follow":true}));
                 }
                 let active = !matches!(anchor, Anchor::Hidden);
-                let origin: tiangong_plugin_sidecar::docking::LayoutOrigin =
-                    serde_json::from_value(value.clone())?;
+                let origin: LayoutOrigin = serde_json::from_value(value.clone())?;
                 if let Some(tab) = self.tabs.get(&key)
                     && !tab.accepts(&origin)
                 {
@@ -444,7 +544,9 @@ impl State {
                     }
                 }
                 let tab = self.ensure_tab(&key, target)?;
-                let activated = active && (!tab.occupies(&origin) || tab.mode() == Mode::Hidden);
+                let activated = active
+                    && (!tab.occupies(&origin)
+                        || (tab.mode() == Mode::Hidden && tab.follows_host()));
                 tab.sync_anchor(origin, anchor, host_pid)?;
                 if active {
                     tab.content.background = false;
@@ -618,16 +720,13 @@ impl State {
                 .content
                 .navigate(value["url"].as_str().unwrap_or_default()),
             Some("back" | "forward" | "reload") => {
-                let page = tab.content.page.webview();
-                // Use the same native navigation state that drives the toolbar buttons.
-                unsafe {
-                    match value["action"].as_str() {
-                        Some("back") => page.goBack(),
-                        Some("forward") => page.goForward(),
-                        _ => page.reload(),
-                    }
-                };
-                Ok(())
+                let page = &tab.content.page;
+                match action {
+                    Some("back") => page.go_back(),
+                    Some("forward") => page.go_forward(),
+                    _ => page.reload(),
+                }
+                .map_err(Into::into)
             }
             Some(action @ ("zoomOut" | "zoomIn" | "zoomReset")) => {
                 self.zoom_all(action);
@@ -727,8 +826,13 @@ pub fn run() -> Result<()> {
     use tiangong_plugin_sidecar::{env::HOST_PID_ENV, stdio};
     ensure!(stdio::stdio_requested(), "浏览器窗体只由天工插件运行时启动");
     let host_pid = std::env::var(HOST_PID_ENV)?.parse::<u32>()?;
-    let mut event_loop = EventLoopBuilder::<Message>::with_user_event().build();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    let event_loop = {
+        let mut el = event_loop;
+        el.set_activation_policy(ActivationPolicy::Accessory);
+        el
+    };
     let proxy = event_loop.create_proxy();
     let service = Arc::new(Service(proxy.clone()));
     std::thread::Builder::new()
@@ -772,6 +876,7 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         history: history::History::default(),
         data_dir,
         initialized: false,
+        #[cfg(target_os = "macos")]
         profile_id: None,
         store: None,
         zoom: 1.0,
@@ -780,11 +885,21 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         host_pid,
         proxy: event_loop.create_proxy(),
     };
+    #[cfg(target_os = "macos")]
     let monitor = shortcuts::Monitor::install(state.proxy.clone());
+    #[cfg(target_os = "macos")]
     let mut driver = DockDriver::default();
     event_loop.run(move |event, target, flow| {
+        #[cfg(target_os = "macos")]
         let _keep_monitor = &monitor;
-        *flow = ControlFlow::WaitUntil(driver.deadline());
+        #[cfg(target_os = "macos")]
+        {
+            *flow = ControlFlow::WaitUntil(driver.deadline());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            *flow = ControlFlow::Wait;
+        }
         #[cfg(feature = "dev-preview")]
         if let Some(preview) = options.preview.as_ref()
             && preview.handle(&event, target, &mut state, flow)
@@ -800,6 +915,7 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
             Event::UserEvent(Message::Request(request, reply)) if !reply.is_closed() => {
                 state.request(request, target, reply)
             }
+            #[cfg(target_os = "macos")]
             Event::UserEvent(Message::Zoom(action)) => state.zoom_all(action),
             Event::UserEvent(Message::Annotation(id, navigation, epoch, raw)) => {
                 if let Some(tab) = state.tabs.values_mut().find(|tab| tab.id() == id)
@@ -896,6 +1012,7 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
             Event::MainEventsCleared => {
                 *flow = ControlFlow::WaitUntil(driver.update(host_pid, state.tabs.values_mut()));
             }
