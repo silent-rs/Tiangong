@@ -475,6 +475,8 @@ fn build_popout_window(
     #[cfg(target_os = "macos")]
     {
         builder = builder
+            .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0))
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
             .accept_first_mouse(true);

@@ -131,6 +131,7 @@ export function PluginPopout({ label }: { label: string }) {
       onMouseDown={(event) => {
         if (event.button === 0 && event.detail === 1 && document.hasFocus()
           && !(event.target as Element).closest('button, [role="tablist"]')) {
+          window.dispatchEvent(new Event('tiangong:window-drag'));
           run(api.pluginPopoutWindowAction('drag'));
         }
       }}

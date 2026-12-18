@@ -201,6 +201,23 @@ fn main() {
 fn run_gui() {
     let _guard = init_logging(true).expect("failed to initialize logging");
 
+    let context = generate_tauri_context();
+    // Enable compositing once; the frontend keeps the shell opaque outside a leased slot.
+    #[cfg(target_os = "macos")]
+    let context = {
+        let mut context = context;
+        if let Some(main) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|w| w.label == "main")
+        {
+            main.transparent = true;
+            main.background_color = Some(tauri::window::Color(0, 0, 0, 0));
+        }
+        context
+    };
     tauri::Builder::default()
         .manage(tiangong_app::TiangongApp::new())
         .manage(tiangong_app::remote::RemoteService::new(
@@ -1079,7 +1096,7 @@ fn run_gui() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .build(generate_tauri_context())
+        .build(context)
         .expect("error while building tauri application")
         .run(|handle, event| {
             // Desktop 退出时停止所有插件 sidecar。

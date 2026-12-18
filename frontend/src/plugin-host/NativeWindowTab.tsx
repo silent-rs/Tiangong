@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useLayoutEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { useResolvedTheme } from '@/hooks/useTheme';
 import type { TiangongRuntime } from './tiangongStars';
 import { connectNativeTab } from './nativeTabController';
@@ -32,12 +32,12 @@ function NativeSlot({ runtime, pluginId, contributionId, instanceId, sessionId, 
   const [message, setMessage] = useState('');
   const controller = useRef<ReturnType<typeof connectNativeTab> | null>(null);
   const current = useRef({ visible, theme });
-  useEffect(() => {
+  useLayoutEffect(() => {
     current.current = { visible, theme };
     runtime.hostState.setSlot(mountId, sessionId, visible, instanceId);
     controller.current?.update(visible, theme);
   }, [runtime, mountId, instanceId, sessionId, visible, theme]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!slot.current) return;
     const ctx = { ownerId: pluginId, mountId, anchor: 'extension.tab', scopeId: sessionId, trust: 'trusted' as const };
     // Only the host can issue the two fixed protocol calls, never the entry document.

@@ -1,6 +1,8 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tao::{
@@ -20,7 +22,7 @@ use tokio::sync::oneshot;
 use url::Url;
 use wry::{
     NewWindowResponse, PageLoadEvent, PermissionResponse, Rect, WebView, WebViewBuilder,
-    WebViewBuilderExtDarwin, WebViewExtMacOS,
+    WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS,
     dpi::{LogicalPosition, LogicalSize},
 };
 #[cfg(feature = "dev-preview")]
@@ -120,7 +122,8 @@ impl Browser {
     fn create_tab(
         event_loop: &EventLoopWindowTarget<Message>,
         proxy: &EventLoopProxy<Message>,
-        store: Option<[u8; 16]>,
+        profile_id: Option<[u8; 16]>,
+        store: &mut Option<Retained<WKWebsiteDataStore>>,
     ) -> Result<Tab> {
         let window = WindowBuilder::new()
             .with_title("天工 · 浏览器")
@@ -147,9 +150,21 @@ impl Browser {
         let navigate = proxy.clone();
         // No IPC handler or host bridge is exposed to arbitrary web pages.
         let builder = WebViewBuilder::new();
-        let page = match store {
-            Some(id) => builder.with_data_store_identifier(id),
-            None => builder.with_incognito(true),
+        // Keep the native store alive even with zero tabs. A UUID alone does not
+        // keep WebKit's network session alive. Never share the script controller.
+        let page = match (store.as_deref(), profile_id) {
+            (Some(shared), _) => {
+                let mtm = MainThreadMarker::new().context("浏览器必须在主线程创建")?;
+                // SAFETY: a fresh configuration and a live store on the AppKit thread.
+                let config = unsafe {
+                    let config = WKWebViewConfiguration::new(mtm);
+                    config.setWebsiteDataStore(shared);
+                    config
+                };
+                builder.with_webview_configuration(config)
+            }
+            (None, Some(id)) => builder.with_data_store_identifier(id),
+            (None, None) => builder.with_incognito(true),
         }
         .with_url("about:blank")
         .with_focused(false)
@@ -178,6 +193,21 @@ impl Browser {
             NewWindowResponse::Deny
         })
         .build_as_child(&window)?;
+        if let Some(expected) = profile_id {
+            // SAFETY: only macOS 14+ produces a profile ID. Read the configuration
+            // actually bound by WebKit, not a new store looked up by identifier.
+            let bound = unsafe { page.webview().configuration().websiteDataStore() };
+            ensure!(
+                unsafe {
+                    bound.isPersistent()
+                        && bound
+                            .identifier()
+                            .is_some_and(|id| id.as_bytes() == expected)
+                },
+                "浏览器未绑定预期的持久化数据仓"
+            );
+            store.get_or_insert(bound);
+        }
         Ok(DockWindow::new(
             window,
             Self {
@@ -280,7 +310,8 @@ fn bounds(y: f64, width: f64, height: f64) -> Rect {
 struct State {
     history: history::History,
     initialized: bool,
-    store: Option<[u8; 16]>,
+    profile_id: Option<[u8; 16]>,
+    store: Option<Retained<WKWebsiteDataStore>>,
     zoom: f64,
     data_dir: Option<std::path::PathBuf>,
     tabs: HashMap<InstanceKey, Tab>,
@@ -297,7 +328,7 @@ impl State {
             return Ok(());
         }
         if let Some(dir) = self.data_dir.as_deref() {
-            self.store = profile::store(Some(dir), objc2::available!(macos = 14.0))?;
+            self.profile_id = profile::store(Some(dir), objc2::available!(macos = 14.0))?;
             let root = tiangong_plugin_sidecar::storage::storage_root();
             self.zoom = profile::zoom(dir, &root.join("browser-zoom.json"));
             self.history = history::History::open(dir, &root.join("browser-history.json"))
@@ -325,7 +356,8 @@ impl State {
         if !self.tabs.contains_key(key) {
             ensure!(self.tabs.len() < 48, "浏览器标签数已达上限");
             self.open_data()?;
-            let mut tab = Browser::create_tab(target, &self.proxy, self.store)?;
+            let mut tab =
+                Browser::create_tab(target, &self.proxy, self.profile_id, &mut self.store)?;
             if self.zoom != 1.0 {
                 tab.content.page.zoom(self.zoom)?;
                 tab.content.zoom = self.zoom;
@@ -740,6 +772,7 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         history: history::History::default(),
         data_dir,
         initialized: false,
+        profile_id: None,
         store: None,
         zoom: 1.0,
         tabs: HashMap::new(),

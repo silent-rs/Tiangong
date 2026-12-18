@@ -13,6 +13,7 @@ url.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 async-trait.workspace = true
 objc2 = "0.6"
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebsiteDataStore", "WKWebViewConfiguration"] }
 block2 = "0.6"
 uuid = { version = "1", features = ["v4", "serde"] }
 tempfile.workspace = true

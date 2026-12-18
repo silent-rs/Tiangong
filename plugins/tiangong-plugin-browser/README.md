@@ -12,7 +12,7 @@
 
 ### 站点数据与历史
 
-- 仅首次建页时打开数据，不从磁盘恢复标签、网址或 Pop。macOS 14+ 由 `data/browser/profile.json` 记录 WebKit 数据仓 UUID。同一存储根内各对话、标签和 Pop 共用站点登录态，标签和工具目标仍按对话隔离。独立存储根首次生成不同 UUID；旧版会话数据仓不自动合并。Cookie、LocalStorage、IndexedDB、缓存由 WebKit 管理，不导出凭据。过期、主动登出、临时 Cookie 仍遵循站点与 WebKit 规则。
+- 仅首次建页时打开数据，不从磁盘恢复标签、网址或 Pop。macOS 14+ 由 `data/browser/profile.json` 记录 WebKit 数据仓 UUID。同一存储根内各对话、标签和 Pop 共用站点登录态，标签和工具目标仍按对话隔离。浏览器进程在最后一个标签关闭后仍持有原生数据仓；进程重启时按原 UUID 重新打开，只有站点允许持久化的数据能跨进程保留。独立存储根首次生成不同 UUID；旧版会话数据仓不自动合并。Cookie、LocalStorage、IndexedDB、缓存由 WebKit 管理，不导出凭据。过期、主动登出、临时 Cookie 仍遵循站点与 WebKit 规则。
 - 旧系统、工具栏及源码预览使用临时数据仓。缩放在各标签间同步并保存为 `data/browser/zoom.json`，首次兼容读取原 `browser-zoom.json`。Cmd/Ctrl 配合 `+`、`-`、`0` 调整或重置，双击比例也可重置。
 - 前进和后退用 WebKit 的当前页导航栈。工具栏的历史列表在同一存储根内跨对话共享，最多 1000 条，按 20 条滚动加载，记录网址、标题与时间，不收录后台抓取、空白页及部分登录回调。首次无新记录文件时兼容读取存储根下的 `browser-history.json`，新记录写入 `data/browser/history.json`。删除和清空只影响新列表，不修改旧文件或站点登录数据。
 
