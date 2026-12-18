@@ -1,9 +1,9 @@
-//! Native CI probe. Read back the OS client rectangle, not the cached placement.
+//! Manual desktop probe. Read back the OS client rectangle, not the cached placement.
 use super::*;
 use std::cell::Cell;
 use tao::dpi::{PhysicalPosition, PhysicalSize};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 enum Step {
     #[default]
     Initial,
@@ -16,6 +16,7 @@ enum Step {
 #[derive(Default)]
 pub(super) struct Probe {
     step: Cell<Step>,
+    ticks: Cell<u32>,
 }
 impl Probe {
     pub(super) fn start(proxy: EventLoopProxy<Message>) -> Result<Self> {
@@ -45,7 +46,17 @@ impl Probe {
             && (at.y - p.y - 8).abs() <= 2
             && (actual.width as i32 - size.width as i32 + 16).abs() <= 2
             && (actual.height as i32 - size.height as i32 + 16).abs() <= 2;
-        match self.step.get() {
+        let step = self.step.get();
+        let ticks = self.ticks.get();
+        if ticks.is_multiple_of(20) {
+            eprintln!(
+                "dock-test step={step:?} host={p:?}/{size:?} child={at:?}/{actual:?} visible={} tracked={} loaded={} aligned={aligned}",
+                child.is_visible(),
+                tab.mode() == Mode::Tracked,
+                tab.content.loaded
+            );
+        }
+        match step {
             Step::Initial if aligned && tab.content.loaded => {
                 host.set_outer_position(PhysicalPosition::new(
                     if p.x > 150 { 50 } else { 220 },
@@ -75,6 +86,11 @@ impl Probe {
             }
             _ => {}
         }
+        self.ticks.set(if self.step.get() == step {
+            ticks + 1
+        } else {
+            0
+        });
         Ok(false)
     }
     pub(super) fn pause_renewal(&self) -> bool {

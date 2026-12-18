@@ -27,7 +27,7 @@ cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --e
 # macOS、Windows、Linux X11：模拟停靠：在测试页输入文字，再弹出、重新停靠，检查输入是否保留
 cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --example browser-preview -- --dock
 
-# Windows、Linux X11：自动检查实际窗口位置、大小、弹出、重新停靠与隐藏（同进程模拟宿主）
+# 手动验收（不在 CI 中运行）：在 Windows 或 Linux X11 桌面检查窗口位置、大小、弹出、重新停靠与隐藏（同进程模拟宿主）
 cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --example browser-preview -- --dock-test
 
 # 用真实系统 WebView 和本机测试页验证 11 个工具

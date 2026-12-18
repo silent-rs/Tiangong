@@ -161,7 +161,12 @@ impl Browser {
     ) -> Result<Tab> {
         let builder = WindowBuilder::new();
         #[cfg(windows)]
-        let builder = builder.with_focused(false);
+        let builder = {
+            use tao::platform::windows::WindowBuilderExtWindows;
+            // SetWindowPos sizes the outer frame. Tao's undecorated shadow adds
+            // DPI-dependent non-client insets, shrinking the docked WebView.
+            builder.with_focused(false).with_undecorated_shadow(false)
+        };
         let window = builder
             .with_title("天工 · 浏览器")
             .with_visible(false)

@@ -509,7 +509,7 @@ async fn smoke(service: &Service, url: &str) -> Result<()> {
         "存在未覆盖的浏览器工具"
     );
     println!(
-        "浏览器工具冒烟：{} 项通过（真实 WKWebView、本机测试页）",
+        "浏览器工具冒烟：{} 项通过（真实系统 WebView、本机测试页）",
         test.completed.len()
     );
     Ok(())
