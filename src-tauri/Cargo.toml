@@ -59,6 +59,7 @@ getrandom = { workspace = true }
 # 局域网直连：枚举网卡以探测手机可访问的局域网地址（MIT OR BSD-3-Clause）
 if-addrs = "0.15"
 
+raw-window-handle = "0.6"
 # Tauri 相关依赖
 tauri = { workspace = true, features = ["protocol-asset", "tray-icon", "unstable", "test"] }
 tauri-plugin-shell = { workspace = true }

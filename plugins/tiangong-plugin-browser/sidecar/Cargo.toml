@@ -22,6 +22,11 @@ wry = { version = "=0.57.1", default-features = false, features = ["os-webview"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+gdkx11 = "0.18"
+x11-dl = "2.21"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebsiteDataStore", "WKWebViewConfiguration"] }

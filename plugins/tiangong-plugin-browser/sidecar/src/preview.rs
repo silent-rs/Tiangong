@@ -11,6 +11,9 @@ use std::{
 
 use super::*;
 
+#[cfg(not(target_os = "macos"))]
+#[path = "dock_probe.rs"]
+mod dock_probe;
 const SESSION: &str = "browser-preview";
 const SMOKE_SESSION: &str = "browser-tool-smoke";
 const FIXTURE: &str = include_str!("preview-fixture.html");
@@ -20,6 +23,8 @@ pub(super) struct Preview {
     window: Option<Window>,
     key: Option<InstanceKey>,
     url: String,
+    #[cfg(not(target_os = "macos"))]
+    probe: Option<dock_probe::Probe>,
     _fixture: Option<Fixture>,
 }
 
@@ -55,6 +60,25 @@ impl Preview {
                     *flow = ControlFlow::ExitWithCode(1);
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            Event::UserEvent(Message::Probe) => {
+                if let (Some(probe), Some(host), Some(tab)) =
+                    (&self.probe, &self.window, state.tabs.get_mut(key))
+                {
+                    match probe.tick(host, tab, state.host_pid) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            *flow = ControlFlow::Exit;
+                            return true;
+                        }
+                        Err(err) => {
+                            eprintln!("停靠验证失败：{err:#}");
+                            *flow = ControlFlow::ExitWithCode(1);
+                            return true;
+                        }
+                    }
+                }
+            }
             Event::MainEventsCleared => self.sync(state),
             Event::WindowEvent {
                 window_id,
@@ -77,7 +101,17 @@ impl Preview {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn sync(&self, _state: &mut State) {}
+    fn sync(&self, state: &mut State) {
+        let (Some(host), Some(key)) = (&self.window, &self.key) else {
+            return;
+        };
+        if self.probe.as_ref().is_some_and(|p| p.pause_renewal()) {
+            return;
+        }
+        if let Some(tab) = state.tabs.get_mut(key) {
+            let _ = tab.update_anchor(preview_anchor(host), state.host_pid);
+        }
+    }
     #[cfg(target_os = "macos")]
     fn sync(&self, state: &mut State) {
         let (Some(window), Some(key)) = (&self.window, &self.key) else {
@@ -115,8 +149,46 @@ impl Preview {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn preview_anchor(host: &Window) -> Anchor {
+    use placement::Rect;
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if !host.is_visible() || host.is_minimized() {
+        return Anchor::Hidden;
+    }
+    let window_number = match host.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        Ok(RawWindowHandle::Xlib(h)) => h.window as isize,
+        _ => return Anchor::Unavailable,
+    };
+    let size = host.inner_size();
+    let width = size.width as i32;
+    let height = size.height as i32;
+    if width < 32 || height < 32 {
+        return Anchor::Hidden;
+    }
+    Anchor::Tracked {
+        window_number,
+        host_pid: std::process::id(),
+        host_frame: Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        rect: Rect {
+            x: 8,
+            y: 8,
+            width: width - 16,
+            height: height - 16,
+        },
+    }
+}
+
 pub fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
+    #[cfg(not(target_os = "macos"))]
+    let mut probe = false;
     let mut dock = false;
     let mut tools = false;
     let mut url = None;
@@ -124,7 +196,14 @@ pub fn run() -> Result<()> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!("{USAGE}");
+                #[cfg(not(target_os = "macos"))]
+                println!("browser-preview --dock-test (Windows / X11)");
                 return Ok(());
+            }
+            #[cfg(not(target_os = "macos"))]
+            "--dock-test" if !dock => {
+                probe = true;
+                dock = true;
             }
             "--dock" if !dock => dock = true,
             "--tools" if !tools => tools = true,
@@ -138,8 +217,7 @@ pub fn run() -> Result<()> {
         !tools || (!dock && url.is_none()),
         "--tools 只使用内置测试页，不能与 --dock 或 --url 同用"
     );
-    #[cfg(not(target_os = "macos"))]
-    ensure!(!dock, "当前平台仅支持独立窗口预览");
+
     // Bind before initializing the event loop: report sandbox or networking errors cleanly.
     let mut fixture = if tools || url.is_none() {
         Some(Fixture::start()?)
@@ -205,6 +283,12 @@ pub fn run() -> Result<()> {
             instance_id: scru128::new().to_string(),
         })
     };
+    #[cfg(not(target_os = "macos"))]
+    let probe_driver = if probe {
+        Some(dock_probe::Probe::start(event_loop.create_proxy())?)
+    } else {
+        None
+    };
     // The fixture guard keeps the local page available for manual reloads until the preview exits.
     // For --tools it is owned by the worker and closed before the exit event.
     run_loop(
@@ -215,6 +299,8 @@ pub fn run() -> Result<()> {
                 window,
                 key,
                 url,
+                #[cfg(not(target_os = "macos"))]
+                probe: probe_driver,
                 _fixture: fixture,
             }),
         },

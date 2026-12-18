@@ -22,6 +22,9 @@ mod standalone;
 #[cfg(not(target_os = "macos"))]
 use standalone::{Anchor, DockContent, DockWindow, Mode, Presentation};
 #[cfg(any(not(target_os = "macos"), test))]
+#[path = "placement.rs"]
+mod placement;
+#[cfg(any(not(target_os = "macos"), test))]
 #[path = "visibility.rs"]
 mod visibility;
 #[cfg(target_os = "macos")]
@@ -85,6 +88,8 @@ enum Message {
     #[cfg(target_os = "macos")]
     Zoom(&'static str),
     Annotation(WindowId, u64, u64, String),
+    #[cfg(all(feature = "dev-preview", not(target_os = "macos")))]
+    Probe,
     Stop(i32),
 }
 
@@ -100,6 +105,8 @@ struct Browser {
     #[cfg(windows)]
     _private_dir: tempfile::TempDir,
     preview_dock: bool,
+    #[cfg(target_os = "linux")]
+    gtk_layout: std::rc::Rc<std::cell::Cell<(i32, bool)>>,
     toolbar_height: f64,
     history_open: bool,
     request_new: bool,
@@ -124,6 +131,9 @@ impl DockContent for Browser {
         }
         let top = self.toolbar_height.min(size.height - 1.0);
         let bar = if self.history_open { size.height } else { top };
+        #[cfg(target_os = "linux")]
+        self.gtk_layout
+            .set((self.toolbar_height as i32, self.history_open));
         let layout = (size.width, size.height, bar, window.scale_factor());
         if self.last_layout == Some(layout) {
             return;
@@ -149,7 +159,10 @@ impl Browser {
         #[cfg(target_os = "macos")] profile_id: Option<[u8; 16]>,
         store: &mut Option<Store>,
     ) -> Result<Tab> {
-        let window = WindowBuilder::new()
+        let builder = WindowBuilder::new();
+        #[cfg(windows)]
+        let builder = builder.with_focused(false);
+        let window = builder
             .with_title("天工 · 浏览器")
             .with_visible(false)
             .with_inner_size(LogicalSize::new(1000.0, 730.0))
@@ -283,6 +296,39 @@ impl Browser {
             );
             store.get_or_insert(bound);
         }
+        #[cfg(target_os = "linux")]
+        let gtk_layout = {
+            // Wry sets GtkFixed child minimums to the initial 1000x730 bounds.
+            // A narrow dock must be able to shrink below the preview's initial size.
+            use gtk::prelude::*;
+            use wry::WebViewExtUnix;
+            for view in [&toolbar, &page] {
+                let widget = view.webview();
+                widget.set_size_request(1, 1);
+                fixed.move_(&widget, 0, 0);
+            }
+            // GtkFixed may allocate again after Wry sets bounds (e.g. after mapping).
+            let layout =
+                std::rc::Rc::new(std::cell::Cell::new((DEFAULT_TOOLBAR_HEIGHT as i32, false)));
+            let state = layout.clone();
+            let bar = toolbar.webview().downgrade();
+            let content = page.webview().downgrade();
+            fixed.connect_size_allocate(move |_, a| {
+                let (Some(bar), Some(content)) = (bar.upgrade(), content.upgrade()) else {
+                    return;
+                };
+                let (height, open) = state.get();
+                let w = a.width();
+                let h = a.height();
+                if w < 1 || h < 2 {
+                    return;
+                }
+                let top = height.min(h - 1);
+                bar.size_allocate(&gtk::Allocation::new(0, 0, w, if open { h } else { top }));
+                content.size_allocate(&gtk::Allocation::new(0, top, w, h - top));
+            });
+            layout
+        };
         Ok(DockWindow::new(
             window,
             Self {
@@ -291,6 +337,8 @@ impl Browser {
                 #[cfg(windows)]
                 _private_dir: private_dir,
                 preview_dock: false,
+                #[cfg(target_os = "linux")]
+                gtk_layout,
                 toolbar_height: DEFAULT_TOOLBAR_HEIGHT,
                 history_open: false,
                 request_new: false,
@@ -464,7 +512,6 @@ impl State {
 
     fn status(tab: &Tab) -> Value {
         let mode = match tab.mode() {
-            #[cfg(target_os = "macos")]
             Mode::Tracked => "tracked",
             Mode::Floating => "window",
             Mode::Hidden => "hidden",
@@ -889,6 +936,8 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
     let monitor = shortcuts::Monitor::install(state.proxy.clone());
     #[cfg(target_os = "macos")]
     let mut driver = DockDriver::default();
+    #[cfg(not(target_os = "macos"))]
+    let mut next_poll = None;
     event_loop.run(move |event, target, flow| {
         #[cfg(target_os = "macos")]
         let _keep_monitor = &monitor;
@@ -898,7 +947,7 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            *flow = ControlFlow::Wait;
+            *flow = next_poll.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         }
         #[cfg(feature = "dev-preview")]
         if let Some(preview) = options.preview.as_ref()
@@ -1011,6 +1060,16 @@ fn run_loop(event_loop: EventLoop<Message>, options: LoopOptions) -> ! {
                         _ => {}
                     }
                 }
+            }
+            #[cfg(not(target_os = "macos"))]
+            Event::MainEventsCleared => {
+                let now = std::time::Instant::now();
+                next_poll = state
+                    .tabs
+                    .values_mut()
+                    .filter_map(|tab| tab.tick(now))
+                    .min();
+                *flow = next_poll.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
             }
             #[cfg(target_os = "macos")]
             Event::MainEventsCleared => {

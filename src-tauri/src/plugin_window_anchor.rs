@@ -22,7 +22,6 @@ struct AnchorRect {
 enum Anchor {
     Hidden,
     Unavailable,
-    #[cfg(target_os = "macos")]
     Tracked {
         window_number: isize,
         host_pid: u32,
@@ -64,11 +63,68 @@ pub fn sample(app: &tauri::AppHandle, payload: &str) -> anyhow::Result<String> {
     #[cfg(target_os = "macos")]
     let anchor = macos_sample(app, rect)?;
     #[cfg(not(target_os = "macos"))]
-    let anchor = {
-        let _ = (app, rect);
-        Anchor::Unavailable
-    };
+    let anchor = desktop_sample(app, rect)?;
     Ok(serde_json::to_string(&anchor)?)
+}
+
+// Win32 and X11 use physical pixels, top-left origin. Send both rectangles so
+// the sidecar can follow moves without waiting for another WebView heartbeat.
+#[cfg(any(not(target_os = "macos"), test))]
+fn physical_slot(rect: TabRect, host: AnchorRect, scale: f64) -> Option<AnchorRect> {
+    if !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let local = clip(rect, host.width / scale, host.height / scale)?;
+    let x = (local.x * scale).round();
+    let y = (local.y * scale).round();
+    let width = ((local.x + local.width) * scale).round() - x;
+    let height = ((local.y + local.height) * scale).round() - y;
+    (width >= 1. && height >= 1.).then_some(AnchorRect {
+        x: host.x + x,
+        y: host.y + y,
+        width,
+        height,
+    })
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn desktop_sample(app: &tauri::AppHandle, rect: TabRect) -> anyhow::Result<Anchor> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use tauri::Manager;
+    let Some(window) =
+        crate::plugin_popout::layout_window().and_then(|label| app.get_window(&label))
+    else {
+        return Ok(Anchor::Hidden);
+    };
+    if window.is_minimized()? || !window.is_visible()? {
+        return Ok(Anchor::Hidden);
+    }
+    let window_number = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        Ok(RawWindowHandle::Xlib(h)) => h.window as isize,
+        // Wayland does not grant cross-client global positioning.
+        _ => return Ok(Anchor::Unavailable),
+    };
+    if window_number == 0 {
+        return Ok(Anchor::Hidden);
+    }
+    let pos = window.inner_position()?;
+    let size = window.inner_size()?;
+    let host_frame = AnchorRect {
+        x: pos.x.into(),
+        y: pos.y.into(),
+        width: size.width.into(),
+        height: size.height.into(),
+    };
+    let Some(rect) = physical_slot(rect, host_frame, window.scale_factor()?) else {
+        return Ok(Anchor::Hidden);
+    };
+    Ok(Anchor::Tracked {
+        window_number,
+        host_pid: std::process::id(),
+        rect,
+        host_frame,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -200,6 +256,32 @@ pub fn install_window_hints() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_slot_clips_at_fractional_dpi_on_negative_monitor() {
+        let _sample: fn(&tauri::AppHandle, TabRect) -> anyhow::Result<Anchor> = desktop_sample;
+        let host = AnchorRect {
+            x: -1600.,
+            y: -50.,
+            width: 1500.,
+            height: 900.,
+        };
+        let tab = || TabRect {
+            x: 100.5,
+            y: 20.,
+            width: 1000.,
+            height: 200.,
+        };
+        assert_eq!(
+            physical_slot(tab(), host, 1.5),
+            Some(AnchorRect {
+                x: -1449.,
+                y: -20.,
+                width: 1349.,
+                height: 300.
+            })
+        );
+        assert!(physical_slot(tab(), host, 0.).is_none());
+    }
     #[test]
     fn clips_to_viewport_and_rejects_hidden_or_invalid_geometry() {
         assert_eq!(

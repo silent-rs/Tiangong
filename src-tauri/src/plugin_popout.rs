@@ -1942,7 +1942,6 @@ pub(crate) fn with_bridge_window<T>(
 }
 
 /// Never take a layout destination from plugin JS. The bridge sets this on its worker.
-#[cfg(target_os = "macos")]
 pub(crate) fn layout_window() -> Option<String> {
     CALLER.with(|caller| {
         let origin = caller.borrow();

@@ -10580,6 +10580,7 @@ dependencies = [
  "objc2-foundation",
  "open",
  "psl",
+ "raw-window-handle",
  "reqwest 0.13.4",
  "rustls",
  "rustls-native-certs",
@@ -10924,6 +10925,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "block2",
+ "gdkx11",
  "gtk",
  "objc2",
  "objc2-app-kit",
@@ -10937,7 +10939,9 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "wry",
+ "x11-dl",
 ]
 
 [[package]]

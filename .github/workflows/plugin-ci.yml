@@ -645,6 +645,9 @@ jobs:
           runner=()
           if [[ "$RUNNER_OS" == Linux ]]; then runner=(xvfb-run -a); fi
           "${runner[@]}" cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --example browser-preview -- --tools
+          if [[ "$RUNNER_OS" != macOS ]]; then
+            "${runner[@]}" cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --example browser-preview -- --dock-test
+          fi
       - name: Lint sidecar on Linux
         if: runner.os == 'Linux'
         env:

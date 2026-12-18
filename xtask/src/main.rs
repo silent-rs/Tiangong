@@ -272,7 +272,7 @@ const PLUGIN_CREATOR: PluginConfig = PluginConfig {
 const BROWSER: PluginConfig = PluginConfig {
     id: "browser",
     name: "Browser",
-    description: "独立浏览器窗口，macOS 支持跟随停靠",
+    description: "独立浏览器窗口，支持 macOS、Windows 和 Linux X11 跟随停靠",
     protocol_crate: None,
     sidecar_crate: Some("tiangong-plugin-browser-sidecar"),
     sidecar_artifact: Some("tiangong-plugin-browser-sidecar"),
