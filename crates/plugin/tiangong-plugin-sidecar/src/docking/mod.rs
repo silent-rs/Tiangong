@@ -10,6 +10,7 @@ use tao::{
     window::{Window, WindowId},
 };
 mod display_clock;
+mod hints;
 mod window_tracking;
 use display_clock::{DisplayClock, FrameTick};
 
@@ -111,6 +112,11 @@ impl Placement {
         }
     }
 }
+fn diagnostics() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TIANGONG_DOCK_TRACE").as_deref() == Ok("1"))
+}
+
 fn tracking_foreground(host_pid: u32) -> bool {
     NSWorkspace::sharedWorkspace()
         .frontmostApplication()
@@ -588,7 +594,27 @@ fn same_origin(a: NSPoint, b: NSPoint) -> bool {
     (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
 }
 
-/// 每个进程一个驱动。显示帧是拖动期间的唯一正常节拍；定时器只兜底。
+/// 原生变化提示和显示帧合并消费，定时器兜底。
+#[derive(Default)]
+struct Wake {
+    hints: hints::Hints,
+    earliest_move: Option<Instant>,
+    retry_stack: Option<Instant>,
+}
+
+impl WindowTiming {
+    fn wake_for_hint(&mut self, now: Instant, stack: bool) {
+        if stack {
+            // 激活提示可能早于 WindowServer 提交新层级，下一帧再核验一次。
+            self.next_stack = now;
+            self.next = now;
+            self.wake.retry_stack = Some(now + TRACKING_TICK);
+        } else {
+            self.next = self.next.min(self.wake.earliest_move.unwrap_or(now));
+        }
+    }
+}
+
 pub struct DockDriver {
     next: Instant,
 }
@@ -601,6 +627,7 @@ impl Default for DockDriver {
 }
 
 struct WindowTiming {
+    wake: Wake,
     next: Instant,
     next_stack: Instant,
     was_dragging: bool,
@@ -611,6 +638,7 @@ impl Default for WindowTiming {
         let now = Instant::now();
         Self {
             next: now,
+            wake: Wake::default(),
             next_stack: now,
             was_dragging: false,
             drag: DragClock {
@@ -630,7 +658,10 @@ impl WindowTiming {
     ) -> Option<bool> {
         let edge = dragging != self.was_dragging;
         self.was_dragging = dragging;
-        if !edge && !tick.ready && now < self.next {
+        // A display callback just after a move hint must not undo the projected
+        // position with a second, identical measurement. Never defer button edges.
+        let fresh_frame = tick.ready && self.wake.earliest_move.is_none_or(|at| now >= at);
+        if !edge && !fresh_frame && now < self.next {
             if !dragging {
                 self.next = self.next.min(now + tracking_interval(native, || false));
             }
@@ -638,6 +669,10 @@ impl WindowTiming {
         }
         // Do not query the complete z-order on every display frame. Check at both
         // drag edges and periodically on a display tick; geometry still updates on every frame.
+        if self.wake.retry_stack.is_some_and(|at| now >= at) {
+            self.wake.retry_stack = None;
+            self.next_stack = now;
+        }
         let check_stack = edge || now >= self.next_stack;
         if check_stack {
             self.next_stack = now
@@ -650,6 +685,10 @@ impl WindowTiming {
         self.next = tick
             .deadline
             .unwrap_or_else(|| now + tracking_interval(native, || dragging && !tick.retry));
+        self.wake.earliest_move = Some(now + Duration::from_millis(4));
+        if let Some(at) = self.wake.retry_stack {
+            self.next = self.next.min(at);
+        }
         Some(check_stack)
     }
 }
@@ -666,12 +705,31 @@ impl DockDriver {
         let mut pressed = None;
         self.next = now + IDLE_TICK;
         for window in windows {
+            let source = window
+                .anchor
+                .filter(|lease| window.follow && lease.until > now)
+                .and_then(|lease| lease.target)
+                .map(|target| (host_pid, target.number));
+            window.timing.wake.hints.listen(source);
+            let hint = window.timing.wake.hints.take();
+            if let Some(stack) = hint {
+                window.timing.wake_for_hint(now, stack);
+            }
             let native = window.tracks_native_position();
             let dragging =
                 native && *pressed.get_or_insert_with(|| NSEvent::pressedMouseButtons() & 1 != 0);
             let tick = window.timing.drag.tick(Some(window.id()), dragging, now);
+            let frame = tick.ready;
             if let Some(stack) = window.timing.schedule(now, native, dragging, tick) {
+                let trace = (source.is_some() && diagnostics()).then(Instant::now);
                 window.refresh_tracking(host_pid, stack, dragging);
+                if let Some(start) = trace {
+                    eprintln!(
+                        "dock hint={hint:?} frame={frame} drag={dragging} stack={stack} mode={:?} refresh_us={}",
+                        window.mode,
+                        start.elapsed().as_micros()
+                    );
+                }
             }
             let retain = dragging && window.tracks_native_position();
             window.timing.drag.retain(&window.window, retain);
@@ -719,6 +777,40 @@ mod tests {
         assert!(!original.same_layout(next));
     }
 
+    #[test]
+    fn native_hints_preempt_polling_without_repeating_geometry_or_stack_queries() {
+        let mut timing = WindowTiming::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let tick = || FrameTick {
+            ready: true,
+            ..Default::default()
+        };
+        assert_eq!(timing.schedule(start, true, true, tick()), Some(true));
+        timing.wake_for_hint(at(1), false);
+        assert_eq!(
+            timing.schedule(at(1), true, true, FrameTick::default()),
+            None
+        );
+        assert_eq!(timing.next, at(4));
+        assert_eq!(
+            timing.schedule(at(4), true, true, FrameTick::default()),
+            Some(false)
+        );
+        assert_eq!(timing.schedule(at(5), true, true, tick()), None);
+        timing.wake_for_hint(at(6), true);
+        assert_eq!(timing.schedule(at(6), true, true, tick()), Some(true));
+        assert_eq!(timing.schedule(at(7), true, false, tick()), Some(true));
+        assert_eq!(timing.next, at(22));
+        assert_eq!(
+            timing.schedule(at(22), true, false, FrameTick::default()),
+            Some(true)
+        );
+        assert_eq!(
+            timing.schedule(at(38), true, false, FrameTick::default()),
+            Some(false)
+        );
+    }
     #[test]
     fn drag_moves_on_each_frame_but_coalesces_stack_queries() {
         let mut driver = WindowTiming::default();

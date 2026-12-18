@@ -7,6 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+/// Darwin 通知仅提示重新采样，不传递坐标、权限或生命周期指令。
+#[cfg(target_os = "macos")]
+pub fn dock_notification(pid: u32, window: isize, stack: bool) -> std::ffi::CString {
+    let kind = if stack { "stack" } else { "move" };
+    std::ffi::CString::new(format!("rs.silent.tiangong.dock.{pid}.{window}.{kind}"))
+        .expect("ASCII notification name")
+}
+
 /// 通用 sidecar 协议版本。
 pub const PROTOCOL_VERSION: &str = "0.1.0";
 /// 由运行时发起的健康检查操作。

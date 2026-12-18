@@ -143,6 +143,60 @@ fn macos_sample(app: &tauri::AppHandle, rect: TabRect) -> anyhow::Result<Anchor>
     Ok(receive.recv_timeout(std::time::Duration::from_millis(300))?)
 }
 
+/// Install once for the desktop process. AppKit posts during live tracking too,
+/// without waiting for the webview or Tauri's next event batch.
+#[cfg(target_os = "macos")]
+pub fn install_window_hints() {
+    use objc2_app_kit::*;
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    use std::ptr::NonNull;
+    use tiangong_plugin_runtime::protocol::dock_notification;
+
+    unsafe extern "C" {
+        fn notify_post(name: *const std::ffi::c_char) -> u32;
+    }
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: AppKit exports immutable notification names for the process lifetime.
+    let events = unsafe {
+        [
+            (NSWindowDidBecomeKeyNotification, true),
+            (NSWindowDidChangeOcclusionStateNotification, true),
+            (NSWindowDidMiniaturizeNotification, true),
+            (NSWindowDidDeminiaturizeNotification, true),
+            (NSWindowWillCloseNotification, true),
+            (NSWindowDidMoveNotification, false),
+            (NSWindowDidResizeNotification, false),
+        ]
+    };
+    for (name, stack) in events {
+        let handler = block2::RcBlock::new(move |ptr: NonNull<NSNotification>| {
+            if objc2::MainThreadMarker::new().is_none() {
+                return;
+            }
+            // SAFETY: the notification is live throughout this synchronous callback.
+            let Some(object) = (unsafe { ptr.as_ref() }).object() else {
+                return;
+            };
+            let Some(window) = object.downcast_ref::<NSWindow>() else {
+                return;
+            };
+            let number = window.windowNumber();
+            if number > 0 {
+                let key = dock_notification(std::process::id(), number, stack);
+                // SAFETY: notify_post borrows this NUL-terminated name only for the call.
+                // Hints are best effort; the consumer always retains its polling fallback.
+                unsafe { notify_post(key.as_ptr()) };
+            }
+        });
+        // SAFETY: the center retains these process-lifetime observers. Each block
+        // captures only a boolean, not the application or any particular window.
+        unsafe {
+            let _observer =
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &handler);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

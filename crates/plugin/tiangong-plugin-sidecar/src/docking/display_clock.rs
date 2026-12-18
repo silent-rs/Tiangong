@@ -19,12 +19,14 @@ struct FrameSignal {
     /// 最近一次回调携带的显示时间戳（秒）；0 表示还没收到过。
     latest: f64,
     pending: bool,
+    received: Option<Instant>,
     period: f64,
 }
 
 impl FrameSignal {
     fn record(&mut self, timestamp: f64) {
         self.latest = timestamp;
+        self.received = Some(Instant::now());
         self.pending = true;
     }
 
@@ -34,6 +36,14 @@ impl FrameSignal {
         let age = now_timestamp - self.latest;
         let fresh =
             pending && self.latest > 0.0 && (0.0..=FRAME_TIMEOUT.as_secs_f64()).contains(&age);
+        let delay = self
+            .received
+            .take()
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or_default();
+        if pending && super::diagnostics() {
+            eprintln!("dock frame callback_us={} fresh={fresh}", delay.as_micros());
+        }
         FrameTick {
             ready: fresh,
             // 按当前屏幕的实际周期等下一帧；晚半帧才由定时器接管。
@@ -43,7 +53,7 @@ impl FrameSignal {
                 } else {
                     FRAME_TIMEOUT
                 };
-                now + timeout
+                now + timeout.saturating_sub(delay).max(Duration::from_millis(4))
             }),
             retry: false,
         }
@@ -132,6 +142,7 @@ mod tests {
         // 只有最新一次回调生效。
         signal.record(T0);
         signal.record(T0 + 0.008);
+        signal.received = Some(start + Duration::from_millis(8));
         let tick = signal.take(start + Duration::from_millis(8), T0 + 0.008);
         assert!(tick.ready);
         assert_eq!(
@@ -154,6 +165,18 @@ mod tests {
         assert!(stale.deadline.is_none());
     }
 
+    #[test]
+    fn callback_delay_does_not_push_the_fallback_out_another_frame() {
+        let now = Instant::now();
+        let mut signal = FrameSignal {
+            period: 0.016,
+            ..Default::default()
+        };
+        signal.record(T0);
+        signal.received = Some(now);
+        let tick = signal.take(now + Duration::from_millis(10), T0 + 0.010);
+        assert_eq!(tick.deadline, Some(now + Duration::from_millis(24)));
+    }
     #[test]
     fn fallback_follows_display_period_and_does_not_preempt_the_next_frame() {
         let now = Instant::now();

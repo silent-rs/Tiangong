@@ -21,6 +21,8 @@
   button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex: 0 0 auto; height: 28px; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; padding: 0 8px; cursor: pointer; }
   button:hover:not(:disabled), button[aria-pressed="true"] { background: var(--muted); }
   button:disabled { opacity: .38; cursor: default; }
+  /* Loading blocks annotation without pulsing its opacity on every navigation. */
+  [data-action="annotate"][data-page="true"]:disabled { opacity: 1; }
   .icon { width: 28px; padding: 0; }
   .zoom { width: 42px; color: var(--dim); font-variant-numeric: tabular-nums; }
   svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -228,6 +230,7 @@ window.updateToolbar = ({url, title, message, zoom, loading, back, forward, foll
   buttons.zoomReset.textContent = `${Math.round(zoom * 100)}%`;
   buttons.toggleDock.hidden = !previewDock;
   buttons.toggleDock.textContent = follow ? '弹出 Tab' : '收回 Tab';
+  buttons.annotate.dataset.page = String(!buttons.reload.disabled);
   buttons.annotate.disabled = loading || buttons.reload.disabled;
   buttons.annotate.title = annotating ? '关闭批注' : '开启批注';
   buttons.annotate.setAttribute('aria-label', buttons.annotate.title);

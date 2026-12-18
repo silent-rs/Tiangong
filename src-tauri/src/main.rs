@@ -211,6 +211,8 @@ fn run_gui() {
 
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
+            #[cfg(target_os = "macos")]
+            tiangong_app::plugin_window_anchor::install_window_hints();
             setup_tray(app)?;
 
             // macOS 后台悬停监听：窗口未激活时向前端下发鼠标位置与后台首击

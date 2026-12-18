@@ -22,6 +22,8 @@ scru128 = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = { optional = true, version = "0.6" }
+dispatch2 = { optional = true, version = "0.3" }
 core-foundation = { optional = true, version = "0.10" }
 core-graphics = { optional = true, version = "0.25" }
 tao = { optional = true, version = "=0.37.2" }
@@ -31,7 +33,7 @@ objc2-foundation = { optional = true, version = "0.3", default-features = false,
 objc2-quartz-core = { optional = true, version = "0.3", default-features = false, features = ["CADisplayLink", "CABase", "objc2-core-foundation"] }
 
 [features]
-docking = ["dep:core-foundation", "dep:core-graphics", "dep:tao", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-quartz-core"]
+docking = ["dep:block2", "dep:dispatch2", "dep:core-foundation", "dep:core-graphics", "dep:tao", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-quartz-core"]
 # 读取用户模型配置（models.json）并解析模型端点。
 model = ["dep:tiangong-llm", "dep:tiangong-config"]
 

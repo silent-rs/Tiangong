@@ -168,3 +168,22 @@ it('历史按 20 条追加，探测的第 21 条不会遗漏或重复；滚动�
   expect(rows.lastElementChild?.textContent).toContain('第20条');
   expect(document.querySelector<HTMLButtonElement>('#next')!.hidden).toBe(true);
 });
+
+it('批注加载期间保持页面外观标记但禁止操作，完成后恢复操作', () => {
+  const bar = mountToolbar();
+  const button = bar.button('annotate');
+  bar.update();
+  expect(button.dataset.page).toBe('false');
+  expect(button.disabled).toBe(true);
+  for (const loading of [false, true, true, false]) {
+    bar.update({ url: 'https://example.org/', loading });
+    expect(button.dataset.page).toBe('true');
+    expect(button.disabled).toBe(loading);
+    const before = bar.messages.length;
+    button.click();
+    expect(bar.messages.length).toBe(before + (loading ? 0 : 1));
+  }
+  bar.update();
+  expect(button.dataset.page).toBe('false');
+  expect(button.disabled).toBe(true);
+});
