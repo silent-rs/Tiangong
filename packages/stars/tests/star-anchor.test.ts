@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bootstrapStars, type StarAnchorElement } from '../src';
 
 describe('<star-anchor> 原生 Web Component 端到端行为', () => {
@@ -402,6 +402,73 @@ describe('<star-anchor> 原生 Web Component 端到端行为', () => {
     const defaultA = document.getElementById('default-a') as StarAnchorElement;
     expect(defaultA.focusContent({ preventScroll: true })).toBe(true);
     expect(document.activeElement).toBe(document.getElementById('default-btn'));
+
+    runtime.dispose();
+  });
+
+  it('ShadowHost 注入 registerTabPresentation 与 sampleTabAnchor 并在卸载时自动释放', async () => {
+    const runtime = bootstrapStars();
+    const { engine } = runtime;
+
+    const el = document.createElement('star-anchor') as StarAnchorElement;
+    el.setAttribute('name', 'tab.dockable');
+    document.body.appendChild(el);
+
+    const reported: string[] = [];
+    const disposed = vi.fn();
+    let registeredHandler: ((p: 'docked' | 'window') => Promise<void>) | null = null;
+    const sampleTabAnchor = vi.fn(async () => ({
+      state: 'tracked',
+      window_number: 7,
+      host_pid: 42,
+      rect: { x: 10, y: 20, width: 300, height: 200 },
+    }));
+
+    const unmount = engine.mount({
+      id: 'shadow.dockable',
+      ownerId: 'p1',
+      anchor: 'tab.dockable',
+      op: 'replace',
+      trust: 'trusted',
+      render: {
+        kind: 'shadow',
+        html: `
+          <div id="sampled"></div>
+          <script>
+            const report = registerTabPresentation(async (presentation) => {
+              report(presentation);
+            });
+            void sampleTabAnchor().then((anchor) => {
+              pluginRoot.getElementById('sampled').textContent = anchor.state + ':' + anchor.window_number;
+            });
+          </script>
+        `,
+        registerTabPresentation(handler) {
+          registeredHandler = handler;
+          return {
+            report(status) {
+              reported.push(status);
+            },
+            dispose: disposed,
+          };
+        },
+        sampleTabAnchor,
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(sampleTabAnchor).toHaveBeenCalledTimes(1);
+    const shadowHost = el.shadowRoot!.querySelector('[data-star-shadow-host]') as HTMLElement;
+    expect(shadowHost.shadowRoot!.getElementById('sampled')?.textContent).toBe('tracked:7');
+    expect(registeredHandler).not.toBeNull();
+
+    await registeredHandler!('window');
+    expect(reported).toEqual(['window']);
+    expect(disposed).not.toHaveBeenCalled();
+
+    unmount();
+    expect(disposed).toHaveBeenCalledTimes(1);
 
     runtime.dispose();
   });

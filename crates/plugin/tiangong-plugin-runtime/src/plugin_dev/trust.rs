@@ -144,6 +144,8 @@ pub struct ImportSummary {
     pub name: Option<String>,
     /// 清单声明的权限（安装后即生效的授权面）。
     pub permissions: Vec<String>,
+    /// Verified publisher of the original package, if already signed.
+    pub publisher: Option<String>,
     pub file_count: u64,
     pub total_bytes: u64,
     /// 暂存副本对应的 inbox 来源目录（仅用于展示）。

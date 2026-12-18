@@ -118,6 +118,21 @@
   }
 }
 
+/* Mask the composited shell, not the slot: intermediate panels also paint backgrounds.
+   Unlike clip-path, a mask keeps the slot hit-testable for visibleTabRect(). */
+@supports (mask-composite: exclude) or (-webkit-mask-composite: xor) {
+  body[data-native-aperture] {
+    background-color: transparent;
+  }
+  body[data-native-aperture] > #root {
+    min-height: 100vh;
+    background-color: hsl(var(--background));
+    -webkit-mask: linear-gradient(black, black), linear-gradient(black, black) var(--native-slot) no-repeat;
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(black, black), linear-gradient(black, black) var(--native-slot) no-repeat;
+    mask-composite: exclude;
+  }
+}
 /* 手机 H5（远程模式）：高度跟随可视视口（软键盘弹出时不把输入区顶出屏幕），
    页面本身不滚动、不回弹；输入控件字号不小于 16px，避免 iOS 聚焦时自动放大。 */
 @layer base {

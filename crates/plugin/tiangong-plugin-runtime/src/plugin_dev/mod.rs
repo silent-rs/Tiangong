@@ -315,8 +315,8 @@ fn sign_staged_with_user_key(
 
 // ── import（inbox 收件箱）──
 
-/// 从收件箱导入插件：staging 暂存 → 清单校验 → 摘要用户确认 → 用户密钥
-/// 签名 → 导入正式目录。
+/// 从收件箱导入插件：暂存 → 校验清单与现有签名 → 摘要用户确认 → 导入。
+/// 已签包保留验证过的签名，只有未签包才由宿主以用户密钥签名。
 ///
 /// 与 [`install`] 的授权差异：install 的免确认依据是「宿主观察到的真实
 /// 构建指纹」；inbox 产物来源不受控（沙箱内进程也能写入收件箱），因此
@@ -329,6 +329,14 @@ fn import_from_inbox(
     plugin_id: &str,
 ) -> Result<InstallResult> {
     trust::ensure_trusted_installer(storage_root, caller_plugin_id)?;
+    import_confirmed_inbox(storage_root, plugin_id, trust::confirm_import)
+}
+
+fn import_confirmed_inbox(
+    storage_root: &Path,
+    plugin_id: &str,
+    confirm: impl FnOnce(&trust::ImportSummary) -> Result<()>,
+) -> Result<InstallResult> {
     // 插件 ID 即收件箱子目录名；复用数据目录同款路径段校验，拒绝
     // `..`/`/` 等以收件箱为跳板的路径逃逸。
     let mut components = std::path::Path::new(plugin_id).components();
@@ -357,19 +365,23 @@ fn import_from_inbox(
             manifest.id
         );
     }
+    let publisher = inbox_publisher(staged.path(), &manifest)?;
     let (file_count, total_bytes) = count_tree(staged.path());
     let summary = trust::ImportSummary {
         plugin_id: manifest.id.clone(),
         version: manifest.version.clone(),
         name: manifest.name.clone(),
         permissions: manifest.permissions.clone(),
+        publisher: publisher.clone(),
         file_count,
         total_bytes,
         source: inbox_dir.clone(),
     };
-    trust::confirm_import(&summary)?;
-    // 批准后与 install 同链：内容清单双向校验 + 用户密钥签名 + 导入。
-    sign_staged_with_user_key(storage_root, staged.path(), &manifest)?;
+    confirm(&summary)?;
+    // 已签包不改变信任来源；验签失败也不能降级为本机签名。
+    if publisher.is_none() {
+        sign_staged_with_user_key(storage_root, staged.path(), &manifest)?;
+    }
     let status = crate::registry::import_staged_plugin(storage_root, staged.path())?;
     tracing::info!(
         plugin = %status.id,
@@ -382,6 +394,13 @@ fn import_from_inbox(
         state: status.state,
         enabled: status.enabled,
     })
+}
+
+fn inbox_publisher(staged_path: &Path, manifest: &PluginManifest) -> Result<Option<String>> {
+    Ok(
+        crate::signature::verify_signed_release(staged_path, manifest)?
+            .map(|release| release.publisher),
+    )
 }
 
 /// 递归统计目录的文件数与总字节数（摘要展示用；跟随普通目录，跳过

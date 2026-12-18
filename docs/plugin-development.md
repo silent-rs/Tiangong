@@ -62,6 +62,31 @@ cargo run -p xtask -- build-plugin <id>
 - 桥接调用（storage / plugin.*）与主题跟随正常；
 - 修改代码后重新 `yarn package`，对已装插件热加载或重新导入新版本。
 
+#### 本地测试包准备脚本
+
+从仓库根运行，明确指定插件项目目录和已有的天工根。这是开发者在自己的 shell 中使用的工具：
+需要签名私钥和该根目录的写权限，不经过宿主的原生确认框。
+
+```sh
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> [--key <签名私钥文件>]
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> --package <已有官方签名包目录>
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> --reuse
+sh scripts/prepare-local-plugin.sh <项目目录> <天工根> --status
+```
+
+默认调用项目的 `yarn package --output <临时目录>`；签名私钥取 `--key`，否则取
+`TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PATH`（密码经 `TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD`）。
+请只对信任的本地项目使用。打包脚本不支持 `--output` 时，请先按项目说明打包，再用 `--package` 指定产物。
+`--reuse` 安装收件箱 `plugins/.inbox/<插件 ID>` 中的已有包，不重新构建，也不比较最新源码。
+
+脚本仅接受官方签名包：包先复制到 `plugins/.transactions/` 下的暂存副本，`xtask verify-official-release`
+官方公钥验签与全部制品哈希校验通过后，才原子改名到 `<天工根>/plugins/<插件 ID>`；验签不过不落盘。
+已存在同 ID 插件时按宿主升级协议替换：旧目录整体移入 `plugins/.rollback/<插件 ID>`，`runtime`、
+`logs`、`data` 与停用标记由新版本接管，`.verifications` 记录随之失效（宿主启动后补验证 sidecar 能力）；
+新版本不得低于已安装版本，卸载后只剩 `data/` 的目录按全新安装接管，其他异常残留拒绝处理；任一步失败
+恢复原目录。安装不是热加载：正在使用该根目录的天工实例需重启才会加载新版本。`--status` 只读复核正式
+目录中的版本、启用状态、签名与制品哈希，未就绪时返回非零。
+
 ### 5. 分发（后续）
 
 CI 打包（GitHub Actions）与 OSS 目录发布属后续发布流程，开发期不涉及；
@@ -605,6 +630,14 @@ registerCleanup(stop);
 - 全局视图跟随当前会话；绑定会话的 Slot（含投射到外部 DOM 的视图）仅在该会话活跃时接收其状态。工作台不受会话限制。隐藏期间停发，恢复时仅补发尚未收到的最新值。
 - 公共频道直接从本窗口 `StateHub` 读取。受控频道经 Rust `bridge_subscribe` 鉴权，插件集变更时暂停并复核，拒绝后停止。`state.*` 不登记后端推流，不通过 Sidecar 轮询。临时 A2UI 仍只开放 `state.workbench`。主动调用宿主能力的权限不变。
 - 此接口不向旧容器推流，不提供跨窗口同步、后台会话查询或共享写入。
+
+### 原生窗口型 Tab
+
+仅在支持该协议的 macOS 桌面宿主使用。`extension.tab` 保持 `sandbox: "shadow"` 的既有信任要求和 `instance_resources: true`，入口 `<head>` 声明 `<meta name="stars-data" content="native-window-v1">`。Host 只读取声明，不挂载 Stars 视图或执行入口脚本；这不会授予额外权限。旧宿主不支持此声明，需要配套升级。
+
+- 原生标签与其他 App 一样由宿主 Pop 负责拆分、合并、融合回主窗口和关闭，不注册自管弹出按钮。Stars 数据桥发送 `sidecar.syncAnchor {session_id, instance_id, anchor, theme}`，宿主校验窗口归属后补充 `layout_owner` 与 `layout_seq`，防止旧窗口的延迟消息覆盖新布局。锚点结构见 SDK `TabAnchor`，返回 `{mode: "tracked" | "hidden" | "window", follow: boolean}`。
+- 持窗端开启 `tiangong-plugin-sidecar` 的 `docking` feature。`DockWindow::new(window, content)` 包装隐藏的 Tao 窗口，`DockContent::layout` 只布局客户区。解析 `LayoutOrigin`，用 `accepts` 校验顺序，`occupies` 限定同一宿主窗口的互斥范围，`sync_anchor` 应用布局。宿主 PID 来自启动环境。主线程在 `MainEventsCleared` 用 `DockDriver::update` 返回值设置 `WaitUntil`。每个主窗或 Pop 都可有自己的活动锚点。
+- 生命周期按下节处理。参考 `plugins/tiangong-plugin-browser/sidecar/src/desktop.rs`，插件只需处理业务实例、内容和协议分发。
 
 ### 实例资源与生命周期（`instance_resources`）
 

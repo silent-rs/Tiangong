@@ -235,8 +235,11 @@ fn sidecar_connection_inner(
     }
     // 沙箱策略由宿主权威策略表决定（RFC 0017 透明执行封套）：
     // 不读 manifest 的 sandbox / sandbox_network（插件自声明是提权通道）。
-    let official_signed =
-        signed_release.is_some_and(|release| release.publisher == crate::trust::OFFICIAL_PUBLISHER);
+    let official_signed = signed_release
+        .is_some_and(|release| release.publisher == crate::trust::OFFICIAL_PUBLISHER)
+        && !(cfg!(target_os = "macos")
+            && installed.manifest.id == "browser"
+            && interpreter.is_some());
     let host_policy = crate::host_policy::resolve(&installed.manifest.id, official_signed);
     // 宿主对特定执行位（命令执行位）的硬要求：必须官方签名。
     if host_policy.require_official_signature && !official_signed {

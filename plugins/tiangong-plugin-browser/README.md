@@ -1,20 +1,50 @@
 # 浏览器插件（Browser）
 
-浏览器能力的 manifest v2 插件化（阶段 4 完全体雏形）：
-- 工具声明（browser_open/navigate/eval）与 prompt 来自本清单；
-- 工具执行路由到宿主 **webview 容器原语**（`sandbox: webview`，第四种声明式
-  容器——通用中立原语，非浏览器业务代码）；
-- 页面渲染由 webview 原语承载；每个页面直接对应 App 拓展区顶部标签，插件
-  shadow 容器只提供当前页面的地址栏和工具栏，不再维护第二套标签栏。
+## 独立浏览器 sidecar + 宿主原生 Tab 数据桥（#805，0.2.0）
 
-## 开发循环
+浏览器独立 Rust sidecar 在同一原生窗口持有地址栏、工具栏和 WKWebView。入口只声明 `stars-data` 协议；天工通过繁星数据桥管理停靠区，不挂载插件 UI，不执行入口脚本。需要配套支持 `native-window-v1` 的桌面宿主。网页导航只改变刷新图标状态，不增减工具栏高度。
+
+- 与其他 App 共用宿主 Pop 标题栏、拖动拆分、合并和融合回主窗口。只把既有页面换到目标窗口的锚点，不重新创建 WKWebView。主窗和每个 Pop 都可各自显示一个浏览器标签。插件工具栏只在源码 `--dock` 预览提供自管弹出入口。
+- `tiangong-plugin-sidecar/docking` 只在跟随有效宿主锚点时订阅对应进程和窗口的 Darwin 通知。移动和缩放提示触发位置采样；激活和遮挡变化提示立即校验层级，约 16 ms 后复查。提示不携带坐标、不续租、不直接决定显隐。CLI 和独立窗不需要通知。
+- macOS 14+ 拖动时合并 CADisplayLink 与移动提示，按键边沿立即校验层级，持续拖动时约每 32 ms 校验一次。旧宿主、通知不可用或显示帧中断时保留计时器兜底。跨进程窗口不保证同帧合成。排查时可给 sidecar 设置 `TIANGONG_DOCK_TRACE=1`，从 stderr 查看帧回调到消费的等待时间 `callback_us` 和停靠刷新耗时 `refresh_us`；逐帧日志会影响性能，默认关闭。
+- 后台仅在原生锚点有效、区域在宿主内且层级校验通过时保持停靠，不全局置顶。最小化、切换标签或空间时隐藏；全屏无法停靠时保留原生回退。融合回主窗口保留实例；关闭 Pop 标签或整窗走 App 关闭流程。
+- 本版发行包仅提供 macOS Apple Silicon。仅接受 HTTP/HTTPS 与空白页，下载与网页权限请求禁用。工具栏支持在所在主窗或 Pop 新建标签、开启批注和提取框选元素。导航会清空当前批注结果。
+
+### 站点数据与历史
+
+- 仅首次建页时打开数据，不从磁盘恢复标签、网址或 Pop。macOS 14+ 由 `data/browser/profile.json` 记录 WebKit 数据仓 UUID。同一存储根内各对话、标签和 Pop 共用站点登录态，标签和工具目标仍按对话隔离。浏览器进程在最后一个标签关闭后仍持有原生数据仓；进程重启时按原 UUID 重新打开，只有站点允许持久化的数据能跨进程保留。独立存储根首次生成不同 UUID；旧版会话数据仓不自动合并。Cookie、LocalStorage、IndexedDB、缓存由 WebKit 管理，不导出凭据。过期、主动登出、临时 Cookie 仍遵循站点与 WebKit 规则。
+- 旧系统、工具栏及源码预览使用临时数据仓。缩放在各标签间同步并保存为 `data/browser/zoom.json`，首次兼容读取原 `browser-zoom.json`。Cmd/Ctrl 配合 `+`、`-`、`0` 调整或重置，双击比例也可重置。
+- 前进和后退用 WebKit 的当前页导航栈。工具栏的历史列表在同一存储根内跨对话共享，最多 1000 条，按 20 条滚动加载，记录网址、标题与时间，不收录后台抓取、空白页及部分登录回调。首次无新记录文件时兼容读取存储根下的 `browser-history.json`，新记录写入 `data/browser/history.json`。删除和清空只影响新列表，不修改旧文件或站点登录数据。
+
+## 不启动天工：macOS 源码预览
+
+在有图形桌面的 macOS 上，从仓库根运行。预览复用正式插件的窗口、工具栏和 WKWebView，不安装插件，不读取天工配置，也不改变正式插件的签名和启动限制。
 
 ```sh
-yarn package   # 构建 + 组装 release/（导入天工验证）
+# 独立浏览器窗，打开内置测试页
+cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --example browser-preview
+
+# 模拟停靠：在测试页输入文字，再弹出、重新停靠，检查输入是否保留
+cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --example browser-preview -- --dock
+
+# 用真实 WKWebView 和本机测试页验证 11 个工具
+cargo run --locked -p tiangong-plugin-browser-sidecar --features dev-preview --example browser-preview -- --tools
 ```
+
+独立预览也可在命令末尾加 `-- --url https://example.org` 打开指定网页。`--tools` 只访问监听于 `127.0.0.1` 的内置测试页，逐项打印结果；全部通过时汇总 11 项，失败返回非零状态。
+
+## 在隔离的天工中验证
+
+```sh
+sh scripts/prepare-local-plugin.sh plugins/tiangong-plugin-browser /tmp/tiangong-root --key <官方签名私钥文件>
+TIANGONG_STORAGE_ROOT=/tmp/tiangong-root cargo tauri dev --no-watch
+```
+
+通用用法见[插件开发指南](../../docs/plugin-development.md#本地测试包准备脚本)。
 
 ## 与宿主的协议
 
-- 权限：`webview.use`（容器原语）+ `tool.provide`
-- 桥接方法：`webview.navigate` / `webview.eval` 等（原语白名单）
-- 容器：UI 贡献声明 `sandbox: "webview"`，页面生命周期由 App 顶部标签统一管理
+- 权限：`tool.provide` + `sidecar.invoke` + `bridge.call` + `app.use`
+- 入口：`sandbox: "shadow"` 沿用已授权的入口类型，`<meta name="stars-data" content="native-window-v1">` 选择无脚本原生模式；`open_mode: "multi"` + `instance_resources: true`。
+- 宿主通过 `window-anchor.sample` 计算激活实例的锚点，按窗口下发 `sidecar.syncAnchor`；插件只实现客户区布局，见[接入说明](../../docs/plugin-development.md#原生窗口型-tab)。
+- 资源协议：`instanceClosed` / `listInstances`

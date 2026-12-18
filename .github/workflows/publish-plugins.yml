@@ -126,13 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-latest
-            plugin_platform: darwin-aarch64
-          - runner: ubuntu-22.04
-            plugin_platform: linux-x86_64
-          - runner: windows-latest
-            plugin_platform: windows-x86_64
+        include: ${{ fromJSON(needs.resolve-plugin.outputs.plugin_id == 'browser' && '[{"runner":"macos-latest","plugin_platform":"darwin-aarch64"}]' || '[{"runner":"macos-latest","plugin_platform":"darwin-aarch64"},{"runner":"ubuntu-22.04","plugin_platform":"linux-x86_64"},{"runner":"windows-latest","plugin_platform":"windows-x86_64"}]') }}
 
     steps:
       - name: Checkout
@@ -422,6 +416,9 @@ jobs:
           # 原生 sidecar 插件期望三平台完整（签名数量 3）。
           if [[ "$RELEASE_KIND" == "interpreter-sidecar" ]]; then
             export TIANGONG_PLUGIN_EXPECTED_PLATFORMS=any
+            expected_signatures=1
+          elif [[ "$PLUGIN_ID" == "browser" ]]; then
+            export TIANGONG_PLUGIN_EXPECTED_PLATFORMS=darwin-aarch64
             expected_signatures=1
           else
             export TIANGONG_PLUGIN_EXPECTED_PLATFORMS=darwin-aarch64,linux-x86_64,windows-x86_64

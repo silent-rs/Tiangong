@@ -272,10 +272,10 @@ const PLUGIN_CREATOR: PluginConfig = PluginConfig {
 const BROWSER: PluginConfig = PluginConfig {
     id: "browser",
     name: "Browser",
-    description: "嵌入式浏览器：页面、标签与浏览工具（webview 引擎由宿主提供）",
+    description: "插件自有浏览器窗口：macOS 整 Tab 弹出与跟随停靠",
     protocol_crate: None,
-    sidecar_crate: None,
-    sidecar_artifact: None,
+    sidecar_crate: Some("tiangong-plugin-browser-sidecar"),
+    sidecar_artifact: Some("tiangong-plugin-browser-sidecar"),
     plugin_root: "plugins/tiangong-plugin-browser",
     plugin_manifest: "plugins/tiangong-plugin-browser/plugin.json",
     protocol_manifest: None,
@@ -604,6 +604,9 @@ fn validate_plugin(config: &PluginConfig) -> io::Result<()> {
 }
 
 fn build_plugin(config: &PluginConfig) -> io::Result<()> {
+    if config.id == "browser" && !cfg!(target_os = "macos") {
+        return Err(invalid_input("浏览器 0.2 的原生插件包仅支持 macOS"));
+    }
     let workspace_root = workspace_root();
     validate_versions(&workspace_root, config)?;
 

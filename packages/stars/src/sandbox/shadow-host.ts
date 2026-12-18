@@ -30,7 +30,7 @@ export interface ShadowHostOptions {
 
 /**
  * 受信任插件的 Shadow DOM 容器（仅 `trust: 'trusted'` 放行）：
- * - 向受控脚本注入 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose)`；
+ * - 向受控脚本注入 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose, registerTabPresentation, sampleTabAnchor)`；
  * - Shadow 内可以直接写 `<star-anchor name="...">` 递归声明子锚点，由浏览器原生 CustomElement 接入同一引擎。
  */
 export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandle {
@@ -61,6 +61,7 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
 
   let currentContext = options.initialContext;
   let disposed = false;
+  let tabPresentationBinding: { dispose: () => void } | undefined;
   const cleanups: Array<() => void> = [];
   const contextHandlers = new Set<(ctx: AnchorContext) => void>();
 
@@ -154,6 +155,22 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
 
       if (disposed || scripts.length === 0) return;
 
+      const registerTabPresentation = spec.registerTabPresentation
+        ? (handler: (presentation: 'docked' | 'window') => Promise<void>) => {
+            if (disposed) return () => {};
+            tabPresentationBinding?.dispose();
+            const binding = spec.registerTabPresentation!(handler);
+            tabPresentationBinding = binding;
+            return binding.report;
+          }
+        : undefined;
+      const sampleTabAnchor = spec.sampleTabAnchor
+        ? async () => {
+            if (disposed) return { state: 'hidden' };
+            return spec.sampleTabAnchor!();
+          }
+        : undefined;
+
       const combined = scripts.join('\n;\n');
       const runner = new Function(
         'bridge',
@@ -162,6 +179,8 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         'onHostContextChange',
         'registerCleanup',
         'registerBeforeClose',
+        'registerTabPresentation',
+        'sampleTabAnchor',
         `"use strict";\n${combined}`,
       );
       const returned = runner.call(
@@ -174,6 +193,8 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         (handler: () => void | Promise<void>) => {
           if (!disposed && spec.registerBeforeClose) registerCleanup(spec.registerBeforeClose(handler));
         },
+        registerTabPresentation,
+        sampleTabAnchor,
       );
       if (typeof returned === 'function') {
         registerCleanup(returned as () => void);
@@ -206,6 +227,8 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
     dispose() {
       if (disposed) return;
       disposed = true;
+      tabPresentationBinding?.dispose();
+      tabPresentationBinding = undefined;
       for (const fn of cleanups.reverse()) {
         try {
           fn();

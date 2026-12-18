@@ -788,7 +788,7 @@ pub async fn browser_command_handler(
                 let manager = BrowserManager::from_state(agent_state);
                 let result = tokio::task::spawn_blocking(move || {
                     let js = format!(
-                        "JSON.stringify(window.__tiangong_bridge.locateElement({{query:{}}}))",
+                        "JSON.stringify(window.__tiangong_bridge.locateElementInfo({}))",
                         serde_json::to_string(&query).unwrap_or_default(),
                     );
                     manager

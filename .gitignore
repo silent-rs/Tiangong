@@ -34,3 +34,6 @@ requirements.md
 !docs/readme/video/*.mp4
 # 官网独立仓库（silent-rs/tiangong-website），仅本机保留
 /website/
+
+# Local signed browser development packages
+/plugins/tiangong-plugin-browser/release-tracked*/

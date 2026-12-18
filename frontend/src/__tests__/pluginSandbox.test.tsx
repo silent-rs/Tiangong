@@ -53,6 +53,11 @@ vi.mock('@/hooks/usePluginMask', () => ({
 }));
 
 import { PluginSandbox } from '@/components/PluginSandbox';
+import {
+  RegisteredTabPresentationButton,
+  bindTabPresentation,
+  tabPresentationKey,
+} from '@/components/tabPresentation';
 
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
@@ -97,6 +102,69 @@ beforeEach(() => {
 const shadowHost = () => container?.querySelector<HTMLDivElement>('[data-plugin-shadow-host]');
 
 describe('PluginSandbox 沙箱容器', () => {
+  it('宿主控制指定 Tab 的呈现，插件内容保活，卸载后移除动作', async () => {
+    const html = `<body><input aria-label="插件输入"><script>
+      const report = registerTabPresentation(async (presentation) => {
+        await bridge.call('plugin.present', JSON.stringify({ presentation, id: hostContext.app.instance_id }));
+        report(presentation);
+      });
+    </script></body>`;
+    const view = (mountPlugin: boolean) => <>
+      <RegisteredTabPresentationButton presentationKey={tabPresentationKey('test', 'main', 'present-session', 'present-a')} />
+      <RegisteredTabPresentationButton presentationKey={tabPresentationKey('test', 'main', 'present-session', 'present-b')} />
+      {mountPlugin && <PluginSandbox pluginId="test" contributionId="main" sandbox="shadow"
+        html={html} sessionId="present-session" instanceId="present-a" visible />}
+    </>;
+    await render(view(true));
+    const field = shadowHost()!.shadowRoot!.querySelector<HTMLInputElement>('input')!;
+    field.value = '不重载';
+    const button = () => container!.querySelector<HTMLButtonElement>('button')!;
+    expect(container!.querySelectorAll('button')).toHaveLength(1);
+    expect(button().getAttribute('aria-label')).toBe('弹出标签页');
+    await act(async () => button().click());
+    expect(mocks.bridgeCall).toHaveBeenLastCalledWith(
+      'test',
+      'plugin.present',
+      '{"presentation":"window","id":"present-a"}',
+      'present-session',
+      'present-a',
+    );
+    expect(button().getAttribute('aria-label')).toBe('收回标签页');
+    await act(async () => button().click());
+    expect(mocks.bridgeCall).toHaveBeenLastCalledWith(
+      'test',
+      'plugin.present',
+      '{"presentation":"docked","id":"present-a"}',
+      'present-session',
+      'present-a',
+    );
+    expect(shadowHost()!.shadowRoot!.querySelector('input')).toBe(field);
+    expect(field.value).toBe('不重载');
+    await act(async () => root!.render(view(false)));
+    expect(container!.querySelector('button')).toBeNull();
+  });
+
+  it('不采用过期注册的报告；插件拒绝收回时保留窗口状态', async () => {
+    const stale = bindTabPresentation('present-replaced', async () => {});
+    const current = bindTabPresentation('present-replaced', async () => { throw new Error('锚点不可用'); });
+    try {
+      stale.report('window');
+      stale.dispose();
+      await render(<RegisteredTabPresentationButton presentationKey="present-replaced" />);
+      const button = container!.querySelector<HTMLButtonElement>('button')!;
+      expect(button.getAttribute('aria-label')).toBe('弹出标签页');
+      act(() => current.report('window'));
+      await act(async () => button.click());
+      expect(button.getAttribute('aria-label')).toBe('收回标签页');
+      expect(container!.querySelector('[role="alert"]')?.textContent).toContain('锚点不可用');
+      act(() => current.report('window-hidden'));
+      expect(container!.querySelector('[aria-label="收回标签页"]')).toBeTruthy();
+      expect(container!.querySelector('[aria-label="显示独立窗口"]')).toBeTruthy();
+    } finally {
+      act(() => current.dispose());
+    }
+  });
+
   it('shadow 模式把入口 HTML 注入 shadow root 并以 bridge 参数执行内联脚本', async () => {
     const html = `
       <head><style>.card { color: var(--foreground); }</style></head>

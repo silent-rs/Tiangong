@@ -1,0 +1,33 @@
+[package]
+name = "tiangong-plugin-browser-sidecar"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+async-trait.workspace = true
+objc2 = "0.6"
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebsiteDataStore", "WKWebViewConfiguration"] }
+block2 = "0.6"
+uuid = { version = "1", features = ["v4", "serde"] }
+tempfile.workspace = true
+serde_json.workspace = true
+scru128.workspace = true
+tiangong-plugin-sidecar = { workspace = true, features = ["docking"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tao = "=0.37.2"
+wry = { version = "=0.57.1", default-features = false }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["block2", "NSEvent", "NSWindow", "NSWorkspace", "NSRunningApplication", "libc", "NSGraphics", "objc2-quartz-core"] }
+
+[features]
+dev-preview = []
+
+[[example]]
+name = "browser-preview"
+required-features = ["dev-preview"]

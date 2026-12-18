@@ -17,5 +17,6 @@ export function startWindowDrag(e: MouseEvent) {
   const target = e.target as HTMLElement;
   if (target.tagName === 'INPUT' || target.tagName === 'BUTTON') return;
   if (target.closest('[data-no-drag]')) return;
+  window.dispatchEvent(new Event('tiangong:window-drag'));
   void getCurrentWindow().startDragging();
 }
