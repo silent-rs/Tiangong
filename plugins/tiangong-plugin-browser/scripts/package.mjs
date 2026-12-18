@@ -8,7 +8,9 @@ import { parseArgs } from 'node:util';
 
 const plugin = fileURLToPath(new URL('..', import.meta.url));
 const workspace = resolve(plugin, '../..');
-const binary = 'tiangong-plugin-browser-sidecar';
+const crate = 'tiangong-plugin-browser-sidecar';
+const suffix = process.platform === 'win32' ? '.exe' : '';
+const binary = crate + suffix;
 const { values } = parseArgs({ options: {
   help: { type: 'boolean', short: 'h' },
   output: { type: 'string' },
@@ -32,7 +34,12 @@ function ensureNew(path) {
 const buildEnv = { ...process.env };
 delete buildEnv.TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PATH;
 delete buildEnv.TIANGONG_PLUGIN_SIGNING_PRIVATE_KEY_PASSWORD;
-const target = 'aarch64-apple-darwin';
+const target = {
+  'darwin-arm64': 'aarch64-apple-darwin',
+  'darwin-x64': 'x86_64-apple-darwin',
+  'win32-x64': 'x86_64-pc-windows-msvc',
+  'linux-x64': 'x86_64-unknown-linux-gnu',
+}[`${process.platform}-${process.arch}`];
 const cargo = (args) => execFileSync('cargo', args, { cwd: workspace, env: buildEnv, stdio: 'inherit' });
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
 
@@ -44,7 +51,7 @@ function targetDirectory() {
 
 function buildVerifier(targetDir) {
   cargo(['build', '--locked', '--target', target, '-p', 'xtask', '--bin', 'xtask']);
-  return join(targetDir, target, 'debug', 'xtask');
+  return join(targetDir, target, 'debug', 'xtask' + suffix);
 }
 
 function verifyPackage(xtask, directory) {
@@ -83,8 +90,8 @@ function verifyPackage(xtask, directory) {
 }
 
 function main() {
-  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
-    throw new Error('浏览器 0.2 原生包需要 macOS Apple Silicon 的原生构建环境');
+  if (!target) {
+    throw new Error('当前系统或架构没有对应的浏览器原生构建目标');
   }
   if (values['verify-existing'] !== undefined) {
     if (!values['verify-existing'] || values.output !== undefined) {
@@ -103,9 +110,13 @@ function main() {
   const requested = values.output === undefined ? join(plugin, 'release-tracked') : resolve(values.output);
   const release = join(realpathSync(dirname(requested)), basename(requested));
   ensureNew(release);
-  execFileSync('yarn', ['build'], { cwd: plugin, env: buildEnv, stdio: 'inherit' });
+  // Windows Yarn is a .cmd shim; invoke its JS entry through Node when run via yarn package.
+  const yarn = process.env.npm_execpath;
+  execFileSync(yarn ? process.execPath : 'yarn', yarn ? [yarn, 'build'] : ['build'], {
+    cwd: plugin, env: buildEnv, stdio: 'inherit',
+  });
   const targetDir = targetDirectory();
-  cargo(['build', '--locked', '--release', '--target', target, '-p', binary, '--bin', binary]);
+  cargo(['build', '--locked', '--release', '--target', target, '-p', crate, '--bin', crate]);
   const xtask = buildVerifier(targetDir);
   const staging = mkdtempSync(join(dirname(release), `.${basename(release)}-stage-`));
   try {

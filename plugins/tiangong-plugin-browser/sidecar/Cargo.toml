@@ -10,21 +10,28 @@ anyhow.workspace = true
 serde = { workspace = true, features = ["derive"] }
 url.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
 async-trait.workspace = true
-objc2 = "0.6"
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebsiteDataStore", "WKWebViewConfiguration"] }
-block2 = "0.6"
 uuid = { version = "1", features = ["v4", "serde"] }
 tempfile.workspace = true
 serde_json.workspace = true
 scru128.workspace = true
 tiangong-plugin-sidecar = { workspace = true, features = ["docking"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
-tao = "=0.37.2"
-wry = { version = "=0.57.1", default-features = false }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["block2", "NSEvent", "NSWindow", "NSWorkspace", "NSRunningApplication", "libc", "NSGraphics", "objc2-quartz-core"] }
+tao = { version = "=0.37.2", default-features = false, features = ["rwh_06", "x11"] }
+wry = { version = "=0.57.1", default-features = false, features = ["os-webview"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+gdkx11 = "0.18"
+x11-dl = "2.21"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebsiteDataStore", "WKWebViewConfiguration"] }
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["block2", "NSEvent", "NSWindow", "NSWorkspace", "NSRunningApplication", "libc", "NSGraphics", "objc2-quartz-core"] }
 [features]
 dev-preview = []
 

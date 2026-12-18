@@ -272,7 +272,7 @@ const PLUGIN_CREATOR: PluginConfig = PluginConfig {
 const BROWSER: PluginConfig = PluginConfig {
     id: "browser",
     name: "Browser",
-    description: "插件自有浏览器窗口：macOS 整 Tab 弹出与跟随停靠",
+    description: "独立浏览器窗口，支持 macOS、Windows 和 Linux X11 跟随停靠",
     protocol_crate: None,
     sidecar_crate: Some("tiangong-plugin-browser-sidecar"),
     sidecar_artifact: Some("tiangong-plugin-browser-sidecar"),
@@ -604,9 +604,6 @@ fn validate_plugin(config: &PluginConfig) -> io::Result<()> {
 }
 
 fn build_plugin(config: &PluginConfig) -> io::Result<()> {
-    if config.id == "browser" && !cfg!(target_os = "macos") {
-        return Err(invalid_input("浏览器 0.2 的原生插件包仅支持 macOS"));
-    }
     let workspace_root = workspace_root();
     validate_versions(&workspace_root, config)?;
 
@@ -962,6 +959,14 @@ fn invalid_data_string(error: minisign::PError) -> io::Error {
     invalid_data(format!("序列化密钥失败: {error}"))
 }
 
+fn signed_binary_name(name: &str, suffix: &str) -> String {
+    if name.ends_with(suffix) {
+        name.to_owned()
+    } else {
+        format!("{name}{suffix}")
+    }
+}
+
 /// 为本地开发插件包生成签名发布清单：`sign-plugin <插件包目录>`。
 ///
 /// 与 CI 的 `build-plugin` 同构：生成 release.json 后用 tauri signer
@@ -998,7 +1003,8 @@ fn sign_plugin(directory: &Path) -> io::Result<()> {
         .and_then(|sidecar| sidecar.get("binary"))
         .and_then(serde_json::Value::as_str)
     {
-        let sidecar_path = directory.join(binary);
+        let binary = signed_binary_name(binary, std::env::consts::EXE_SUFFIX);
+        let sidecar_path = directory.join(&binary);
         release["sidecar"] = serde_json::json!({
             "path": binary,
             "sha256": sha256(&sidecar_path)?,
@@ -2632,6 +2638,13 @@ fn merge_plugin_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_uses_native_suffix_once() {
+        assert_eq!(signed_binary_name("browser", ""), "browser");
+        assert_eq!(signed_binary_name("browser", ".exe"), "browser.exe");
+        assert_eq!(signed_binary_name("browser.exe", ".exe"), "browser.exe");
+    }
 
     /// 手写单文件页面的插件（fs）页面入口与随行资产都要进入暂存目录，否则
     /// 签名清单与 OSS 制品会引用不存在的文件，安装后工具视图或图标丢失。
