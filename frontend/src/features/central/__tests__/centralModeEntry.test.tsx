@@ -119,6 +119,7 @@ vi.mock('@/components/ui/sidebar', () => ({
 }));
 vi.mock('@/components/Toast', () => ({
   useToast: () => ({ showWarning: vi.fn() }),
+  useOptionalToast: () => undefined,
 }));
 vi.mock('@/hooks/useUpdateCheck', () => ({ useUpdateCheck: () => undefined }));
 vi.mock('@/utils/desktopNotification', () => ({

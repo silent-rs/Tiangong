@@ -39,6 +39,7 @@ const ALLOWED: &[&str] = &[
     "append_message",
     "edit_and_resend",
     "cancel_turn",
+    "resume_failed_turn",
     "get_input_cache",
     "set_input_cache",
     "new_session_id",
@@ -249,6 +250,7 @@ mod tests {
             "load_session",
             "load_session_messages",
             "cancel_turn",
+            "resume_failed_turn",
             "get_mention_groups",
         ] {
             assert_eq!(decide(command, &json!({}), &Scope), Decision::Allow);

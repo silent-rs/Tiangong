@@ -33,11 +33,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } fr
 import {
   groupMessages,
   liveRunStartIndex,
+  resumableTurnGroupKey,
   UserMessageGroup,
   AgentTurn,
 } from "./message";
 import { blankViewportRecovery, shouldCompensateItemResize } from "./message/virtualScrollAdjust";
 import { type MentionEditorHandle } from "./MentionEditor";
+import { useOptionalToast } from "./Toast";
 
 /** 每个会话的阅读位置锚点：视口顶部对齐的分组索引 + 离开时是否贴底。
  * 切换会话时按锚点恢复阅读位置（贴底则回到底部保持跟随语义）；
@@ -99,6 +101,8 @@ export function MessageList({
   const switchingSessionId = useStore(s => s.switchingSessionId);
   const remoteHost = isRemoteHost();
   const searchActive = useSearchStore(s => s.searchActive);
+  const continuingTurnId = useStore(s => s.continuingTurnId);
+  const toast = useOptionalToast();
 
   // 用 ref 持有搜索 query 和 matchIndex，避免每次按键导致 MessageList 重渲染
   const searchQueryRef = useRef(useSearchStore.getState().searchQuery);
@@ -309,6 +313,26 @@ export function MessageList({
     () => (streamingGroup ? turnResultByGroupKey.get(streamingGroup.key) : undefined),
     [streamingGroup, turnResultByGroupKey],
   );
+
+  // 最新一条可继续轮次：只有最后一条执行链以 failed / cancelled 收尾的
+  // 轮次提供「继续本轮」；会话执行中不可执行。历史轮次不提供该入口。
+  const resumableGroupKey = useMemo(
+    () => resumableTurnGroupKey(filteredGroups, turnResultByGroupKey, isThinking),
+    [filteredGroups, turnResultByGroupKey, isThinking],
+  );
+
+  // 「继续本轮」：显式接续原轮次（不追加用户消息）；后端未受理时回显原因。
+  const handleContinueTurn = useCallback(async () => {
+    const result = await useStore.getState().continueFailedTurn();
+    if (!result.ok) {
+      toast?.showError('无法继续本轮', result.error);
+    }
+  }, [toast]);
+
+  // 「补充说明后继续」：只把焦点交回输入框，沿用现有发送消息路径补充说明。
+  const handleSupplementTurn = useCallback(() => {
+    window.dispatchEvent(new Event('tiangong:focus-message-input'));
+  }, []);
 
   // 计算 compact 边界
   const nonEditableIds = useMemo(() => {
@@ -1377,6 +1401,10 @@ export function MessageList({
                         turnElapsedMs={turnResultByGroupKey.get(group.key)?.elapsedMs}
                         turnStatus={turnResultByGroupKey.get(group.key)?.status}
                         finalReplyId={turnResultByGroupKey.get(group.key)?.finalReplyId}
+                        canContinue={group.key === resumableGroupKey}
+                        continuing={continuingTurnId != null}
+                        onContinueTurn={resumableGroupKey ? () => { void handleContinueTurn(); } : undefined}
+                        onSupplementTurn={handleSupplementTurn}
                       />
                     </div>
                   );
@@ -1396,6 +1424,10 @@ export function MessageList({
                     turnElapsedMs={streamingTurnResult?.elapsedMs}
                     turnStatus={streamingTurnResult?.status}
                     finalReplyId={streamingTurnResult?.finalReplyId}
+                    canContinue={streamingGroup.key === resumableGroupKey}
+                    continuing={continuingTurnId != null}
+                    onContinueTurn={resumableGroupKey ? () => { void handleContinueTurn(); } : undefined}
+                    onSupplementTurn={handleSupplementTurn}
                   />
                 </div>
               )}

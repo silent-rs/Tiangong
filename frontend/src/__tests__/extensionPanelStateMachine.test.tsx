@@ -103,6 +103,7 @@ vi.mock('@/components/ui/sidebar', () => ({
 // Toast 桩：MainApp 直渲染无 ToastProvider，仅提供窄窗口提示所需的方法
 vi.mock('@/components/Toast', () => ({
   useToast: () => ({ showWarning: vi.fn() }),
+  useOptionalToast: () => undefined,
 }));
 vi.mock('@/hooks/useUpdateCheck', () => ({ useUpdateCheck: () => undefined }));
 vi.mock('@/utils/desktopNotification', () => ({

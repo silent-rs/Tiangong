@@ -972,6 +972,7 @@ fn run_gui() {
             tiangong_app::commands::read_attachment_as_data_url,
             tiangong_app::updater_fallback::check_update_github_fallback,
             tiangong_app::commands::cancel_turn,
+            tiangong_app::commands::resume_failed_turn,
             tiangong_app::commands::get_input_cache,
             tiangong_app::commands::set_input_cache,
             tiangong_app::commands::new_session_id,

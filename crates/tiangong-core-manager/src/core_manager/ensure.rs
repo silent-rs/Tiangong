@@ -367,6 +367,23 @@ impl CoreManager {
             .is_some_and(|core| core.deliver(AgentInputKind::cancel()).is_ok())
     }
 
+    /// 显式继续指定会话的最新轮次（失败或用户主动取消，不追加用户消息）。
+    ///
+    /// 会话无活跃 Core 或 Core 判定当前会话不可继续（忙碌、最新轮次已完成
+    /// 等）时返回可读的失败原因，由调用方直接回显给用户。
+    pub fn resume_failed_turn(&self, session_id: &str) -> Result<(), String> {
+        let core = {
+            let registry = self.registry();
+            registry.get(session_id).cloned()
+        };
+        let Some(core) = core else {
+            return Err("会话无活跃 Core，无法继续本轮".to_string());
+        };
+        core.resume_failed_turn()?;
+        self.touch_activity(session_id);
+        Ok(())
+    }
+
     /// 取回会话 Core（消费，用于持久化或显式切换）。
     pub fn take_core(&self, session_id: &str) -> Option<TiangongCore> {
         let core = self.registry().remove(session_id);

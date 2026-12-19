@@ -125,6 +125,11 @@ impl AgentInputKind {
     pub fn reset_context() -> Self {
         AgentInputKind::Command(CommandInput::ResetContext)
     }
+
+    /// 便捷构造：显式继续当前会话的最新轮次（仅允许 Core 空闲且会话可继续时执行）。
+    pub fn resume_failed_turn() -> Self {
+        AgentInputKind::Command(CommandInput::ResumeFailedTurn)
+    }
 }
 
 // ===== Message 层 =====
@@ -158,6 +163,10 @@ pub enum CommandInput {
     CompressContext,
     /// 清理上下文（仅允许 Core 空闲时执行，LLM 下次只看到 system prompt）。
     ResetContext,
+    /// 显式继续当前会话的最新轮次（仅允许 Core 空闲、且该轮处于失败或用户
+    /// 主动取消状态时执行）。沿用原轮次、已保存上下文与累计耗时，不追加
+    /// 用户消息。
+    ResumeFailedTurn,
 }
 
 /// 工具类注入的统一协议。

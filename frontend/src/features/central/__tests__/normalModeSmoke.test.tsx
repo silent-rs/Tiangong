@@ -67,7 +67,10 @@ vi.mock('@/components/ui/sidebar', () => ({
   SidebarProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
   useSidebar: () => ({ toggleSidebar: vi.fn(), open: false }),
 }));
-vi.mock('@/components/Toast', () => ({ useToast: () => ({ showWarning: vi.fn() }) }));
+vi.mock('@/components/Toast', () => ({
+  useToast: () => ({ showWarning: vi.fn() }),
+  useOptionalToast: () => undefined,
+}));
 vi.mock('@/hooks/useUpdateCheck', () => ({ useUpdateCheck: () => undefined }));
 vi.mock('@/utils/desktopNotification', () => ({
   ensureDesktopNotificationPermission: vi.fn(() => Promise.resolve()),
