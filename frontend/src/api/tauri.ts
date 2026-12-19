@@ -814,6 +814,10 @@ export const api = {
   cancelTurn: (sessionId: string): Promise<boolean> =>
     invoke('cancel_turn', { sessionId }),
 
+  /** 继续当前会话的最新轮次：不追加用户消息，沿用原轮次、上下文与累计耗时。 */
+  resumeFailedTurn: (sessionId: string): Promise<void> =>
+    invoke('resume_failed_turn', { sessionId }),
+
   appendMessage: (
     sessionId: string,
     content: string,

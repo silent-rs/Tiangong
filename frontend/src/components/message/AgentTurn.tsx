@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { FileText, ChevronRight, ChevronDown, Image as ImageIcon, Paperclip } from "lucide-react";
+import { FileText, ChevronRight, ChevronDown, Image as ImageIcon, Paperclip, Loader2, RotateCcw } from "lucide-react";
 import { useSearchStore } from "@/store/useSearchStore";
 import { useStore } from "@/store/useStore";
 import { findTextOccurrences } from "@/utils/search";
@@ -48,6 +48,14 @@ interface AgentTurnProps {
   turnStatus?: string;
   /** 本轮最终答复的消息 ID：来自本轮起点用户消息的 final_reply。 */
   finalReplyId?: string;
+  /** 最新失败或已取消轮次可「继续本轮」时为 true：只在轮次状态行尾部提供该操作。 */
+  canContinue?: boolean;
+  /** 「继续本轮」请求进行中：按钮禁用，防止连点。 */
+  continuing?: boolean;
+  /** 点击「继续本轮」：显式接续原轮次（不追加用户消息）。 */
+  onContinueTurn?: () => void;
+  /** 点击「补充说明后继续」：聚焦输入框，沿用现有发送消息路径。 */
+  onSupplementTurn?: () => void;
 }
 
 function AgentTurnView({
@@ -59,6 +67,10 @@ function AgentTurnView({
   turnElapsedMs,
   turnStatus,
   finalReplyId,
+  canContinue = false,
+  continuing = false,
+  onContinueTurn,
+  onSupplementTurn,
 }: AgentTurnProps) {
   // 最终答复：本轮起点用户消息 final_reply 指向的助手消息，其余助手文本都是
   // 过程文本。final_reply 随收尾前的起点消息快照到达，执行中尚未定稿的文本
@@ -623,6 +635,33 @@ function AgentTurnView({
             <span title="本轮执行总时长">⏱ {formatDuration(turnElapsedMs)}</span>
           )}
           {!usageAnchorId && <CallUsageDetails messages={usageMessages} />}
+          {canContinue && onContinueTurn && (
+            <button
+              type="button"
+              data-action="continue-turn"
+              onClick={onContinueTurn}
+              disabled={continuing}
+              title="沿用原上下文继续这一轮，不追加用户消息"
+              className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {continuing
+                ? <Loader2 className="h-3 w-3 animate-spin" />
+                : <RotateCcw className="h-3 w-3" />}
+              {continuing ? '正在继续…' : '继续本轮'}
+            </button>
+          )}
+          {canContinue && onSupplementTurn && (
+            <button
+              type="button"
+              data-action="supplement-turn"
+              onClick={onSupplementTurn}
+              disabled={continuing}
+              title="在输入框补充说明后作为新消息发送，接续失败轮次"
+              className="inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              补充说明后继续
+            </button>
+          )}
         </div>
       )}
       {/* 轮次级用量徽标：活跃期间由轮末速度行内承载（与速度同
@@ -633,7 +672,7 @@ function AgentTurnView({
 }
 
 const AgentTurn = memo(AgentTurnView, (prev, next) => {
-  if (!sameMessageRefs(prev.messages, next.messages) || prev.isActive !== next.isActive || prev.turnElapsedMs !== next.turnElapsedMs || prev.turnStatus !== next.turnStatus || prev.finalReplyId !== next.finalReplyId) return false;
+  if (!sameMessageRefs(prev.messages, next.messages) || prev.isActive !== next.isActive || prev.turnElapsedMs !== next.turnElapsedMs || prev.turnStatus !== next.turnStatus || prev.finalReplyId !== next.finalReplyId || prev.canContinue !== next.canContinue || prev.continuing !== next.continuing) return false;
   const touchesStreamingMessage = hasMessage(prev.messages, prev.streamingMessageId) || hasMessage(prev.messages, next.streamingMessageId);
   if (!touchesStreamingMessage) return true;
   return prev.streamingMessageId === next.streamingMessageId && prev.streamingContent === next.streamingContent && prev.streamingReasoningContent === next.streamingReasoningContent;

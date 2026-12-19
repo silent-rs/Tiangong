@@ -1027,6 +1027,446 @@ async fn message_after_failure_resumes_failed_turn() {
     core.shutdown_join().expect("关闭失败");
 }
 
+/// 显式接续失败轮次（继续本轮）：不追加用户消息，沿用原轮次 ID 与累计耗时；
+/// 已提交的工具结果保留在会话与接续请求里，原轮次就地重新进入执行并按真实
+/// 结果收尾。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_resume_failed_turn_keeps_committed_tools_and_elapsed() {
+    let (env, sid) = TestEnv::new("explicit-resume");
+    let server = MockServer::builder().start().await;
+    let tool = RecordingTool::succeed("echo");
+    let plugin = Arc::new(ToolPlugin {
+        id: "echo-plugin",
+        tool: tool.clone(),
+    });
+    let routes = mount_prompt_router(
+        &server,
+        vec![
+            // 接续请求：上下文已带已提交的工具结果与失败痕迹。
+            PromptRoute::new(
+                "resumed-answer",
+                |request| {
+                    request.any_message_contains("react_loop_error")
+                        && request
+                            .tool_results()
+                            .iter()
+                            .any(|(id, text)| id == "call-1" && text.contains("done"))
+                },
+                MockReply::sse(stream_text_chunks(&["接续", "完成。"])),
+            ),
+            // 首轮第一次请求：声明一个工具调用。
+            PromptRoute::new(
+                "tool-call",
+                |request| {
+                    request
+                        .latest_user_text()
+                        .is_some_and(|text| text.contains("RESUME-AFTER-TOOL"))
+                        && request.tool_results().is_empty()
+                        && !request.any_message_contains("react_loop_error")
+                },
+                MockReply::sse(stream_tool_call_chunks(
+                    "call-1",
+                    "echo-plugin__echo",
+                    &["{", "}"],
+                )),
+            ),
+            // 工具结果返回后的模型请求失败：本轮以 Failed 结束，工具结果已提交。
+            PromptRoute::new(
+                "forced-failure",
+                |request| {
+                    request
+                        .latest_user_text()
+                        .is_some_and(|text| text.contains("RESUME-AFTER-TOOL"))
+                        && request.has_tool_result("call-1", "done")
+                        && !request.any_message_contains("react_loop_error")
+                },
+                MockReply::error(400, "integration test force fail"),
+            ),
+        ],
+    )
+    .await;
+    let (core, mut events) = core_with(
+        &env,
+        &sid,
+        &server.uri(),
+        TrustMode::FullTrust,
+        vec![plugin],
+    );
+
+    send_message(&core, "msg-1", "RESUME-AFTER-TOOL 执行工具后失败");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Failed
+    );
+    wait_idle(&sid).await;
+    events.wait_error_containing("fail");
+    assert_eq!(tool.count(), 1, "工具应已执行并提交结果");
+
+    // 失败前已累计时长放大，验证接续后累计不清零。
+    let mut session = env.load_session(&sid);
+    session
+        .messages
+        .iter_mut()
+        .find(|message| message.id == "msg-1")
+        .unwrap()
+        .set_turn_result(60_000, TurnStatus::Failed);
+    session.try_persist_to_disk().unwrap();
+    let user_messages_before: Vec<String> = session
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| message.id.clone())
+        .collect();
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|message| message.role == MessageRole::Notice
+                && message.content.iter().any(|block| block
+                    .as_text()
+                    .is_some_and(|text| text.starts_with("[错误]"))))
+    );
+
+    core.resume_failed_turn().expect("最新失败轮次应可接续");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Success
+    );
+    wait_idle(&sid).await;
+    events.wait_done_count(1);
+
+    let session = env.load_session(&sid);
+    let user_messages_after: Vec<String> = session
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| message.id.clone())
+        .collect();
+    assert_eq!(
+        user_messages_after, user_messages_before,
+        "显式接续不得追加用户消息"
+    );
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|message| message.id == "msg-1")
+            .count(),
+        1,
+        "原轮次就地在原锚点上收尾"
+    );
+    let origin = session
+        .messages
+        .iter()
+        .find(|message| message.id == "msg-1")
+        .unwrap();
+    assert_eq!(origin.turn_status(), Some(TurnStatus::Success));
+    assert!(
+        origin.elapsed_ms().unwrap() >= 60_000,
+        "执行时长应在失败前的基础上累计"
+    );
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|message| message.tool_call_id() == Some("call-1")),
+        "已提交的工具结果在接续后仍可见"
+    );
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|message| message.role == MessageRole::Notice
+                && message.content.iter().any(|block| block
+                    .as_text()
+                    .is_some_and(|text| text.starts_with("[错误]"))),),
+        "失败原因仍留在会话中可追查"
+    );
+    assert_eq!(tool.count(), 1, "接续不自动重放已提交的工具调用");
+
+    let resume_request = chat_request_at(&server, 2).await;
+    assert!(
+        resume_request.has_tool_result("call-1", "done"),
+        "接续请求保留已提交的工具结果"
+    );
+    assert!(
+        resume_request
+            .latest_user_text()
+            .is_some_and(|text| text.contains("RESUME-AFTER-TOOL")),
+        "接续沿用原上下文，没有新增用户消息"
+    );
+    routes["resumed-answer"].assert_hits(1);
+    core.shutdown_join().expect("关闭失败");
+}
+
+/// 会话不可继续时拒绝且不启动模型请求：空会话、已完成轮次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_failed_turn_rejects_missing_and_completed_session() {
+    let (env, sid) = TestEnv::new("resume-validation");
+    let server = MockServer::builder().start().await;
+    let routes = mount_prompt_router(
+        &server,
+        vec![
+            PromptRoute::new(
+                "resumed-answer",
+                |request| request.any_message_contains("react_loop_error"),
+                MockReply::sse(stream_text_chunks(&["接续", "完成。"])),
+            ),
+            PromptRoute::new(
+                "forced-failure",
+                |request| {
+                    request
+                        .latest_user_text()
+                        .is_some_and(|text| text.contains("FORCE-LLM-FAILURE"))
+                        && !request.any_message_contains("react_loop_error")
+                },
+                MockReply::error(400, "integration test force fail"),
+            ),
+        ],
+    )
+    .await;
+    let (core, mut events) = core_for(&env, &sid, &server.uri());
+
+    let empty = core.resume_failed_turn().unwrap_err();
+    assert!(empty.contains("不可继续"), "{empty}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    send_message(&core, "msg-1", "FORCE-LLM-FAILURE 1");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Failed
+    );
+    wait_idle(&sid).await;
+    events.wait_error_containing("fail");
+
+    core.resume_failed_turn().expect("最新失败轮次应可接续");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Success
+    );
+    wait_idle(&sid).await;
+    events.wait_done_count(1);
+
+    let completed = core.resume_failed_turn().unwrap_err();
+    assert!(completed.contains("不可继续"), "{completed}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    routes["resumed-answer"].assert_hits(1);
+    core.shutdown_join().expect("关闭失败");
+}
+
+/// 最新轮次已成功时不能接续（即使更早有失败轮次）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_failed_turn_rejects_historical_failed_turn() {
+    let (env, sid) = TestEnv::new("resume-historical");
+    let server = MockServer::builder().start().await;
+    let (core, _events) = core_for(&env, &sid, &server.uri());
+
+    let mut session = env.load_session(&sid);
+    let mut old_failed = crate::session::Message::user_prepared(
+        "msg-old",
+        vec![tiangong_types::ContentBlock::text("旧问题")],
+    );
+    old_failed.set_turn_result(1_000, TurnStatus::Failed);
+    let mut latest = crate::session::Message::user_prepared(
+        "msg-new",
+        vec![tiangong_types::ContentBlock::text("新问题")],
+    );
+    latest.set_turn_result(2_000, TurnStatus::Success);
+    session.messages.push(old_failed);
+    session.messages.push(latest);
+    session.try_persist_to_disk().unwrap();
+
+    let error = core.resume_failed_turn().unwrap_err();
+    assert!(error.contains("不可继续"), "{error}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    core.shutdown_join().expect("关闭失败");
+}
+
+/// 用户主动取消的轮次同样可显式接续：原轮次从「已取消」就地回到执行并按真实
+/// 结果收尾，不新增用户消息，累计耗时在取消前的基础上继续。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_cancelled_turn_continues_same_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (env, sid) = TestEnv::new("resume-cancelled");
+    let server = MockServer::builder().start().await;
+    // 取消后把路由切到接续应答：两个路由共享同一「可以接续」开关。
+    let resume_ready = Arc::new(AtomicBool::new(false));
+    let resume_flag = resume_ready.clone();
+    let slow_flag = resume_ready.clone();
+    let routes = mount_prompt_router(
+        &server,
+        vec![
+            PromptRoute::new(
+                "resumed-answer",
+                move |request| {
+                    resume_flag.load(Ordering::SeqCst)
+                        && request
+                            .latest_user_text()
+                            .is_some_and(|text| text.contains("CANCEL-SLOW"))
+                },
+                MockReply::sse(stream_text_chunks(&["接续", "完成。"])),
+            ),
+            PromptRoute::new(
+                "cancel-slow",
+                move |request| {
+                    !slow_flag.load(Ordering::SeqCst)
+                        && request
+                            .latest_user_text()
+                            .is_some_and(|text| text.contains("CANCEL-SLOW"))
+                },
+                MockReply::delayed_sse(stream_text_chunks(&["长任务"]), Duration::from_secs(3)),
+            ),
+        ],
+    )
+    .await;
+    let (core, mut events) = core_for(&env, &sid, &server.uri());
+    send_message(&core, "msg-1", "CANCEL-SLOW 开始一个长任务");
+    wait_requests(&server, 1).await;
+    core.deliver(AgentInputKind::cancel())
+        .expect("取消投递应成功");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Cancelled
+    );
+    wait_idle(&sid).await;
+    events.wait_cancelled();
+
+    // 取消前已累计时长放大，验证接续后累计不清零。
+    let mut session = env.load_session(&sid);
+    session
+        .messages
+        .iter_mut()
+        .find(|message| message.id == "msg-1")
+        .unwrap()
+        .set_turn_result(60_000, TurnStatus::Cancelled);
+    session.try_persist_to_disk().unwrap();
+    let user_messages_before: Vec<String> = session
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| message.id.clone())
+        .collect();
+
+    resume_ready.store(true, Ordering::SeqCst);
+    core.resume_failed_turn()
+        .expect("用户取消的最新轮次应可接续");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Success
+    );
+    wait_idle(&sid).await;
+    events.wait_done_count(1);
+
+    let session = env.load_session(&sid);
+    let user_messages_after: Vec<String> = session
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| message.id.clone())
+        .collect();
+    assert_eq!(
+        user_messages_after, user_messages_before,
+        "显式接续不得追加用户消息"
+    );
+    let origin = session
+        .messages
+        .iter()
+        .find(|message| message.id == "msg-1")
+        .unwrap();
+    assert_eq!(origin.turn_status(), Some(TurnStatus::Success));
+    assert!(
+        origin.elapsed_ms().unwrap() >= 60_000,
+        "执行时长应在取消前的基础上累计"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    routes["cancel-slow"].assert_hits(1);
+    routes["resumed-answer"].assert_hits(1);
+    core.shutdown_join().expect("关闭失败");
+}
+
+/// 忙碌会话不能接续（不打断运行中的轮次）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_failed_turn_rejects_busy_session() {
+    let (env, sid) = TestEnv::new("resume-busy");
+    let server = MockServer::builder().start().await;
+    let routes = mount_prompt_router(
+        &server,
+        vec![PromptRoute::new(
+            "busy-slow",
+            latest_user_contains("BUSY-SLOW"),
+            MockReply::delayed_sse(stream_text_chunks(&["长任务"]), Duration::from_secs(3)),
+        )],
+    )
+    .await;
+    let (core, _events) = core_for(&env, &sid, &server.uri());
+    send_message(&core, "msg-1", "BUSY-SLOW 开始一个长任务");
+    wait_requests(&server, 1).await;
+    let error = core.resume_failed_turn().unwrap_err();
+    assert!(error.contains("正在执行"), "运行中必须拒绝接续：{error}");
+    core.deliver(AgentInputKind::cancel()).ok();
+    wait_idle(&sid).await;
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "拒绝的接续不得启动额外运行"
+    );
+    routes["busy-slow"].assert_hits(1);
+    core.shutdown_join().expect("关闭失败");
+}
+
+/// 连点/重复接续只启动一次运行：首次受理后重复调用被拒绝，模型请求只多一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_failed_turn_double_call_runs_once() {
+    let (env, sid) = TestEnv::new("resume-double");
+    let server = MockServer::builder().start().await;
+    let routes = mount_prompt_router(
+        &server,
+        vec![
+            PromptRoute::new(
+                "resumed-answer",
+                |request| request.any_message_contains("react_loop_error"),
+                MockReply::sse(stream_text_chunks(&["接续", "完成。"])),
+            ),
+            PromptRoute::new(
+                "forced-failure",
+                |request| {
+                    request
+                        .latest_user_text()
+                        .is_some_and(|text| text.contains("FORCE-LLM-FAILURE"))
+                        && !request.any_message_contains("react_loop_error")
+                },
+                MockReply::error(400, "integration test force fail"),
+            ),
+        ],
+    )
+    .await;
+    let (core, mut events) = core_for(&env, &sid, &server.uri());
+    send_message(&core, "msg-1", "FORCE-LLM-FAILURE double");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Failed
+    );
+    wait_idle(&sid).await;
+    events.wait_error_containing("fail");
+
+    core.resume_failed_turn().expect("首次接续应被受理");
+    let duplicate = core.resume_failed_turn();
+    assert!(duplicate.is_err(), "重复接续必须被拒绝：{duplicate:?}");
+    assert_eq!(
+        wait_turn_status(&env, &sid, "msg-1").await,
+        TurnStatus::Success
+    );
+    wait_idle(&sid).await;
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "连点只产生一次接续请求"
+    );
+    routes["resumed-answer"].assert_hits(1);
+    core.shutdown_join().expect("关闭失败");
+}
+
 /// 用户取消后的新消息另起一轮，不接续被取消的轮次。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn message_after_cancel_starts_new_turn() {

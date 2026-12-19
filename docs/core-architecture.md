@@ -151,6 +151,21 @@ AgentInputKind::Message
 
 如果本轮收尾时命令通道仍有未处理的用户消息，task wrapper 会排空并保存；最后一条可接续创建新 turn，避免已经确认的输入静默丢失。
 
+### 显式接续失败/已取消轮次（继续本轮）
+
+```text
+AgentInputKind::Command(CommandInput::ResumeFailedTurn)
+  → TiangongCore::resume_failed_turn（仅空闲）
+  → 判断会话能否继续：最新一条起轮消息 turn_status 为 Failed 或 Cancelled
+  → 原锚点改回 Processing，沿用已累计 elapsed_ms，不追加用户消息
+  → shared_runtime::spawn_turn → run_turn
+```
+
+- 失败（Failed）与用户主动取消（Cancelled）的轮次可显式接续；旧轮次、已完成（Success）、正在执行的轮次与忙碌会话被拒绝（返回可读原因，不启动运行）。
+- 「继续本轮」入口由前端按会话最新轮次状态（失败或已取消）与空闲态判定显示。
+- 只沿用已保存会话（已提交的工具结果与 `react_loop_error` 失败痕迹都在上下文中）继续执行，不重放整轮。
+- 宿主 Tauri 命令 `resume_failed_turn(session_id)` 在会话发送临界区内完成校验与起轮；连点/并发只有一个请求被受理。
+
 ## 4. 其他输入
 
 - **工具注入**：活动时进入当前 turn；空闲时写入 Session 延迟队列。

@@ -331,6 +331,14 @@ export function MessageInput({
     return () => content.removeAttribute('inert');
   }, [inputOverlayVisible]);
 
+  // 外部请求聚焦输入框（如失败轮次的「补充说明后继续」）：只把焦点交回编辑器，
+  // 不改草稿、不发送——补充说明沿用现有消息发送路径。
+  useEffect(() => {
+    const focusEditor = () => editorRef.current?.focus();
+    window.addEventListener('tiangong:focus-message-input', focusEditor);
+    return () => window.removeEventListener('tiangong:focus-message-input', focusEditor);
+  }, []);
+
   const setInputContent = useCallback((content: string) => {
     if (cacheKey) setInputCacheText(cacheKey, content);
   }, [cacheKey, setInputCacheText]);

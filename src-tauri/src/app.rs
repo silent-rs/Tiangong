@@ -295,6 +295,10 @@ impl TiangongApp {
         self.central.cancel_central_turn()
     }
     #[doc(hidden)]
+    pub fn resume_central_failed_turn(&self) -> Result<(), String> {
+        self.central.resume_central_failed_turn()
+    }
+    #[doc(hidden)]
     pub async fn shutdown_join_central_core(&self) {
         self.central.shutdown_join_central_core().await;
     }

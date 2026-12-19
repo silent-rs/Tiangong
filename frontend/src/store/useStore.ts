@@ -432,6 +432,29 @@ function resumeFailedTurn(messages: Message[]): Message[] {
   return messages;
 }
 
+/**
+ * 指定轮次锚点的状态迁移（显式接续的前端乐观镜像）。
+ * 仅当消息当前状态恰为 `from` 时改写，找不到或状态已变化时原样返回。
+ */
+function setAnchorTurnStatus(
+  messages: Message[],
+  turnId: string,
+  from: TurnStatus,
+  to: TurnStatus,
+): Message[] {
+  const index = messages.findIndex(
+    (message) => message.id === turnId && turnStatusOf(message) === from,
+  );
+  if (index < 0) return messages;
+  const target = messages[index];
+  if (target.role !== 'user') return messages;
+  const next = [...messages];
+  next[index] = to === 'processing'
+    ? { ...target, turn_status: 'processing', final_reply: undefined }
+    : { ...target, turn_status: to };
+  return next;
+}
+
 /** 最近一个带轮次状态的用户消息（起轮消息）的状态。 */
 function latestTurnStatus(messages: Message[]): TurnStatus | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -1098,6 +1121,13 @@ export interface AppState {
     baseContent: ContentBlock[],
   ) => Promise<boolean>;
   cancelTurn: () => Promise<boolean>;
+  /**
+   * 继续当前会话的最新轮次（显式接续，不追加用户消息）。
+   * 返回是否被后端受理；未受理时 `error` 携带可读原因，并已回滚乐观执行态。
+   */
+  continueFailedTurn: () => Promise<{ ok: boolean; error?: string }>;
+  /** 「继续本轮」请求进行中的轮次 ID（防连点）；无请求时为 null。 */
+  continuingTurnId: string | null;
 
   setInputCacheText: (cacheKey: string, content: string) => void;
   setInputCacheAttachments: (cacheKey: string, attachments: RawAttachment[]) => void;
@@ -1162,6 +1192,7 @@ export const useStore = create<AppState>((set, get) => ({
   switchingSessionId: null,
   runStatus: 'idle',
   runSummary: '',
+  continuingTurnId: null,
   lastDurationMs: null,
   toolCallStartedAt: {},
   toolCallFinished: {},
@@ -2403,6 +2434,87 @@ export const useStore = create<AppState>((set, get) => ({
       return false;
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+  },
+
+  // 继续当前会话的最新轮次（失败或用户主动取消）：显式接续，不追加用户消息，
+  // 由 core 自主判定能否继续并沿用原轮次、已保存上下文与累计耗时。
+  continueFailedTurn: async () => {
+    const state = get();
+    const sessionId = state.activeSessionId;
+    if (!sessionId) return { ok: false, error: '当前没有可继续的会话' };
+    if (state.continuingTurnId) return { ok: false, error: '正在继续本轮，请稍候' };
+    if (state.sessionRunStatuses[sessionId]) {
+      return { ok: false, error: '会话正在执行，请等待本轮结束' };
+    }
+    // 最新一条带轮次状态的起轮消息（core 同样按它自主判定能否继续）。
+    const anchor = [...state.messages].reverse().find((message) => turnStatusOf(message) != null);
+    const anchorStatus = anchor ? turnStatusOf(anchor) : undefined;
+    if (!anchor || (anchorStatus !== 'failed' && anchorStatus !== 'cancelled')) {
+      return { ok: false, error: '该轮次已不可继续，请刷新后重试' };
+    }
+    const turnId = anchor.id;
+    // 失败与用户主动取消的轮次都可显式接续；未受理回滚时恢复原状态。
+    const previousStatus: TurnStatus = anchorStatus;
+
+    // 乐观进入执行态（与「发消息接续失败轮次」同一前端语义）：失败状态行
+    // 就地收回、原轮次进入执行中，立即给出反馈；未受理时在 catch 回滚。
+    set((current) => {
+      const isCurrent = current.activeSessionId === sessionId;
+      return {
+        continuingTurnId: turnId,
+        ...(isCurrent ? {
+          runStatus: 'executing',
+          runSummary: '正在继续本轮...',
+          messages: setAnchorTurnStatus(current.messages, turnId, previousStatus, 'processing'),
+        } : {}),
+        sessionRunStatuses: { ...current.sessionRunStatuses, [sessionId]: 'executing' },
+      };
+    });
+    const cache = sessionViewCaches.get(sessionId);
+    if (cache) {
+      sessionViewCaches.set(sessionId, {
+        ...cache,
+        runStatus: 'executing',
+        runSummary: '正在继续本轮...',
+        messages: setAnchorTurnStatus(cache.messages, turnId, previousStatus, 'processing'),
+      });
+    }
+
+    try {
+      await api.resumeFailedTurn(sessionId);
+      return { ok: true };
+    } catch (error) {
+      console.error('继续本轮失败:', error);
+      const errorText = error instanceof Error ? error.message : String(error);
+      // 未受理：本轮没有 Core 事件流收尾，必须回滚乐观执行态，否则界面会停在
+      // 假运行态；原轮次状态行随之恢复（失败或已取消）。
+      set((current) => {
+        const isCurrent = current.activeSessionId === sessionId;
+        const sessionRunStatuses = { ...current.sessionRunStatuses };
+        if (sessionRunStatuses[sessionId] === 'executing') delete sessionRunStatuses[sessionId];
+        return {
+          continuingTurnId: null,
+          sessionRunStatuses,
+          ...(isCurrent ? {
+            runStatus: 'idle',
+            runSummary: '',
+            messages: setAnchorTurnStatus(current.messages, turnId, 'processing', previousStatus),
+          } : {}),
+        };
+      });
+      const cached = sessionViewCaches.get(sessionId);
+      if (cached) {
+        sessionViewCaches.set(sessionId, {
+          ...cached,
+          runStatus: 'idle',
+          runSummary: '',
+          messages: setAnchorTurnStatus(cached.messages, turnId, 'processing', previousStatus),
+        });
+      }
+      return { ok: false, error: errorText };
+    } finally {
+      set((current) => (current.continuingTurnId === turnId ? { continuingTurnId: null } : {}));
     }
   },
 

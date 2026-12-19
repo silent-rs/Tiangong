@@ -156,6 +156,20 @@ impl crate::CentralHostState {
             })
     }
 
+    /// 显式继续中枢会话的最新轮次（失败或用户主动取消，不追加用户消息）。
+    ///
+    /// 沿用原轮次、已保存上下文与累计耗时；当前会话不可继续（非最新、已完成、
+    /// 忙碌）时返回可读的失败原因。
+    pub fn resume_central_failed_turn(&self) -> Result<(), String> {
+        let core = self
+            .central_core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "中枢 Core 不存在（先 ensure_central_core）".to_string())?;
+        core.resume_failed_turn()
+    }
+
     /// 中枢 Core 是否存活（流事件消费者的存活判定用）。
     pub fn central_core_alive(&self) -> bool {
         self.central_core

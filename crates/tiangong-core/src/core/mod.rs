@@ -476,6 +476,53 @@ impl TiangongCore {
             // 起轮消息的状态已改回执行中：同步给界面（终态时间与状态随之刷新）。
             crate::react::message::emit_session_message_upsert(&ctx, &anchor_id);
         }
+        self.spawn_turn_task(ctx)
+    }
+
+    /// 显式继续当前会话的轮次（不追加用户消息）。
+    ///
+    /// 启动前判断当前会话能否继续：只有最新一个带状态的起轮消息处于失败或
+    /// 用户主动取消状态时才可继续；不能继续时报错，不改动会话。可继续时沿用
+    /// 原轮次、已保存的上下文与累计耗时，原轮次就地进入执行态；不追加用户
+    /// 消息、不重发原始问题，失败原因（`[错误]` Notice）留在会话中仍可追查。
+    pub fn resume_failed_turn(&self) -> Result<(), String> {
+        use tiangong_types::TurnStatus;
+        if self.is_busy() {
+            return Err("会话正在执行，请等待本轮结束".to_string());
+        }
+        let mut ctx = self
+            .build_turn_context()
+            .map_err(|error| error.to_string())?;
+        // 能否继续：最新起轮消息处于失败或用户主动取消状态。
+        let anchor = ctx
+            .session
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.turn_status().is_some())
+            .filter(|anchor| {
+                matches!(
+                    anchor.turn_status(),
+                    Some(TurnStatus::Failed | TurnStatus::Cancelled)
+                )
+            });
+        let Some(anchor) = anchor else {
+            return Err("当前会话不可继续".to_string());
+        };
+        // 沿用原轮次与累计耗时：原轮次就地改回执行态（不追加用户消息）。
+        ctx.resumed_elapsed_ms = anchor.elapsed_ms().unwrap_or(0);
+        anchor.set_turn_status(TurnStatus::Processing);
+        anchor.set_final_reply(None);
+        ctx.turn_id = Some(anchor.id.clone());
+        // 直接启动：起轮闭包负责重拼 system prompt 并落盘。
+        self.spawn_turn_task(ctx).map_err(|error| error.to_string())
+    }
+
+    /// 为已准备好的 [`TurnContext`] 创建 turn task。
+    ///
+    /// on_session_ready 仅在本 Core 实例的首次 turn 执行（会话级一次性初始化），
+    /// 与系统提示重建、落盘一起在任务启动闭包内同步完成后再进入 Agent Loop。
+    fn spawn_turn_task(&self, ctx: TurnContext) -> Result<(), CoreError> {
         let session_ready = self.session_ready.clone();
         let core = self.clone();
         crate::shared_runtime::spawn_turn(ctx, move |mut ctx, cmd_rx| {
@@ -816,6 +863,10 @@ impl crate::agent_input::AgentInput for TiangongCore {
                 }
                 CommandInput::CompressContext => self.compress_context(),
                 CommandInput::ResetContext => self.reset_context(),
+                CommandInput::ResumeFailedTurn => self.resume_failed_turn().map_err(|reason| {
+                    tracing::warn!(%reason, session_id = %self.session_id, "显式继续轮次未受理");
+                    CoreError::WorkerStopped
+                }),
             },
         }
     }

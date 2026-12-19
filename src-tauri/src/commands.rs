@@ -1566,6 +1566,53 @@ async fn cancel_after_session_send_boundary(
     cancel()
 }
 
+/// 继续当前会话的最新轮次（失败或用户主动取消，不追加用户消息）。
+///
+/// 仅当会话空闲时受理；Core 自主判断当前会话能否继续（最新轮次为失败或
+/// 已取消）并沿用原轮次、已保存上下文与累计耗时，原轮次就地回到执行态。
+/// 未受理时返回明确原因，不改变任何状态。
+#[tauri::command]
+pub async fn resume_failed_turn(
+    session_id: String,
+    app: AppHandle,
+    state: State<'_, TiangongApp>,
+) -> Result<(), String> {
+    use std::sync::mpsc;
+
+    if session_id.trim().is_empty() {
+        return Err("会话 ID 不能为空".to_string());
+    }
+
+    // 与发送/取消共用会话临界区：校验、状态改写与起轮在同一临界区内完成，
+    // 连点与并发请求被串行化，后来者看到的是「正在执行」并被拒绝。
+    let session_lock = state.session_send_lock(&session_id);
+    let _send_guard = session_lock.lock().await;
+
+    if state.remote_turn_owner(&session_id).is_some() {
+        return Err("目标会话正在处理远端请求，请等待本轮完成".to_string());
+    }
+    if tiangong_core::shared_runtime::is_running(&session_id)
+        || state.core_manager.is_core_busy(&session_id)
+    {
+        return Err("目标会话正在执行，请等待本轮结束".to_string());
+    }
+    if crate::central::is_central_session(&session_id) {
+        return state.resume_central_failed_turn();
+    }
+    if !state.core_manager.session_exists(&session_id) {
+        return Err("会话不存在，无法继续本轮".to_string());
+    }
+
+    let (stream_tx, stream_rx) = mpsc::channel::<tiangong_types::StreamEvent>();
+    let ensured = state
+        .ensure_core(&session_id, None, None, None, None, stream_tx)
+        .await?;
+    if ensured.is_new {
+        start_stream_consumer(app.clone(), ensured.session_id.clone(), stream_rx);
+    }
+    state.core_manager.resume_failed_turn(&ensured.session_id)
+}
+
 #[derive(Clone, Copy)]
 enum ContextSlashCommand {
     Compress,

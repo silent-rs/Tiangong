@@ -348,6 +348,24 @@ export function liveRunStartIndex(groups: MessageGroup[]): number {
   return groups.length;
 }
 
+/**
+ * 最新一条可「继续本轮」的执行链分组：仅当最后一条执行链以 `failed` 或
+ * `cancelled`（用户主动取消）收尾、会话空闲时返回其 groupKey；历史轮次不提供。
+ */
+export function resumableTurnGroupKey(
+  groups: MessageGroup[],
+  resultByGroupKey: Map<string, { status?: string }>,
+  isThinking: boolean,
+): string | null {
+  if (isThinking) return null;
+  const last = groups[groups.length - 1];
+  if (!last || last.type !== "agent_turn") return null;
+  const result = resultByGroupKey.get(last.key);
+  if (!result) return null;
+  if (result.status !== "failed" && result.status !== "cancelled") return null;
+  return last.key;
+}
+
 export function sameMessageRefs(left: MessageItem[], right: MessageItem[]): boolean {
   if (left.length !== right.length) return false;
   for (let i = 0; i < left.length; i++) {
