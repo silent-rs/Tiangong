@@ -11233,8 +11233,13 @@ dependencies = [
  "sherpa-onnx",
  "tar",
  "tempfile",
+ "tiangong-core",
+ "tiangong-llm",
+ "tiangong-plugin-local-bot-core",
  "tiangong-plugin-sidecar",
+ "tiangong-types",
  "tokio",
+ "wiremock",
 ]
 
 [[package]]

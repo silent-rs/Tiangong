@@ -54,6 +54,34 @@ async fn protocol_and_lease() {
         thread: Some(thread),
     });
     assert!(bot.handle("stop", json!({"owner":"other"})).await.is_err());
+    let owner = json!({"owner":"demo"});
+    let reply = bot.handle("begin_reply", owner.clone()).await.unwrap();
+    let turn = reply["turn"].as_u64().unwrap();
+    assert!(ctrl.enqueue(turn, &[0.1; 480]));
+    bot.handle(
+        "controls",
+        json!({"owner":"demo", "mic_muted":true,"speaker_muted":true}),
+    )
+    .await
+    .unwrap();
+    assert!(ctrl.mic_muted.load(Ordering::Acquire));
+    assert!(!ctrl.enqueue(turn, &[0.1; 480]));
+    assert!(bot.handle("begin_reply", owner.clone()).await.unwrap()["turn"].is_null());
+    bot.handle(
+        "controls",
+        json!({"owner":"demo", "mic_muted":false,"speaker_muted":false}),
+    )
+    .await
+    .unwrap();
+    assert!(!ctrl.mic_muted.load(Ordering::Acquire));
+    ctrl.input_level.store(42, Ordering::Release);
+    ctrl.output_level.store(55, Ordering::Release);
+    ctrl.emit(json!({"kind":"ready"}));
+    let event = bot.handle("poll", owner).await.unwrap();
+    assert_eq!(event["audio"]["input"], 42);
+    assert_eq!(event["audio"]["output"], 55);
+    assert_eq!(ctrl.output_level.load(Ordering::Relaxed), 0);
+    bot.0.lock().await.as_mut().unwrap().last = Instant::now() - Duration::from_secs(6);
     bot.reap_expired().await;
     assert!(!ctrl.running());
     assert!(bot.0.lock().await.is_none());
@@ -241,4 +269,38 @@ fn native_echo() -> Result<()> {
         assert!(events.iter().any(|(t, c)| *t < 7500 && *c));
     }
     Ok(())
+}
+
+#[test]
+fn discussion_timeline_is_separate_from_inference() {
+    let (ctrl, mut rx) = control();
+    let mut meeting = discussion::Meeting::default();
+    let rows = vec![
+        ("S1".into(), "仅本地内容".into()),
+        ("S?".into(), "其他内容".into()),
+    ];
+    assert!(route_discussion(&ctrl, &mut meeting, rows, 100).is_none());
+    let first = rx.try_recv().unwrap();
+    assert_eq!(first["kind"], "transcript");
+    assert_eq!(first["rows"][1][0], "S?");
+    assert_eq!(first["addressed"], false);
+    assert!(
+        route_discussion(
+            &ctrl,
+            &mut meeting,
+            vec![("重叠".into(), "天工请回答".into())],
+            200
+        )
+        .is_none()
+    );
+    assert_eq!(rx.try_recv().unwrap()["rows"][0][1], "");
+    let prompt = route_discussion(
+        &ctrl,
+        &mut meeting,
+        vec![("S2".into(), "天工你好".into())],
+        300,
+    )
+    .unwrap();
+    assert!(prompt.contains("天工你好") && !prompt.contains("仅本地内容"));
+    assert_eq!(rx.try_recv().unwrap()["addressed"], true);
 }

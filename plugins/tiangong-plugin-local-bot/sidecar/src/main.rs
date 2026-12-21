@@ -1,5 +1,6 @@
-//! Native Local Bot audio session. The host owns LLM requests; no interpreter or subprocess.
+//! Local Bot owns its conversation and audio workers independently.
 mod audio;
+mod chat;
 mod discussion;
 mod models;
 mod speech;
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as Lock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -75,6 +76,12 @@ struct Control {
     aec: AtomicBool,
     lost: AtomicBool,
     reset: AtomicBool,
+    mic_muted: AtomicBool,
+    speaker_muted: AtomicBool,
+    input_level: AtomicU32,
+    output_level: AtomicU32,
+    activity: AtomicU32,
+    listen_only: AtomicBool,
 }
 impl Control {
     fn new(events: tokio::sync::mpsc::Sender<Value>, aec: bool) -> Self {
@@ -85,6 +92,12 @@ impl Control {
             aec: AtomicBool::new(aec),
             lost: AtomicBool::new(false),
             reset: AtomicBool::new(false),
+            mic_muted: AtomicBool::new(false),
+            speaker_muted: AtomicBool::new(false),
+            input_level: AtomicU32::new(0),
+            output_level: AtomicU32::new(0),
+            activity: AtomicU32::new(0),
+            listen_only: AtomicBool::new(false),
         }
     }
     fn running(&self) -> bool {
@@ -161,6 +174,26 @@ fn resembles(text: &str, recent: &str) -> bool {
     heard.chars().count() >= 4 && normalize(recent).contains(&heard)
 }
 
+// UI 转写和模型输入分开。重叠段不展示不可靠文本，也不触发回答。
+fn route_discussion(
+    ctrl: &Control,
+    meeting: &mut discussion::Meeting,
+    mut rows: Vec<(String, String)>,
+    at: u64,
+) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    for (label, text) in &mut rows {
+        if label == "重叠" {
+            text.clear();
+        }
+    }
+    let prompt = meeting.route(rows.clone(), at);
+    ctrl.emit(json!({"kind":"transcript","rows":rows,"addressed":prompt.is_some(),"at":at}));
+    prompt
+}
+
 struct Pipeline {
     vad: speech::Listener,
     asr: speech::Asr,
@@ -200,11 +233,17 @@ impl Pipeline {
     }
     fn feed(&mut self, ctrl: &Control, x: &[f32], at: Instant) -> Result<()> {
         let now = at.saturating_duration_since(self.origin).as_millis() as u64;
+        ctrl.activity.store(0, Ordering::Release);
+        if ctrl.mic_muted.load(Ordering::Acquire) {
+            self.muted = true;
+            self.last_human = at;
+            return Ok(());
+        }
         let (busy, tail, recent) = {
             let mut p = ctrl.player.lock().unwrap();
             if p.deadline.is_some_and(|v| at >= v) {
                 p.cancel();
-                ctrl.notice("中枢回复超时");
+                ctrl.notice("Bot 回复超时");
             }
             if ctrl.reset.swap(false, Ordering::AcqRel) {
                 p.paused = false;
@@ -224,6 +263,8 @@ impl Pipeline {
         }
         let asking = self.discussion.as_ref().is_some_and(|(m, _)| m.asking);
         let d = self.vad.feed(x, busy && !asking)?;
+        ctrl.activity
+            .store(u32::from(self.vad.active()), Ordering::Release);
         if d.start || self.vad.active() {
             self.last_human = at;
         }
@@ -253,10 +294,10 @@ impl Pipeline {
             let counts = diarizer.people.counts(now);
             if counts != self.counts {
                 self.counts = counts;
-                ctrl.notice(&format!(
+                ctrl.emit(json!({"kind":"people", "confirmed":counts.0,"active":counts.1,"candidates":counts.2,"text":format!(
                     "讨论中 · 已确认 {} 人 · 活跃 {} · 候选 {}",
                     counts.0, counts.1, counts.2
-                ));
+                )}));
             }
             if !busy && !self.vad.active() && d.audio.is_none() {
                 if at.saturating_duration_since(self.last_human) >= Duration::from_secs(300) {
@@ -264,7 +305,10 @@ impl Pipeline {
                     ctrl.stop.store(true, Ordering::Release);
                     return Ok(());
                 }
-                if m.tick(now) {
+                if !ctrl.listen_only.load(Ordering::Acquire)
+                    && !ctrl.speaker_muted.load(Ordering::Acquire)
+                    && m.tick(now)
+                {
                     let mut p = ctrl.player.lock().unwrap();
                     p.recent = "我可以补充一句吗？".into();
                     p.pcm.extend(&self.invitation);
@@ -273,6 +317,7 @@ impl Pipeline {
             }
         }
         let Some(audio) = d.audio else { return Ok(()) };
+        ctrl.activity.store(2, Ordering::Release);
         let echo = |s: &str| {
             aec && at.saturating_duration_since(tail) < Duration::from_secs(4)
                 && resembles(s, &recent)
@@ -280,7 +325,12 @@ impl Pipeline {
         let text = if let Some((m, diarizer)) = &mut self.discussion {
             let end = now.saturating_sub(d.gap as u64);
             match diarizer.decode(&self.asr, &audio, end, echo)? {
-                Some(rows) => m.route(rows, end),
+                Some(rows) => {
+                    if ctrl.mic_muted.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    route_discussion(ctrl, m, rows, end)
+                }
                 None => {
                     m.route(vec![], end);
                     ctrl.aec.store(false, Ordering::Release);
@@ -299,7 +349,24 @@ impl Pipeline {
             }
         };
         if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
-            let turn = ctrl.player.lock().unwrap().begin();
+            if ctrl.mic_muted.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if self.discussion.is_none() {
+                ctrl.emit(
+                    json!({"kind":"transcript","rows":[["me",text]],"addressed":true,"at":now}),
+                );
+            }
+            if ctrl.listen_only.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let mut player = ctrl.player.lock().unwrap();
+            let turn = player.begin();
+            if ctrl.speaker_muted.load(Ordering::Acquire) {
+                player.pending = false;
+                player.deadline = None;
+            }
+            drop(player);
             ctrl.emit(json!({"kind":"input","text":text,"turn":turn}));
         }
         Ok(())
@@ -324,6 +391,10 @@ impl Worker {
         let (tx, events) = tokio::sync::mpsc::channel(64);
         let (replies, rx) = mpsc::sync_channel(128);
         let ctrl = Arc::new(Control::new(tx, args["aec"] == true));
+        ctrl.listen_only
+            .store(args["listen_only"] == true, Ordering::Release);
+        ctrl.speaker_muted
+            .store(args["speaker_muted"] == true, Ordering::Release);
         let c = ctrl.clone();
         let thread = thread::Builder::new()
             .name("local-bot-voice".into())
@@ -382,7 +453,7 @@ fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply
     Ok(())
 }
 #[derive(Default)]
-struct Bot(Mutex<Option<Worker>>);
+struct Bot(Mutex<Option<Worker>>, Mutex<chat::Chat>);
 impl Bot {
     async fn reap_expired(&self) {
         let mut slot = self.0.lock().await;
@@ -408,6 +479,9 @@ impl Bot {
                 "status": "ready"
             }));
         }
+        if op.starts_with("chat_") {
+            return self.1.lock().await.handle(op, &args);
+        }
         let owner = args["owner"]
             .as_str()
             .filter(|x| !x.is_empty() && x.len() <= 80)
@@ -432,11 +506,46 @@ impl Bot {
             }
             "poll" => {
                 w.last = Instant::now();
-                if let Ok(Some(event)) = timeout(Duration::from_millis(80), w.events.recv()).await {
-                    return Ok(event);
+                let mut event = match timeout(Duration::from_millis(80), w.events.recv()).await {
+                    Ok(Some(event)) => event,
+                    _ if w.thread.as_ref().is_some_and(|t| t.is_finished()) => {
+                        bail!("语音引擎已停止")
+                    }
+                    _ => json!({}),
+                };
+                let c = &w.ctrl;
+                // 电平只随心跳读取，绝不挤占转写与控制事件队列。
+                event["audio"] = json!({
+                    "input": c.input_level.swap(0, Ordering::Relaxed),
+                    "output": c.output_level.swap(0, Ordering::Relaxed),
+                    "phase": c.activity.load(Ordering::Acquire),
+                    "aec": c.aec.load(Ordering::Acquire),
+                });
+                return Ok(event);
+            }
+            "controls" => {
+                let c = &w.ctrl;
+                if let Some(mute) = args["mic_muted"].as_bool() {
+                    c.mic_muted.store(mute, Ordering::Release);
+                    c.reset.store(true, Ordering::Release);
                 }
-                if w.thread.as_ref().is_some_and(|t| t.is_finished()) {
-                    bail!("语音引擎已停止")
+                if let Some(mute) = args["speaker_muted"].as_bool() {
+                    c.speaker_muted.store(mute, Ordering::Release);
+                    if mute {
+                        c.player.lock().unwrap().cancel();
+                    }
+                }
+            }
+            "begin_reply" => {
+                let c = &w.ctrl;
+                let mut p = c.player.lock().unwrap();
+                if args["cancel"] == true
+                    || c.speaker_muted.load(Ordering::Acquire)
+                    || c.listen_only.load(Ordering::Acquire)
+                {
+                    p.cancel();
+                } else {
+                    return Ok(json!({"turn":p.begin()}));
                 }
             }
             "reply" => {

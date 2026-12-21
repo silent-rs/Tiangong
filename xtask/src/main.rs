@@ -366,6 +366,7 @@ fn plugin_ui_entries(config: &PluginConfig) -> &'static [&'static str] {
 /// 暂存、签名清单与 OSS 制品；须位于 plugin.json `resources` 声明的目录内。
 fn plugin_ui_assets(config: &PluginConfig) -> &'static [&'static str] {
     match config.id {
+        "local-bot" => &["app/call.js", "app/call.css"],
         "workspace-files" => &["assets/icon.svg"],
         "browser" => &["assets/icon.svg", "assets/tool-globe.svg"],
         "plugin-creator" => &["assets/icon.svg", "assets/tool-package.svg"],
@@ -749,7 +750,18 @@ fn stage_plugin_ui(workspace_root: &Path, staging: &Path, config: &PluginConfig)
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&source, &destination)?;
+        if config.id == "local-bot" && entry == "app/call.js" {
+            let status = Command::new("node")
+                .current_dir(workspace_root.join("frontend"))
+                .arg("../plugins/tiangong-plugin-local-bot/build-input.mjs")
+                .arg(std::env::current_dir()?.join(destination))
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other("Local Bot 输入组件构建失败"));
+            }
+        } else {
+            std::fs::copy(&source, &destination)?;
+        }
     }
     Ok(())
 }
@@ -2657,6 +2669,16 @@ mod tests {
         stage_plugin_ui(&workspace, &staging, &FS).unwrap();
         for asset in plugin_ui_artifacts(&FS) {
             assert!(staging.join(&asset).is_file(), "缺少 {asset}");
+        }
+        stage_plugin_ui(&workspace, &staging, &LOCAL_BOT).unwrap();
+        let bundle = std::fs::read_to_string(staging.join("app/call.js")).unwrap();
+        assert!(bundle.contains("BotInput") && bundle.contains("sidecar.chat_send"));
+        for file in ["sidebar.html", "workspace.html", "call.css"] {
+            let path = Path::new("app").join(file);
+            assert_eq!(
+                std::fs::read(staging.join(&path)).unwrap(),
+                std::fs::read(workspace.join(LOCAL_BOT.plugin_root).join(path)).unwrap()
+            );
         }
         let _ = std::fs::remove_dir_all(&staging);
     }

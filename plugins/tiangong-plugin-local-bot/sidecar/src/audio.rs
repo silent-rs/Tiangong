@@ -67,7 +67,12 @@ where
                 .as_millis()
                 .min(500) as i32;
             for frame in samples.chunks_exact(channels) {
-                frames.push(f32::from_sample(frame[0]), delay);
+                let v = if frames.ctrl.mic_muted.load(Ordering::Relaxed) {
+                    0.
+                } else {
+                    f32::from_sample(frame[0])
+                };
+                frames.push(v, delay);
             }
         },
         move |_| ctrl.fail("麦克风设备断开"),
@@ -94,12 +99,18 @@ fn playback<T: SizedSample + FromSample<f32>>(
             let player = frames.ctrl.player.clone();
             let mut q = player.try_lock().ok();
             let mut played = false;
+            let mut peak = 0f32;
             for frame in samples.chunks_exact_mut(channels) {
                 let v = q.as_mut().and_then(|p| p.next()).unwrap_or_default();
                 played |= v != 0.;
+                peak = peak.max(v.abs());
                 frame.fill(T::from_sample(v));
                 frames.push(v, delay);
             }
+            frames
+                .ctrl
+                .output_level
+                .fetch_max((peak * 1000.) as u32, Ordering::Relaxed);
             if played && let Some(p) = q.as_mut() {
                 p.tail = Instant::now() + Duration::from_millis(delay as u64 + 600)
             }
@@ -257,6 +268,9 @@ pub fn run(ctrl: Arc<Control>, output: SyncSender<([f32; 512], Instant)>) -> Res
             }
             _ => m.pcm,
         };
+        let peak = block.iter().fold(0f32, |a, v| a.max(v.abs()));
+        ctrl.input_level
+            .fetch_max((peak * 1000.) as u32, Ordering::Relaxed);
         pending.extend(resample.resample(&block, false));
         while pending.len() >= 512 {
             let mut frame = [0.; 512];

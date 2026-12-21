@@ -11,6 +11,7 @@
     "startup_timeout_ms": 15000,
     "request_timeout_ms": 30000
   },
+  "resources": ["app"],
   "permissions": ["bridge.call", "sidecar.invoke"],
   "ui": {"sandbox": "shadow", "contributions": [
     {"slot":"global.command", "id":"primary-chat", "title":"天工·中枢", "description":"打开 Bot 工作区", "entry":"app/sidebar.html", "context":[]},

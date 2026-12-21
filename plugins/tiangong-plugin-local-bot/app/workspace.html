@@ -1,108 +1,23 @@
-<!doctype html>
-<html lang="zh-CN"><head>
+<!doctype html><html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="stars-ui" content="1" data-stars-op="replace" data-stars-selector="[data-local-bot-active] + main">
-<style>
-* {box-sizing:border-box}
-section {display:flex;flex-direction:column;height:100%;min-height:0;width:100%;color:inherit;background:hsl(var(--background));font:inherit}
-header,footer {display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px}
-header {padding:12px 18px;border-bottom:1px solid hsl(var(--border))}
-strong {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1}
-button {font:inherit;color:inherit;background:transparent;border:1px solid hsl(var(--border));border-radius:8px;padding:7px 12px;cursor:pointer}
-button:hover {background:hsl(var(--muted))}
-button[aria-pressed=true] {background:#b91c1c;color:white}
-article {flex:1;min-height:0;overflow:auto;display:grid;place-items:center;text-align:center;padding:18px}
-h2 {font-size:23px;margin:12px 0;overflow-wrap:anywhere}
-p,output {color:hsl(var(--muted-foreground));line-height:1.7;font-size:14px}
-form {width:min(92%,800px);margin:0 auto 24px;padding:14px;border:1px solid hsl(var(--border));border-radius:16px;background:hsl(var(--card))}
-textarea {display:block;resize:vertical;background:transparent;color:inherit;font:inherit;border:none;width:100%;min-height:72px;max-height:30vh;margin-bottom:12px}
-output {flex:1;min-width:140px;font-size:12px}
-</style></head><body>
-<section aria-label="Local Bot">
-<header><strong></strong><button type="button" id="back">返回对话</button></header>
-<article><div><svg width="46" height="46" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3H9M9 12v2m6-2v2M2 12v3m20-3v3"/></svg><h2></h2>
-<p>当前宿主未连接 Bot 对话服务。可以输入或本地转写草稿，内容不会发送到普通会话。</p></div></article>
-<form><textarea aria-label="Bot 草稿" placeholder="输入文字，或点击语音转写…"></textarea>
-<footer><button type="button" id="voice" aria-pressed="false">语音转写</button><output aria-live="polite">草稿仅保留在本窗口</output><button id="copy" type="button">复制草稿</button></footer></form>
+<link rel="stylesheet" href="call.css">
+</head><body>
+<section id="workspace" aria-label="Local Bot">
+  <header><button id="back" type="button" title="返回对话" aria-label="返回对话">←</button><strong id="title">天工·中枢</strong><div id="capsules"></div></header>
+  <article id="empty"><div><svg width="48" height="48" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3H9M9 12v2m6-2v2M2 12v3m20-3v3"/></svg><h2>天工·中枢</h2><p>文字与语音共用独立对话，不影响普通会话。</p></div></article>
+  <div id="history" role="log" aria-label="本次对话" hidden></div>
+  <section id="calls"></section>
+  <div id="composer">
+    <div id="input"></div>
+    <form id="setup" class="pop" hidden autocomplete="off">
+      <h3>添加对话模型</h3><p>使用 OpenAI 兼容接口。仅保存到本机 Bot 配置，切换模型会携带对话历史。</p>
+      <label>API 地址<input type="url" name="url" required placeholder="http://127.0.0.1:11434/v1"></label>
+      <label>模型 ID<input name="model" required maxlength="128" placeholder="服务提供的模型名称"></label>
+      <label>显示名称（可选）<input name="alias" maxlength="40" placeholder="默认使用模型 ID"></label>
+      <label>API 密钥（本机服务可留空）<input type="password" name="key" autocomplete="new-password"></label>
+      <p id="error" role="alert"></p><div class="row"><button type="button" id="dismiss-setup">取消</button><button type="submit">保存并选用</button></div>
+    </form>
+  </div>
 </section>
-<script>
-(() => {
-  const proxy = pluginRoot.host.closest('star-mount-proxy');
-  const marker = proxy.parentElement.querySelector(':scope > [data-local-bot-active]');
-  if (!marker) return;
-  proxy.style.flex = '1 1 0%';
-  proxy.style.minHeight = '0';
-  const get = selector => pluginRoot.querySelector(selector);
-  const draft = get('textarea'), status = get('output'), voice = get('#voice');
-  draft.value = marker.draft || '';
-  draft.oninput = () => { marker.draft = draft.value; };
-  function rename() {
-    let name;
-    try { name = localStorage.getItem('tiangong-local-bot-display-name')?.trim(); } catch {}
-    get('strong').textContent = get('h2').textContent = name && name.length <= 32 ? name : '天工·中枢';
-  }
-  rename();
-  window.addEventListener('tiangong:local-bot-display-name', rename);
-  window.addEventListener('storage', rename);
-  get('form').onsubmit = event => event.preventDefault();
-  get('#copy').onclick = async () => {
-    try { await navigator.clipboard.writeText(draft.value); status.textContent = '已复制'; }
-    catch { draft.select(); status.textContent = '请使用系统复制快捷键'; }
-  };
-  let owner, timer;
-  const call = (op, data) => bridge.call('sidecar.' + op, JSON.stringify(data));
-  function stop(message = '语音已关闭') {
-    const previous = owner;
-    owner = null;
-    clearTimeout(timer);
-    voice.textContent = '语音转写';
-    voice.setAttribute('aria-pressed', 'false');
-    status.textContent = message;
-    if (previous) call('stop', {owner:previous}).catch(() => {});
-  }
-  const live = id => owner === id && marker.isConnected && proxy.isConnected;
-  voice.onclick = async () => {
-    if (owner) return stop();
-    const id = crypto.randomUUID();
-    owner = id;
-    voice.textContent = '停止转写';
-    voice.setAttribute('aria-pressed', 'true');
-    status.textContent = '启动本地语音…';
-    async function poll() {
-      if (!live(id)) return;
-      try {
-        const event = JSON.parse(await call('poll', {owner:id}));
-        if (!live(id)) return;
-        if (event.kind === 'error' || event.kind === 'idle') return stop(event.text);
-        if (event.kind === 'ready') status.textContent = '聆听中 · 只写入草稿';
-        if (event.kind === 'notice') status.textContent = event.text;
-        if (event.kind === 'input') {
-          draft.value += (draft.value ? '\n' : '') + event.text;
-          marker.draft = draft.value;
-          await call('reply', {owner:id, turn:event.turn, text:''});
-        }
-        if (live(id)) timer = setTimeout(poll, 40);
-      } catch { if (live(id)) stop('转写失败，请检查语音设备与模型'); }
-    }
-    try {
-      await call('start', {owner:id, tts:'piper', discussion:false, aec:false, share:false});
-      if (!live(id)) { await call('stop', {owner:id}); return; }
-      poll();
-    } catch { if (live(id)) stop('启动失败，请检查语音设备与模型'); }
-  };
-  function back() { marker.dispatchEvent(new Event('local-bot:back')); }
-  get('#back').onclick = back;
-  get('section').onkeydown = event => {
-    if (event.key === 'Escape' && !event.isComposing) back();
-    event.stopPropagation();
-  };
-  registerCleanup(() => {
-    stop();
-    window.removeEventListener('storage', rename);
-    window.removeEventListener('tiangong:local-bot-display-name', rename);
-    if (marker.isConnected) back();
-  });
-  marker.dispatchEvent(new Event('local-bot:ready'));
-  draft.focus();
-})();
-</script></body></html>
+<script src="call.js"></script></body></html>
