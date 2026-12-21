@@ -348,7 +348,7 @@ fn plugin_ui_entries(config: &PluginConfig) -> &'static [&'static str] {
         "index" => &["app/index.html"],
         // OpenAI 生图设置页（settings.plugin-page，自包含单文件）。
         "generate-image-openai" => &["app/settings.html"],
-        "local-bot" => &["app/console.html"],
+        "local-bot" => &["app/console.html", "app/sidebar.html"],
         "bot" => &["app/im-message.html", "app/settings.html"],
         "volcengine" => &[
             "app/settings.html",

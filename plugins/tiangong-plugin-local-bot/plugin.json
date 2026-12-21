@@ -14,6 +14,7 @@
   "permissions": ["bridge.call", "session.write", "sidecar.invoke"],
   "capabilities": {"events": ["session.central.accepted", "session.stream.text", "session.turn.completed"]},
   "ui": {"sandbox": "shadow", "contributions": [
-    {"slot":"session.before-input", "id":"local-bot-console", "title":"天工·中枢", "description":"中枢主会话的语音与讨论控制", "entry":"app/console.html", "context":["session"]}
+    {"slot":"session.before-input", "id":"local-bot-console", "title":"天工·中枢", "description":"中枢主会话的语音与讨论控制", "entry":"app/console.html", "context":["session"]},
+    {"slot":"global.command", "id":"primary-chat", "title":"天工·中枢", "description":"打开独立主对话", "entry":"app/sidebar.html", "context":[]}
   ]}
 }
