@@ -14,4 +14,24 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 tiangong-plugin-sidecar = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "process", "io-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+cpal = { workspace = true }
+hound = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
+sha2 = { workspace = true }
+tar = { workspace = true }
+bzip2 = "0.6"
+aec3 = "0.5"
+rustfft = "6"
+sherpa-onnx = "=1.13.8"
+# Smart Turn and pyannote use the workspace ONNX Runtime API.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "api-24", "download-binaries", "tls-rustls"] }
+
+tempfile = { workspace = true }
+[dev-dependencies]
+tiangong-core-manager = { workspace = true }
+tiangong-core = { workspace = true }
+tiangong-llm = { workspace = true }
+tiangong-types = { workspace = true }
+wiremock = { workspace = true }

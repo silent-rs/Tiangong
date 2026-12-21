@@ -1,110 +1,386 @@
-//! Local Bot: one supervised local audio worker. No provider credentials or LLM client here.
+//! Native Local Bot audio session. The host owns LLM requests; no interpreter or subprocess.
+mod audio;
+mod discussion;
+mod models;
+mod speech;
+mod tts;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex as Lock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 use tiangong_plugin_sidecar::{
     SidecarConfig, SidecarService,
     protocol::{ErrorCode, HANDSHAKE_OPERATION, PROTOCOL_VERSION, Request, Response},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdout, Command},
-    sync::Mutex,
-    time::{Instant, timeout},
-};
+use tokio::{sync::Mutex, time::timeout};
 
-// Ship the tested engine modules in the signed binary, not as editable scripts in data/.
-fn engine_modules() -> Value {
-    macro_rules! modules {
-        ($($name:literal),*) => {json!({$($name:include_str!(concat!("../../../../mvp_validation/",$name,".py"))),*})};
+struct Player {
+    pcm: VecDeque<f32>,
+    paused: bool,
+    pending: bool,
+    turn: u64,
+    tail: Instant,
+    deadline: Option<Instant>,
+    recent: String,
+}
+impl Player {
+    fn new() -> Self {
+        Self {
+            pcm: VecDeque::new(),
+            paused: false,
+            pending: false,
+            turn: 0,
+            tail: Instant::now(),
+            deadline: None,
+            recent: String::new(),
+        }
     }
-    modules!(
-        "common",
-        "live",
-        "fixtures",
-        "h1_vad",
-        "h2_smartturn",
-        "h3_endpoint_policy",
-        "h5_speaker",
-        "h7_tts",
-        "h8_asr",
-        "h9_fsm_test",
-        "h10_e2e",
-        "discussion",
-        "diarization",
-        "echo"
-    )
+    fn next(&mut self) -> Option<f32> {
+        if self.paused {
+            None
+        } else {
+            self.pcm.pop_front()
+        }
+    }
+    fn busy(&self) -> bool {
+        self.pending || !self.pcm.is_empty()
+    }
+    fn cancel(&mut self) {
+        self.turn += 1;
+        self.paused = false;
+        self.pending = false;
+        self.deadline = None;
+        self.pcm.clear();
+    }
+    fn begin(&mut self) -> u64 {
+        self.cancel();
+        self.pending = true;
+        self.deadline = Some(Instant::now() + Duration::from_secs(120));
+        self.turn
+    }
+}
+struct Control {
+    player: Arc<Lock<Player>>,
+    events: tokio::sync::mpsc::Sender<Value>,
+    stop: AtomicBool,
+    aec: AtomicBool,
+    lost: AtomicBool,
+    reset: AtomicBool,
+}
+impl Control {
+    fn new(events: tokio::sync::mpsc::Sender<Value>, aec: bool) -> Self {
+        Self {
+            player: Arc::new(Lock::new(Player::new())),
+            events,
+            stop: AtomicBool::new(false),
+            aec: AtomicBool::new(aec),
+            lost: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
+        }
+    }
+    fn running(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+    }
+    fn emit(&self, event: Value) {
+        if self.events.try_send(event).is_err() {
+            self.stop.store(true, Ordering::Release)
+        }
+    }
+    fn notice(&self, text: &str) {
+        self.emit(json!({"kind":"notice","text":text}))
+    }
+    fn fail(&self, text: &str) {
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            self.emit(json!({"kind":"error","text":text}))
+        }
+    }
+    fn enqueue(&self, turn: u64, pcm: &[f32]) -> bool {
+        let mut p = self.player.lock().unwrap();
+        if !self.running() || turn != p.turn {
+            return false;
+        }
+        if p.pcm.len() + pcm.len() > 48000 * 90 {
+            self.fail("播报队列已满");
+            return false;
+        }
+        p.pcm.extend(pcm);
+        true
+    }
+}
+struct Reply {
+    turn: u64,
+    text: String,
+}
+fn synth(ctrl: Arc<Control>, voice: tts::Voice, rx: mpsc::Receiver<Reply>) {
+    while ctrl.running() {
+        let r = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(v) => v,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        };
+        {
+            let mut p = ctrl.player.lock().unwrap();
+            if p.turn != r.turn || !p.pending {
+                continue;
+            }
+            if r.text.is_empty() {
+                p.pending = false;
+                p.deadline = None;
+                continue;
+            }
+            p.recent.push_str(&r.text);
+            if let Some((i, _)) = p.recent.char_indices().rev().nth(180) {
+                p.recent.drain(..i);
+            }
+        }
+        if let Err(e) = voice.stream(&r.text, |x| ctrl.enqueue(r.turn, x)) {
+            let mut p = ctrl.player.lock().unwrap();
+            if p.turn == r.turn {
+                p.cancel();
+                ctrl.notice(&format!("语音合成失败：{e}"));
+            }
+        }
+    }
+}
+fn resembles(text: &str, recent: &str) -> bool {
+    let normalize = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let heard = normalize(text);
+    heard.chars().count() >= 4 && normalize(recent).contains(&heard)
+}
+
+struct Pipeline {
+    vad: speech::Listener,
+    asr: speech::Asr,
+    discussion: Option<(discussion::Meeting, discussion::Diarizer)>,
+    invitation: Vec<f32>,
+    last_human: Instant,
+    origin: Instant,
+    muted: bool,
+    counts: (usize, usize, usize),
+    was_busy: bool,
+}
+impl Pipeline {
+    fn new(root: &Path, args: &Value, voice: &tts::Voice) -> Result<Self> {
+        let mut invitation = vec![];
+        let discussion = if args["discussion"] == true {
+            voice.stream("我可以补充一句吗？", |v| {
+                invitation.extend(v);
+                true
+            })?;
+            let mut m = discussion::Meeting::default();
+            m.share = args["share"] == true;
+            Some((m, discussion::Diarizer::new(root)?))
+        } else {
+            None
+        };
+        Ok(Self {
+            vad: speech::Listener::new(root)?,
+            asr: speech::Asr::new(root)?,
+            discussion,
+            invitation,
+            last_human: Instant::now(),
+            origin: Instant::now(),
+            muted: false,
+            counts: (0, 0, 0),
+            was_busy: false,
+        })
+    }
+    fn feed(&mut self, ctrl: &Control, x: &[f32], at: Instant) -> Result<()> {
+        let now = at.saturating_duration_since(self.origin).as_millis() as u64;
+        let (busy, tail, recent) = {
+            let mut p = ctrl.player.lock().unwrap();
+            if p.deadline.is_some_and(|v| at >= v) {
+                p.cancel();
+                ctrl.notice("中枢回复超时");
+            }
+            if ctrl.reset.swap(false, Ordering::AcqRel) {
+                p.paused = false;
+                self.muted = true;
+            }
+            (p.busy(), p.tail, p.recent.clone())
+        };
+        let aec = ctrl.aec.load(Ordering::Acquire);
+        if !aec && (busy || at < tail) {
+            self.was_busy |= busy;
+            self.muted = true;
+            return Ok(());
+        }
+        if self.muted {
+            self.vad.reset();
+            self.muted = false;
+        }
+        let asking = self.discussion.as_ref().is_some_and(|(m, _)| m.asking);
+        let d = self.vad.feed(x, busy && !asking)?;
+        if d.start || self.vad.active() {
+            self.last_human = at;
+        }
+        if d.start && busy {
+            let mut p = ctrl.player.lock().unwrap();
+            if asking { p.cancel() } else { p.paused = true }
+        }
+        if d.resume {
+            ctrl.player.lock().unwrap().paused = false;
+        }
+        if d.interrupt {
+            ctrl.player.lock().unwrap().cancel();
+            ctrl.notice("已打断播放");
+        }
+        if let Some((m, diarizer)) = &mut self.discussion {
+            if self.was_busy && !busy && !asking {
+                m.follow_until = now + 15000;
+            }
+            self.was_busy = busy;
+            if asking && !busy && at >= tail && m.deadline.is_none() {
+                m.deadline = Some(now + 4000);
+                ctrl.notice("请在 4 秒内说「可以」或「不用」");
+            }
+            if d.start {
+                m.start()
+            }
+            let counts = diarizer.people.counts(now);
+            if counts != self.counts {
+                self.counts = counts;
+                ctrl.notice(&format!(
+                    "讨论中 · 已确认 {} 人 · 活跃 {} · 候选 {}",
+                    counts.0, counts.1, counts.2
+                ));
+            }
+            if !busy && !self.vad.active() && d.audio.is_none() {
+                if at.saturating_duration_since(self.last_human) >= Duration::from_secs(300) {
+                    ctrl.emit(json!({"kind":"idle","text":"讨论空闲 5 分钟，麦克风已关闭"}));
+                    ctrl.stop.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                if m.tick(now) {
+                    let mut p = ctrl.player.lock().unwrap();
+                    p.recent = "我可以补充一句吗？".into();
+                    p.pcm.extend(&self.invitation);
+                    ctrl.notice("天工：我可以补充一句吗？");
+                }
+            }
+        }
+        let Some(audio) = d.audio else { return Ok(()) };
+        let echo = |s: &str| {
+            aec && at.saturating_duration_since(tail) < Duration::from_secs(4)
+                && resembles(s, &recent)
+        };
+        let text = if let Some((m, diarizer)) = &mut self.discussion {
+            let end = now.saturating_sub(d.gap as u64);
+            match diarizer.decode(&self.asr, &audio, end, echo)? {
+                Some(rows) => m.route(rows, end),
+                None => {
+                    m.route(vec![], end);
+                    ctrl.aec.store(false, Ordering::Release);
+                    ctrl.notice("疑似回声，已退回半双工");
+                    None
+                }
+            }
+        } else {
+            let text = self.asr.text(&audio);
+            if echo(&text) {
+                ctrl.aec.store(false, Ordering::Release);
+                ctrl.notice("疑似回声，已退回半双工");
+                None
+            } else {
+                Some(text)
+            }
+        };
+        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+            let turn = ctrl.player.lock().unwrap().begin();
+            ctrl.emit(json!({"kind":"input","text":text,"turn":turn}));
+        }
+        Ok(())
+    }
 }
 
 struct Worker {
-    child: Child,
-    lines: Lines<BufReader<ChildStdout>>,
     owner: String,
     last: Instant,
+    ctrl: Arc<Control>,
+    events: tokio::sync::mpsc::Receiver<Value>,
+    replies: mpsc::SyncSender<Reply>,
+    thread: Option<thread::JoinHandle<()>>,
 }
-
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.ctrl.stop.store(true, Ordering::Release);
+    }
+}
 impl Worker {
-    async fn launch(root: PathBuf, owner: String, options: &Value) -> Result<Self> {
-        let python = root.join(if cfg!(windows) {
-            ".venv/Scripts/python.exe"
-        } else {
-            ".venv/bin/python"
-        });
-        ensure!(
-            python.is_file() && root.join("models/vad.onnx").is_file(),
-            "请先配置 Local Bot 本地语音环境（data/local-bot/voice）"
-        );
-        let mut cmd = Command::new(python);
-        cmd.current_dir(&root)
-            .args(["-I", "-u", "-c", include_str!("worker.py")])
-            .arg(options.to_string())
-            .env_clear();
-        for key in [
-            "HOME",
-            "USERPROFILE",
-            "SYSTEMROOT",
-            "LOCALAPPDATA",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "LANG",
-            "PATH",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("启动语音进程失败")?;
-        let modules = format!("{}\n", engine_modules());
-        timeout(
-            Duration::from_secs(4),
-            child
-                .stdin
-                .as_mut()
-                .context("缺少输入管道")?
-                .write_all(modules.as_bytes()),
-        )
-        .await??;
-        let lines = BufReader::new(child.stdout.take().context("缺少语音输出管道")?).lines();
+    fn launch(root: PathBuf, owner: String, args: Value) -> Result<Self> {
+        let (tx, events) = tokio::sync::mpsc::channel(64);
+        let (replies, rx) = mpsc::sync_channel(128);
+        let ctrl = Arc::new(Control::new(tx, args["aec"] == true));
+        let c = ctrl.clone();
+        let thread = thread::Builder::new()
+            .name("local-bot-voice".into())
+            .spawn(move || {
+                if let Err(e) = run(c.clone(), &root, &args, rx) {
+                    c.fail(&format!("语音引擎：{e}"));
+                }
+            })?;
         Ok(Self {
-            child,
-            lines,
             owner,
             last: Instant::now(),
+            ctrl,
+            events,
+            replies,
+            thread: Some(thread),
         })
     }
     async fn stop(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        self.ctrl.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+        }
     }
 }
-
+fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply>) -> Result<()> {
+    let voice = tts::Voice::new(root, args["tts"] == "tensa")?;
+    let mut pipeline = Pipeline::new(root, args, &voice)?;
+    if !c.running() {
+        return Ok(());
+    }
+    let (tx, rx) = mpsc::sync_channel(64);
+    thread::scope(|scope| {
+        let ctrl = c.clone();
+        scope.spawn(move || synth(ctrl, voice, replies));
+        let ctrl = c.clone();
+        scope.spawn(move || {
+            if let Err(e) = audio::run(ctrl.clone(), tx) {
+                ctrl.fail(&format!("音频设备：{e}"));
+            }
+        });
+        while c.running() {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((x, t)) => {
+                    if let Err(e) = pipeline.feed(&c, &x, t) {
+                        c.fail(&format!("语音推理：{e}"));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => {
+                    c.fail("音频流已关闭");
+                    break;
+                }
+            }
+        }
+    });
+    Ok(())
+}
 #[derive(Default)]
 struct Bot(Mutex<Option<Worker>>);
 impl Bot {
@@ -139,18 +415,11 @@ impl Bot {
         let mut slot = self.0.lock().await;
         if op == "start" {
             ensure!(slot.is_none(), "已有语音实例，请先停止");
-            let dir =
-                std::env::var_os("TIANGONG_PLUGIN_STORAGE_DATA_DIR").context("缺少插件数据目录")?;
-            let options = json!({
-                "tts": if args["tts"] == "tensa" { "tensa" } else { "piper" },
-                "discussion": args["discussion"] == true,
-                "share": args["share"] == true,
-                "aec": args["aec"] == true
-            });
-            *slot = Some(
-                Worker::launch(PathBuf::from(dir).join("voice"), owner.to_owned(), &options)
-                    .await?,
-            );
+            *slot = Some(Worker::launch(
+                models::root()?,
+                owner.to_owned(),
+                args.clone(),
+            )?);
             return Ok(json!({}));
         }
         let w = slot.as_mut().context("语音未启动")?;
@@ -163,30 +432,22 @@ impl Bot {
             }
             "poll" => {
                 w.last = Instant::now();
-                match timeout(Duration::from_millis(80), w.lines.next_line()).await {
-                    Ok(Ok(Some(line))) => return Ok(serde_json::from_str(&line)?),
-                    Ok(_) => {
-                        if let Some(worker) = slot.take() {
-                            worker.stop().await;
-                        }
-                        bail!("语音已退出，请检查依赖、设备和权限")
-                    }
-                    Err(_) => {}
+                if let Ok(Some(event)) = timeout(Duration::from_millis(80), w.events.recv()).await {
+                    return Ok(event);
+                }
+                if w.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                    bail!("语音引擎已停止")
                 }
             }
             "reply" => {
                 let text = args["text"].as_str().context("缺少回复")?;
                 ensure!(text.len() <= 16384, "语音回复过长");
-                let line = format!("{}\n", json!({"text":text,"turn":args["turn"].as_u64()}));
-                timeout(
-                    Duration::from_secs(1),
-                    w.child
-                        .stdin
-                        .as_mut()
-                        .context("语音管道已关闭")?
-                        .write_all(line.as_bytes()),
-                )
-                .await??;
+                w.replies
+                    .try_send(Reply {
+                        turn: args["turn"].as_u64().context("缺少语音轮次")?,
+                        text: text.to_owned(),
+                    })
+                    .map_err(|_| anyhow::anyhow!("语音队列不可用"))?;
             }
             _ => bail!("未知操作"),
         }
@@ -207,6 +468,16 @@ impl SidecarService for Bot {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--prepare-voice") {
+        let root = std::env::args_os()
+            .nth(2)
+            .map(PathBuf::from)
+            .context("请提供天工存储根目录")?
+            .join("data/local-bot/voice");
+        let cache = std::env::args_os().nth(3).map(PathBuf::from);
+        return tokio::task::spawn_blocking(move || models::prepare(&root, cache.as_deref()))
+            .await?;
+    }
     tiangong_plugin_sidecar::run(SidecarConfig::new("local-bot"), || {
         let bot = Arc::new(Bot::default());
         let weak = Arc::downgrade(&bot);
@@ -223,94 +494,4 @@ async fn main() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn handshake_and_rejected_commands() {
-        let bot = Bot::default();
-        let hello = bot.handle(HANDSHAKE_OPERATION, json!({})).await.unwrap();
-        assert_eq!(hello["plugin_id"], "local-bot");
-        assert!(bot.handle("start", json!({})).await.is_err());
-        assert!(bot.handle("reply", json!({"owner":"demo"})).await.is_err());
-    }
-
-    #[tokio::test]
-    #[ignore = "uses prepared voice environment, no microphone"]
-    async fn lost_ui_reaps_blocked_worker() {
-        let bot = Bot::default();
-        let root = std::env::var_os("LOCAL_BOT_TEST_VOICE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../mvp_validation")
-            });
-        let mut w = Worker::launch(
-            root,
-            "demo".into(),
-            &json!({"tts":"piper","discussion":false,"wait_probe":true}),
-        )
-        .await
-        .unwrap();
-        let ready = timeout(Duration::from_secs(20), w.lines.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&ready).unwrap()["kind"],
-            "ready"
-        );
-        w.last = Instant::now() - Duration::from_secs(6);
-        // Keep a live handle to the actual pipe to check for a broken pipe after cleanup.
-        let reader = w.child.stdin.take().unwrap();
-        *bot.0.lock().await = Some(w);
-        timeout(Duration::from_secs(3), bot.reap_expired())
-            .await
-            .unwrap();
-        assert!(bot.0.lock().await.is_none());
-        let mut reader = reader;
-        assert!(reader.write_all(b"{}\n").await.is_err());
-    }
-
-    #[tokio::test]
-    #[ignore = "requires mvp_validation models and Python venv; no physical devices"]
-    async fn speech_roundtrip_without_devices() {
-        let bot = Bot::default();
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../mvp_validation")
-            .canonicalize()
-            .unwrap();
-        let w = Worker::launch(
-            root,
-            "demo".into(),
-            &json!({"tts":"piper","probe":true,"discussion":false}),
-        )
-        .await
-        .unwrap();
-        *bot.0.lock().await = Some(w);
-        assert!(bot.handle("stop", json!({"owner":"wrong"})).await.is_err());
-        let mut heard = false;
-        for _ in 0..300 {
-            let event = bot.handle("poll", json!({"owner":"demo"})).await.unwrap();
-            match event["kind"].as_str() {
-                Some("input") => {
-                    assert!(event["text"].as_str().unwrap().contains("北京"));
-                    heard = true;
-                    for text in ["你好，收到。", ""] {
-                        bot.handle("reply", json!({"owner":"demo","turn":0,"text":text}))
-                            .await
-                            .unwrap();
-                    }
-                }
-                Some("probe") => {
-                    assert!(heard && event["samples"].as_u64().unwrap() > 0);
-                    bot.handle("stop", json!({"owner":"demo"})).await.unwrap();
-                    assert!(bot.0.lock().await.is_none());
-                    return;
-                }
-                Some("error") => panic!("{event}"),
-                _ => {}
-            }
-        }
-        panic!("voice worker timed out");
-    }
-}
+mod tests;
