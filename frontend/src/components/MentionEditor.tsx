@@ -192,7 +192,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
       if (selectionToRestore != null) {
         const selectionRevision = selectionRevisionRef.current;
         requestAnimationFrame(() => {
-          if (selectionRevisionRef.current !== selectionRevision) return;
+          if (rootRef.current !== root || !root.isConnected || selectionRevisionRef.current !== selectionRevision) return;
           root.focus();
           const target = resolveOffset(selectionToRestore);
           if (target) {
