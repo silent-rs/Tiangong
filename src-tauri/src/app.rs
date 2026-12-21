@@ -262,7 +262,7 @@ impl TiangongApp {
             return;
         }
         // 通用事件只送可信主窗口；不把跨工作区信息广播给任意插件窗口。
-        let mut events = self.core_manager.subscribe_events();
+        let mut events = self.core_manager.events().subscribe();
         tauri::async_runtime::spawn(async move {
             use tauri::Emitter;
             use tokio::sync::broadcast::error::RecvError;

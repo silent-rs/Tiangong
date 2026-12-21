@@ -21,7 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{new_id, now_text};
+use crate::work::ids::{new_id, now_text};
 
 /// 风险等级复用域模型。
 pub use super::risk::RiskLevel;

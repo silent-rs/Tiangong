@@ -83,7 +83,7 @@ impl CoreManager {
             .session_id(session_id.to_string())
             .config(CoreConfigProvider::new(session_config.clone()))
             .trust_mode(session_config.trust_mode)
-            .storage_root(self.storage_root.to_path_buf())
+            .storage_root(self.storage_root().to_path_buf())
             .workspace_dir(workspace_dir)
             .stream_tx(stream_tx)
             .plugins(plugins)
@@ -139,13 +139,14 @@ impl CoreManager {
     /// `None` 只是选择策略，不能直接与 Core 当前模型比较——默认模型本身
     /// 会变化。必须先解析成实际目标再比较。
     pub fn resolve_turn_model(&self, model_ref: Option<&str>) -> Result<ModelSelection, String> {
-        self.models
+        self.inner
+            .models
             .resolve(model_ref.map(str::trim).filter(|key| !key.is_empty()))
             .map_err(|error| error.to_string())
     }
 
     pub fn model_binding(&self, selection: ModelSelection) -> ModelBinding {
-        self.models.binding(selection)
+        self.inner.models.binding(selection)
     }
 
     /// 模型切换编排：目标与 Core 当前实际模型不一致时，先用旧模型整理

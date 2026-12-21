@@ -31,7 +31,7 @@ impl CoreManager {
         // lite 端点不经 CoreConfig（模型端点已从中移除），从磁盘模型配置的
         // Lite 路由槽解析；未配置时回退 Chat 路由。标题生成低频，实时读盘
         // 可接受且能感知模型配置热更。无可用模型时放弃生成标题。
-        let models = tiangong_config::io::load_models_config_at(&self.storage_root);
+        let models = tiangong_config::io::load_models_config_at(&self.session().storage_root);
         let endpoint = models
             .resolve_slot(tiangong_llm::models_config::RoutingSlot::Lite)
             .or_else(|| models.resolve_slot(tiangong_llm::models_config::RoutingSlot::Chat))

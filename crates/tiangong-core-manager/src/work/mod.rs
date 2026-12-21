@@ -1,24 +1,24 @@
 //! 每个 CoreManager 一份工作状态。外层负责授权来源、持久化、消息投递和展示。
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 pub mod activity;
-pub mod approval;
 pub mod ids;
-pub mod risk;
+mod lifecycle;
 mod state;
-pub mod tickets;
 pub use activity::WorkActivity;
 pub use state::*;
-pub use tickets::TicketRegistry;
 
-#[derive(Default)]
 pub struct WorkManager {
-    pub(crate) approvals: approval::Approvals,
-    // 兼容宿主现有活动投影与恢复逻辑，所有句柄均指向同一份数据。
-    pub registry: Arc<Mutex<Vec<WorkStatus>>>,
-    pub running: Arc<Mutex<HashSet<String>>>,
-    pub pending: Arc<Mutex<Vec<DispatchRequest>>>,
-    pub tickets: Arc<TicketRegistry>,
+    events: crate::events::Publisher,
+    state: Mutex<WorkLedger>,
+}
+
+/// 登记、运行集合与排队共用一个事务边界；锁内禁止 I/O、await 和外部回调。
+#[derive(Default)]
+struct WorkLedger {
+    entries: Vec<WorkStatus>,
+    running: HashSet<String>,
+    pending: Vec<DispatchRequest>,
 }
 
 /// 仅用于撤销对应投递；不允许调用者替换旧记录或跨执行回滚。
@@ -28,43 +28,62 @@ pub struct Registration {
     previous: Option<WorkStatus>,
 }
 
-/// 仅可信宿主可提供目录与持久化排队授权；不可反序列化插件输入为此类型。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkspaceGrant {
-    Directory,
-    Queued,
-    OneShot,
-}
-
 impl WorkManager {
-    /// 入队与直接执行共用同一消费点。避免先 peek、后消费时票据过期或被抢占。
-    pub fn authorize_workspace(
-        &self,
-        cwd: &str,
-        task: &str,
-        directory_approved: bool,
-        preauthorized: bool,
-    ) -> Option<WorkspaceGrant> {
-        if preauthorized {
-            Some(WorkspaceGrant::Queued)
-        } else if directory_approved {
-            Some(WorkspaceGrant::Directory)
-        } else if self
-            .tickets
-            .consume_workspace_approval_for(cwd, task)
-            .is_granted()
-        {
-            Some(WorkspaceGrant::OneShot)
-        } else {
-            None
+    pub(crate) fn new(events: crate::events::Publisher) -> Self {
+        Self {
+            events,
+            state: Default::default(),
         }
     }
+    /// 归属校验、状态推进和释放在途标记必须在同一临界区完成。
+    /// 与 mark_started 同锁序；旧快照没有 execution_id 时仅接受相同 work_id。
+    /// None 表示重复、迟到、未登记或用户控制已接管，不应再回报或唤醒依赖。
+    pub fn finish_execution(
+        &self,
+        request: &DispatchRequest,
+        done: bool,
+        outcome: WorkOutcome,
+        question: Option<String>,
+    ) -> Option<WorkState> {
+        let WorkLedger {
+            entries, running, ..
+        } = &mut *self.lock();
+        let entry = entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.session_id == request.session_id)?;
+        if entry.state != WorkState::Running
+            || entry.work_id != request.work_id
+            || entry
+                .execution_id
+                .as_deref()
+                .is_some_and(|id| id != request.execution_id)
+        {
+            return None;
+        }
+        entry.state = transition_on_finished(Some(entry.state), outcome, done);
+        entry.pending_question = if entry.state == WorkState::WaitingUser {
+            question
+        } else {
+            None
+        };
+        entry.activity = WorkActivity::Pending;
+        entry.last_activity = None;
+        running.remove(&request.work_id);
+        self.events.work(entry);
+        Some(entry.state)
+    }
 
-    /// 仅判断排队条件，不构成并发派发的资源预留。
-    pub fn queue_decision(&self, request: &DispatchRequest, cwd: &str) -> QueueDecision {
-        let entries = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        queue_decision(
-            &entries,
+    /// 同一临界区内判定并入队，避免依赖在判断与入队之间结束导致丢失唤醒。
+    pub fn schedule(
+        &self,
+        request: &DispatchRequest,
+        cwd: &str,
+        dispatched_at: String,
+    ) -> QueueDecision {
+        let mut ledger = self.lock();
+        let decision = queue_decision(
+            &ledger.entries,
             Some(&request.work_id),
             request.reused_session,
             request.after_work_id.as_deref(),
@@ -72,11 +91,22 @@ impl WorkManager {
             cwd,
             request.parallel,
             &request.task,
-        )
+        );
+        if let QueueDecision::QueueAfter(after) = &decision {
+            self.enqueue_locked(
+                &mut ledger,
+                request.clone(),
+                after,
+                format!("[排队] 依赖 {after} 终态后投递：{}", request.task),
+                Some(request.model.clone().unwrap_or_else(|| "路由默认".into())),
+                dispatched_at,
+            );
+        }
+        decision
     }
 
     pub fn intent(&self, request: &DispatchRequest) -> DispatchIntent {
-        let entries = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = &self.lock().entries;
         let latest = entries
             .iter()
             .rev()
@@ -88,6 +118,24 @@ impl WorkManager {
     /// 将隐式写入冲突也转为可唤醒的依赖。排队不得覆盖同会话的在途工作。
     pub fn enqueue(
         &self,
+        request: DispatchRequest,
+        after: &str,
+        display_task: String,
+        model: Option<String>,
+        dispatched_at: String,
+    ) {
+        self.enqueue_locked(
+            &mut self.lock(),
+            request,
+            after,
+            display_task,
+            model,
+            dispatched_at,
+        );
+    }
+    fn enqueue_locked(
+        &self,
+        ledger: &mut WorkLedger,
         mut request: DispatchRequest,
         after: &str,
         display_task: String,
@@ -95,8 +143,9 @@ impl WorkManager {
         dispatched_at: String,
     ) {
         request.after_work_id = Some(after.to_owned());
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let mut entries = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let WorkLedger {
+            entries, pending, ..
+        } = ledger;
         if !entries.iter().any(|e| {
             e.session_id == request.session_id
                 && (e.state.is_inflight() || e.state == WorkState::Queued)
@@ -116,29 +165,36 @@ impl WorkManager {
                 pending_question: None,
             });
         }
+        self.events.publish(crate::CoreManagerEvent::Work {
+            session_id: request.session_id.clone(),
+            work_id: request.work_id.clone(),
+            execution_id: Some(request.execution_id.clone()),
+            state: WorkState::Queued,
+        });
         pending.push(request);
     }
 
     /// 在挂载可能同步重放的终态回调前调用，避免迟到的投递覆盖已推进的工作。
     pub fn mark_started(&self, request: &DispatchRequest) {
-        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let entries = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        if entries
+        let WorkLedger {
+            entries, running, ..
+        } = &mut *self.lock();
+        if let Some(entry) = entries
             .iter()
             .rev()
             .find(|e| e.session_id == request.session_id)
-            .is_some_and(|e| {
-                e.execution_id.as_deref() == Some(&request.execution_id)
-                    && e.state == WorkState::Running
-            })
+            && entry.execution_id.as_deref() == Some(&request.execution_id)
+            && entry.work_id == request.work_id
+            && entry.state == WorkState::Running
+            && running.insert(request.work_id.clone())
         {
-            running.insert(request.work_id.clone());
+            self.events.work(entry);
         }
     }
 
     /// 返回原顺序的就绪项；释放队列锁后调用方才能重新投递。
     pub fn take_ready(&self, work: &str, session: &str) -> Vec<DispatchRequest> {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = &mut self.lock().pending;
         let (ready, waiting) = pending.drain(..).partition(|req| {
             req.after_work_id
                 .as_deref()
@@ -151,7 +207,7 @@ impl WorkManager {
     /// 在投递之前登记，以便即时事件可见。重复登记不覆盖活动或终态。
     pub fn prepare_running(&self, mut entry: WorkStatus) -> Option<Registration> {
         let execution_id = entry.execution_id.clone()?;
-        let mut entries = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = &mut self.lock().entries;
         let previous = entries
             .iter()
             .rev()
@@ -167,12 +223,12 @@ impl WorkManager {
             execution_id,
             previous: previous.cloned(),
         };
-        upsert_registry_entry(&mut entries, entry);
+        upsert_registry_entry(entries, entry);
         Some(registration)
     }
 
     pub fn rollback(&self, registration: Registration) {
-        let mut entries = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = &mut self.lock().entries;
         if let Some(pos) = entries.iter().rposition(|e| {
             e.session_id == registration.session_id
                 && e.execution_id.as_deref() == Some(&registration.execution_id)
@@ -188,56 +244,11 @@ impl WorkManager {
 
 #[cfg(test)]
 mod tests {
-    use super::risk::RiskLevel;
     use super::*;
-    use crate::CoreManager;
-    use tiangong_core::config::core::{CoreConfig, CoreConfigProvider};
-
-    #[test]
-    fn single_ticket_is_shared_across_clones_but_not_managers() {
-        let root = tempfile::tempdir().unwrap();
-        let new = || CoreManager::new(CoreConfigProvider::new(CoreConfig::default()), root.path());
-        let manager = new();
-        let work = manager.work();
-        work.tickets
-            .issue_workspace_approval("workspace", "task", RiskLevel::High, 60);
-        assert_eq!(
-            new()
-                .work()
-                .authorize_workspace("workspace", "task", false, false),
-            None
-        );
-        assert_eq!(
-            work.authorize_workspace("workspace", "other", false, false),
-            None
-        );
-        assert_eq!(
-            work.authorize_workspace("workspace", "task", true, false),
-            Some(WorkspaceGrant::Directory)
-        );
-        assert_eq!(
-            work.authorize_workspace("workspace", "task", false, true),
-            Some(WorkspaceGrant::Queued)
-        );
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let threads = [0, 1].map(|_| {
-            let caller = manager.clone();
-            let start = barrier.clone();
-            std::thread::spawn(move || {
-                start.wait();
-                caller
-                    .work()
-                    .authorize_workspace("workspace", "task", false, false)
-            })
-        });
-        let grants = threads.map(|t| t.join().unwrap());
-        assert!(grants.contains(&Some(WorkspaceGrant::OneShot)));
-        assert!(grants.contains(&None));
-    }
 
     #[test]
     fn stale_rollback_cannot_overwrite_new_execution_or_decision() {
-        let work = WorkManager::default();
+        let work = WorkManager::new(crate::events::Events::default().publisher());
         let entry = |id: &str| WorkStatus {
             work_id: id.into(),
             session_id: "s".into(),
@@ -255,18 +266,15 @@ mod tests {
         let first = work.prepare_running(entry("a")).unwrap();
         let second = work.prepare_running(entry("b")).unwrap();
         work.rollback(first);
-        assert_eq!(work.registry.lock().unwrap()[0].work_id, "b");
-        work.registry.lock().unwrap()[0].state = WorkState::WaitingUser;
+        assert_eq!(work.lock().entries[0].work_id, "b");
+        work.lock().entries[0].state = WorkState::WaitingUser;
         work.rollback(second);
-        assert_eq!(
-            work.registry.lock().unwrap()[0].state,
-            WorkState::WaitingUser
-        );
+        assert_eq!(work.lock().entries[0].state, WorkState::WaitingUser);
     }
 
     #[test]
     fn dependencies_are_drained_once_in_order() {
-        let work = WorkManager::default();
+        let work = WorkManager::new(crate::events::Events::default().publisher());
         for (id, after) in [("a", "work"), ("b", "other"), ("c", "session")] {
             work.enqueue(
                 DispatchRequest {

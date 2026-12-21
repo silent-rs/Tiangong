@@ -29,19 +29,13 @@ use std::sync::Mutex;
 
 pub type StreamFinishedHandler = Box<dyn Fn(bool, String) + Send>;
 
-/// 单会话的监视状态。
-#[derive(Default)]
+/// 每次执行最多接受一个回调。终态与回调谁先到达都只交付一次。
 struct SessionWatch {
-    /// 已挂载待终态的回调（execution_id → handler）。引导并入等时序下
-    /// 可能短暂存在多个，保留 Vec；fire 只触发活跃执行那一个。
-    handlers: Vec<(String, StreamFinishedHandler)>,
-    /// fire 先于 attach 的暂存终态（execution_id, done, reason）。
-    buffered: Option<(String, bool, String)>,
-    /// 会话当前活跃执行（register 设置；cancel 清除）。
-    active_execution: Option<String>,
+    execution: String,
+    handler: Option<StreamFinishedHandler>,
+    buffered: Option<(bool, String)>,
 }
 
-/// 全局执行路由器（挂载于 [`crate::CoreManager`]）。
 #[derive(Default)]
 pub struct ExecutionRouter {
     sessions: Mutex<HashMap<String, SessionWatch>>,
@@ -51,155 +45,82 @@ impl ExecutionRouter {
     pub fn new() -> Self {
         Self::default()
     }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionWatch>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    /// 投递前声明会话的活跃执行。
-    ///
-    /// 必须在消息投递**之前**调用：瞬间完成的 turn fire 时才能把终态
-    /// 暂存到正确的 execution_id 上，attach 后补发不丢归属。
     pub fn register(&self, session_id: &str, execution_id: &str) {
-        let mut sessions = self.lock();
-        let watch = sessions.entry(session_id.to_string()).or_default();
-        watch.active_execution = Some(execution_id.to_string());
-        // 新执行开始：旧执行若仍有残留回调/暂存（理论上已被消费或
-        // cancel），一并清除——同会话新 turn 的终态不得归属旧执行。
-        watch.handlers.clear();
-        watch.buffered = None;
+        let previous = self.lock().insert(
+            session_id.into(),
+            SessionWatch {
+                execution: execution_id.into(),
+                handler: None,
+                buffered: None,
+            },
+        );
+        drop(previous);
     }
-
-    /// 挂载终态回调；若该执行已有暂存终态（fire 先到），立即补发。
     pub fn attach(&self, session_id: &str, execution_id: &str, handler: StreamFinishedHandler) {
-        // 第一步：挂载并判断是否需要补发（锁内完成状态变更）。
-        let replay = {
-            let mut sessions = self.lock();
-            let Some(watch) = sessions.get_mut(session_id) else {
-                return;
-            };
-            if watch.active_execution.as_deref() != Some(execution_id) {
-                return;
-            }
-            watch.handlers.push((execution_id.to_string(), handler));
-            match watch.buffered.take() {
-                // 暂存匹配本执行：立即补发（回调刚挂即触发一次）。
-                Some((buffered_exec, done, reason)) if buffered_exec == execution_id => {
-                    Some((done, reason))
-                }
-                // 暂存属其他执行（stale）：丢弃。
-                _ => None,
-            }
-        };
-        let Some((done, reason)) = replay else {
-            return;
-        };
-        // 第二步：取回刚挂载的回调并补发（锁外触发，避免回调内再进锁）。
-        let handler = {
-            let mut sessions = self.lock();
-            let Some(watch) = sessions.get_mut(session_id) else {
-                return;
-            };
-            let Some(position) = watch
-                .handlers
-                .iter()
-                .rposition(|(exec, _)| exec == execution_id)
-            else {
-                return;
-            };
-            watch.handlers.remove(position).1
-        };
-        handler(done, reason);
-    }
-
-    /// turn 终态路由：触发活跃执行的回调；回调未挂（先于 attach）则暂存。
-    ///
-    /// 活跃执行之外的残留回调一并清理（stale，warn 记录）。
-    pub fn fire(&self, session_id: &str, done: bool, reason: String) {
-        let mut action = None;
-        {
-            let mut sessions = self.lock();
-            let Some(watch) = sessions.get_mut(session_id) else {
-                return;
-            };
-            match watch.active_execution.clone() {
-                Some(active) => {
-                    let position = watch.handlers.iter().rposition(|(exec, _)| *exec == active);
-                    match position {
-                        Some(position) => {
-                            let (_, handler) = watch.handlers.remove(position);
-                            // 其余回调全部 stale，清掉。
-                            let stale = watch.handlers.len();
-                            if stale > 0 {
-                                tracing::warn!(
-                                    session_id,
-                                    stale_callbacks = stale,
-                                    "执行路由：清除非活跃执行的残留回调"
-                                );
-                            }
-                            watch.handlers.clear();
-                            watch.buffered = None;
-                            action = Some(handler);
-                        }
-                        None => {
-                            // 回调未挂（投递后瞬间完成）：暂存到活跃执行，
-                            // attach 时补发。
-                            watch.buffered = Some((active, done, reason));
-                            return;
-                        }
-                    }
-                }
-                // 无活跃执行声明（普通会话误触发等）：丢弃，清残留。
-                None => {
-                    if !watch.handlers.is_empty() {
-                        tracing::warn!(session_id, "执行路由：终态无活跃执行声明，回调已清理");
-                    }
-                    watch.handlers.clear();
-                }
-            }
-        }
-        if let Some(handler) = action {
-            handler(done, reason);
-        }
-    }
-
-    /// 投递失败清理：撤销活跃声明，移除该执行的回调与暂存。
-    pub fn cancel(&self, session_id: &str, execution_id: &str) {
         let mut sessions = self.lock();
         let Some(watch) = sessions.get_mut(session_id) else {
             return;
         };
-        watch
-            .handlers
-            .retain(|(exec, _)| exec.as_str() != execution_id);
-        if watch
-            .buffered
-            .as_ref()
-            .is_some_and(|(exec, _, _)| exec == execution_id)
-        {
-            watch.buffered = None;
+        if watch.execution != execution_id || watch.handler.is_some() {
+            return;
         }
-        if watch.active_execution.as_deref() == Some(execution_id) {
-            watch.active_execution = None;
-            watch.buffered = None;
-        }
+        let Some((done, reason)) = watch.buffered.take() else {
+            watch.handler = Some(handler);
+            return;
+        };
+        sessions.remove(session_id);
+        drop(sessions);
+        handler(done, reason);
     }
-
-    /// 调试/测试：该会话剩余已挂回调数。
-    pub fn pending_handler_count(&self, session_id: &str) -> usize {
-        self.lock()
+    /// 兼容仅携带 session_id 的旧流消费者。
+    pub fn fire(&self, session_id: &str, done: bool, reason: String) {
+        self.finish(session_id, None, done, reason);
+    }
+    /// 带执行标识的调用方应走此入口，旧执行的迟到通知不会消耗新回调。
+    pub fn fire_execution(&self, session_id: &str, execution_id: &str, done: bool, reason: String) {
+        self.finish(session_id, Some(execution_id), done, reason);
+    }
+    fn finish(&self, session_id: &str, execution_id: Option<&str>, done: bool, reason: String) {
+        let mut sessions = self.lock();
+        let Some(watch) = sessions.get_mut(session_id) else {
+            return;
+        };
+        if execution_id.is_some_and(|id| id != watch.execution) {
+            return;
+        }
+        let Some(handler) = watch.handler.take() else {
+            watch.buffered = Some((done, reason));
+            return;
+        };
+        sessions.remove(session_id);
+        drop(sessions);
+        handler(done, reason);
+    }
+    pub fn cancel(&self, session_id: &str, execution_id: &str) {
+        let mut sessions = self.lock();
+        if sessions
             .get(session_id)
-            .map(|watch| watch.handlers.len())
-            .unwrap_or(0)
+            .is_some_and(|w| w.execution == execution_id)
+        {
+            let removed = sessions.remove(session_id);
+            drop(sessions);
+            drop(removed);
+        }
     }
-
-    /// 调试/测试：会话当前活跃执行。
+    pub fn pending_handler_count(&self, session_id: &str) -> usize {
+        usize::from(
+            self.lock()
+                .get(session_id)
+                .is_some_and(|w| w.handler.is_some()),
+        )
+    }
     pub fn active_execution(&self, session_id: &str) -> Option<String> {
         self.lock()
             .get(session_id)
-            .and_then(|watch| watch.active_execution.clone())
+            .map(|watch| watch.execution.clone())
     }
 }
 
@@ -222,6 +143,48 @@ mod tests {
                 r.store(if done { 1 } else { 0 }, Ordering::SeqCst);
             }),
         )
+    }
+
+    #[test]
+    fn stale_finish_and_duplicate_attach_never_take_over() {
+        let router = Arc::new(ExecutionRouter::new());
+        router.register("s", "current");
+        router.fire_execution("s", "old", false, "late".into());
+        let handle = router.clone();
+        router.attach(
+            "s",
+            "current",
+            Box::new(move |ok, _| {
+                assert!(ok);
+                assert_eq!(handle.active_execution("s"), None);
+                handle.register("s", "next");
+            }),
+        );
+        router.attach("s", "current", Box::new(|_, _| panic!("duplicate")));
+        router.fire_execution("s", "current", true, String::new());
+        router.cancel("s", "current");
+        assert_eq!(router.active_execution("s").as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn concurrent_attach_and_finish_release_registration() {
+        let router = ExecutionRouter::new();
+        for _ in 0..32 {
+            let (count, _, handler) = recorder();
+            router.register("session", "exec");
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    router.attach("session", "exec", handler);
+                });
+                barrier.wait();
+                router.fire_execution("session", "exec", true, String::new());
+            });
+            router.fire("session", false, String::new());
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert_eq!(router.active_execution("session"), None);
+        }
     }
 
     /// 基本链路：register → attach → fire，回调恰好触发一次。

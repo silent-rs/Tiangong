@@ -13,6 +13,7 @@ pub type CoreRegistry = HashMap<String, TiangongCore>;
 /// 锁守卫：poison 恢复后暴露的 `&mut CoreRegistry`。
 pub struct CoreRegistryGuard<'a> {
     guard: MutexGuard<'a, CoreRegistry>,
+    events: Option<&'a crate::events::Publisher>,
 }
 
 impl<'a> CoreRegistryGuard<'a> {
@@ -25,9 +26,16 @@ impl<'a> CoreRegistryGuard<'a> {
                 error.into_inner()
             }
         };
-        Self { guard }
+        Self {
+            guard,
+            events: None,
+        }
     }
 
+    pub(super) fn with_events(mut self, events: &'a crate::events::Publisher) -> Self {
+        self.events = Some(events);
+        self
+    }
     pub fn get(&self, session_id: &str) -> Option<&TiangongCore> {
         self.guard.get(session_id)
     }
@@ -37,11 +45,20 @@ impl<'a> CoreRegistryGuard<'a> {
     }
 
     pub fn insert(&mut self, session_id: String, core: TiangongCore) {
-        self.guard.insert(session_id, core);
+        let key = session_id.clone();
+        if self.guard.insert(session_id, core).is_none()
+            && let Some(events) = self.events
+        {
+            events.session(&key, true);
+        }
     }
 
     pub fn remove(&mut self, session_id: &str) -> Option<TiangongCore> {
-        self.guard.remove(session_id)
+        let core = self.guard.remove(session_id)?;
+        if let Some(events) = self.events {
+            events.session(session_id, false);
+        }
+        Some(core)
     }
 
     pub fn iter(&self) -> std::collections::hash_map::Iter<'_, String, TiangongCore> {

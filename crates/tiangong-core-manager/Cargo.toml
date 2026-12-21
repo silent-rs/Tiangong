@@ -4,6 +4,9 @@ version.workspace = true
 edition = "2024"
 license = "Apache-2.0"
 
+[features]
+test-support = []
+
 [dependencies]
 tempfile = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
