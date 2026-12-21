@@ -39,6 +39,7 @@ impl WorkManager {
         }
         entry.activity = activity;
         entry.last_activity = Some(detail.into());
+        self.events.work(entry);
         Some(true)
     }
     /// 恢复只允许在空台账上发生，避免覆盖启动期间已建立的新执行。

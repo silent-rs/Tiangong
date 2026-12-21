@@ -90,10 +90,6 @@ impl super::SessionManager {
 
     /// 指定会话在磁盘上是否存在。
     pub fn session_exists(&self, session_id: &str) -> bool {
-        // 路径规则与 `Session::load_from_storage` 同源：中枢对话单独存储在
-        // `central/sessions/`。此前这里硬编码 `sessions/`，中枢会话恒判不存在——
-        // 编辑重发在校验阶段即被拒「会话不存在：central-hub」，发送路径却走得通
-        //（send_message 不查存在性），表现为「中枢模式消息编辑后无法重发」。
         Session::session_file_path(&self.storage_root, session_id)
             .map(|path| path.exists())
             .unwrap_or(false)

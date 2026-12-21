@@ -80,7 +80,7 @@ pub struct WorkStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
     /// G3（第 28 轮 review）：waiting_user 时的征询问题正文（结构化
-    /// pending_question——用户/中枢不再到消息流里翻找；取标记行后的
+    /// pending_question——用户/调用方不再到消息流里翻找；取标记行后的
     /// 问题主体，上限 480 字与前端预览对齐）。终态/恢复时清空，不复用
     /// 上轮问题。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,7 +243,7 @@ pub fn queue_decision(
     // 消息交错/上下文污染）。互斥意图是拦「会产生并发新 turn 的派发」，
     // 按状态×id×复用分类放行（第 28 轮 review G0/P2-02 限缩）：
     // - **WaitingUser**：征询时 worker 的 turn 已结束、Core 空闲——
-    //   B 语义（征询通道定谳）规定中枢用 dispatch_work(session_id=
+    //   B 语义（征询通道定谳）规定调用方用 dispatch_work(session_id=
     //   worker) 转发用户答复，计入互斥则 QueueAfter 该 waiting 条目
     //   自身，要等它终态才 flush，而它正等这条答复才能继续 → 自锁；
     //   放行后由 merge_waiting_user 恢复（归属沿用主工作）；
@@ -297,8 +297,8 @@ pub enum DispatchIntent {
     /// 新任务：新会话，或终态后复用会话做新工作（新 execution +
     /// register/attach + 覆盖登记）。
     NewExecution,
-    /// waiting_user 恢复：用户/中枢答复经中枢转发到达（架构裁决：Worker
-    /// 的一切消息均由中枢下发）——归属 owner work（新 execution +
+    /// waiting_user 恢复：用户/调用方答复经调用方转发到达（架构裁决：Worker
+    /// 的一切消息均由调用方下发）——归属 owner work（新 execution +
     /// register/attach），下发内容组合原目标上下文与本次答复（R28-1）。
     ResumeWaiting,
     /// paused 恢复：覆盖登记 + 挂回调（非并入——R1 深检语义保持）。
@@ -311,7 +311,7 @@ pub enum DispatchIntent {
 /// 意图判定（纯函数）：`latest` 为目标会话在 registry 的最新条目
 /// （状态 + work_id）。排队重放（同 id 的 Queued）在上游互斥已放行，
 /// 到达此处按条目实际状态分类；WaitingUser/Paused 不要求 id 一致
-///（中枢复用转发沿用 owner id，其他复用撞上等待/暂停会话同为恢复语义）。
+///（调用方复用转发沿用 owner id，其他复用撞上等待/暂停会话同为恢复语义）。
 pub fn classify_dispatch_intent(
     latest: Option<(WorkState, &str)>,
     self_work_id: &str,

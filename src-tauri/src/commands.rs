@@ -955,12 +955,35 @@ pub(crate) fn start_stream_consumer<R: tauri::Runtime>(
     session_id: String,
     stream_rx: std::sync::mpsc::Receiver<tiangong_types::StreamEvent>,
 ) {
+    // 回调统一走执行路由器（R1）：终态按 session 的活跃 execution 路由，
+    // 回调未挂时暂存（投递后瞬间完成的 turn 不丢终态）。路由器挂载于
+    // app 全局状态（同 review N1 语义：不依赖消费者创建时闭包携带槽，
+    // 会话被普通模式激活后挂载的回调同样可被触发）。
+    let fire_session_finished =
+        |app: &tauri::AppHandle<R>, session_id: &str, done: bool, reason: String| {
+            use tauri::Manager;
+            let state = app.state::<TiangongApp>();
+            state
+                .inner()
+                .core_manager
+                .execution_router()
+                .fire(session_id, done, reason);
+        };
     use tiangong_types::StreamEvent;
 
     let rt = tokio::runtime::Handle::current();
     thread::spawn(move || {
         for session_event in stream_rx.iter() {
             let app_state = app.state::<TiangongApp>();
+            // 活动状态采集先于一切分支（含免锁快速通道）
+            let work = app_state.core_manager.work();
+            if work.is_running(&session_id) && session_core_alive(app_state.inner(), &session_id) {
+                if let Some((activity, detail)) =
+                    tiangong_core_manager::work::classify_signal(&session_event)
+                {
+                    work.update_activity(&session_id, activity, &detail);
+                }
+            }
             if matches!(&session_event, StreamEvent::TurnElapsed { .. }) {
                 if session_core_alive(app_state.inner(), &session_id) {
                     emit_session_stream_event(&app, &session_id, &session_event);
@@ -1033,6 +1056,12 @@ pub(crate) fn start_stream_consumer<R: tauri::Runtime>(
             }
 
             if is_done || is_error {
+                // 一次性终态回调（任务派发监听 Worker 完成；普通会话为 None）
+                let callback_reason = match &event {
+                    StreamEvent::Error { message } => message.clone(),
+                    _ => String::new(),
+                };
+                fire_session_finished(&app, &session_id, is_done, callback_reason);
                 let final_sid = sid.clone();
                 let completed_remote_message_id = app_state.remote_turn_owner(&final_sid);
 
@@ -1065,6 +1094,7 @@ pub(crate) fn start_stream_consumer<R: tauri::Runtime>(
                 Ok(())
             }));
             app_state.fail_remote_session_waiters(&session_id, "执行已中断：Core 事件流已关闭");
+            fire_session_finished(&app, &session_id, false, "Core 事件流已关闭".to_string());
             emit_session_stream_event(
                 &app,
                 &session_id,
@@ -3921,8 +3951,10 @@ pub async fn resolve_model_context_window(
 /// 按挂载点列出 UI 贡献（UI 接缝统一入口，manifest `ui.contributions` 声明）。
 #[tauri::command]
 pub async fn list_slot_contributions(
+    state: State<'_, TiangongApp>,
     slot: String,
 ) -> Result<Vec<tiangong_plugin_runtime::registry::SlotContribution>, String> {
+    state.wait_plugin_preload().await?;
     Ok(tiangong_plugin_runtime::registry::list_slot_contributions(
         &slot,
     ))

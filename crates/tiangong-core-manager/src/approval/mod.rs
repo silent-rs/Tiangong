@@ -1,7 +1,7 @@
-/// 已确认工作区持久化路径：`{storage_root}/central/confirmed-workspaces.json`。
+/// 已确认工作区持久化路径：`{storage_root}/core-manager/confirmed-workspaces.json`。
 pub fn confirmed_workspaces_path(storage_root: &std::path::Path) -> std::path::PathBuf {
     storage_root
-        .join("central")
+        .join("core-manager")
         .join("confirmed-workspaces.json")
 }
 

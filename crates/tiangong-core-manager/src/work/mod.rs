@@ -4,6 +4,8 @@ use std::sync::Mutex;
 pub mod activity;
 pub mod ids;
 mod lifecycle;
+mod signals;
+pub use signals::classify_signal;
 mod state;
 pub use activity::WorkActivity;
 pub use state::*;

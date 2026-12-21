@@ -10,6 +10,7 @@
 pub mod approval;
 pub mod core_manager;
 pub mod events;
+pub mod plugin;
 pub mod resource;
 pub mod session;
 pub use events::execution_router;

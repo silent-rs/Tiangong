@@ -85,9 +85,7 @@ impl CoreManager {
     ///
     /// - `config`：全局配置模板 provider，用于 `ensure_core` 的 base 快照与
     ///   `sync_config` 的模板替换
-    /// - `storage_root`：session 文件根（形如 `~/.tiangong`）；中枢对话等
-    ///   特殊 Core 的单独存储规则内建于 `Session::session_file_path`，
-    ///   由同一管理器统一托管
+    /// - `storage_root`：session 文件根（形如 `~/.tiangong`）。
     pub fn new(
         config: tiangong_core::config::core::CoreConfigProvider,
         storage_root: impl Into<PathBuf>,
@@ -265,24 +263,13 @@ mod tests {
         session.try_persist_to_disk().unwrap();
     }
 
-    /// 中枢对话单独存储（central/sessions/）：存在性判定必须与 load 的路径规则
-    /// 同源，否则编辑重发会在校验阶段误判「会话不存在」（2026-11-25 实测）。
     #[test]
-    fn central_session_existence_follows_session_file_path() {
+    fn session_existence_follows_session_file_path() {
         let dir = tempfile::tempdir().unwrap();
         let manager = make_manager(&dir);
-        assert!(!manager.session_exists(tiangong_types::central_session::CENTRAL_SESSION_ID));
-        let central_dir = dir.path().join("central").join("sessions");
-        std::fs::create_dir_all(&central_dir).unwrap();
-        std::fs::write(
-            Session::session_file_path(dir.path(), "central-hub").unwrap(),
-            "{}",
-        )
-        .unwrap();
-        assert!(
-            manager.session_exists(tiangong_types::central_session::CENTRAL_SESSION_ID),
-            "中枢会话文件存在时必须判定存在（与 load_session 同路径）"
-        );
+        assert!(!manager.session_exists("example"));
+        persist_session(&dir, "example");
+        assert!(manager.session_exists("example"));
         // 非法 ID 不panic、判不存在
         assert!(!manager.session_exists("../escape"));
     }
