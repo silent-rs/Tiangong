@@ -74,6 +74,8 @@ impl std::error::Error for ContextCompactionError {}
 /// `#[derive(Clone)]` 的廉价句柄，内部状态全经 `Arc<Mutex<>>` 共享。
 #[derive(Clone)]
 pub struct CoreManager {
+    execution_router: Arc<crate::ExecutionRouter>,
+    work: Arc<crate::work::WorkManager>,
     cores: Arc<Mutex<HashMap<String, TiangongCore>>>,
     /// 宿主注入的 @提及候选来源（非插件、不占插件位，与 Core 执行无关）。
     mention_sources: Arc<Mutex<Vec<Arc<dyn crate::core_manager::mentions::MentionSource>>>>,
@@ -110,6 +112,8 @@ impl CoreManager {
             models: Arc::new(tiangong_llm::LocalModelService::new(move || {
                 tiangong_config::io::load_models_config_at(&model_root)
             })),
+            execution_router: Arc::new(crate::ExecutionRouter::new()),
+            work: Arc::default(),
             cores: Arc::new(Mutex::new(HashMap::new())),
             mention_sources: Arc::new(Mutex::new(Vec::new())),
             creation_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -124,6 +128,14 @@ impl CoreManager {
         manager
     }
 
+    /// 同一管理器的登记、排队与授权共用一个生命周期。
+    pub fn work(&self) -> &crate::work::WorkManager {
+        &self.work
+    }
+    /// 同一管理器的所有句柄共享执行路由，独立管理器之间不共享。
+    pub fn execution_router(&self) -> &Arc<crate::ExecutionRouter> {
+        &self.execution_router
+    }
     /// 全局配置 provider（host 用它取 base 快照构建 per-session 配置）。
     pub fn config(&self) -> &tiangong_core::config::core::CoreConfigProvider {
         &self.config
@@ -485,6 +497,35 @@ mod tests {
     use super::*;
     use tiangong_core::config::core::{CoreConfig, CoreConfigProvider};
     use tiangong_core::session::Session;
+
+    #[test]
+    fn execution_router_is_shared_only_with_manager_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = make_manager(&dir);
+        let other = make_manager(&dir);
+        let producer = manager.clone();
+        manager.execution_router().register("session", "current");
+        assert_eq!(other.execution_router().active_execution("session"), None);
+        std::thread::spawn(move || {
+            producer
+                .execution_router()
+                .fire("session", true, "result".into());
+        })
+        .join()
+        .unwrap();
+        let router = manager.execution_router();
+        router.attach("session", "old", Box::new(|_, _| panic!("stale callback")));
+        let (tx, rx) = std::sync::mpsc::channel();
+        router.attach(
+            "session",
+            "current",
+            Box::new(move |done, result| {
+                tx.send((done, result)).unwrap();
+            }),
+        );
+        assert_eq!(rx.try_recv().unwrap(), (true, "result".into()));
+        assert_eq!(router.pending_handler_count("session"), 0);
+    }
 
     fn make_manager(dir: &tempfile::TempDir) -> CoreManager {
         CoreManager::new(

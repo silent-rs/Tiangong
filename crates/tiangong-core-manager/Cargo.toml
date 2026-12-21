@@ -5,6 +5,9 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+tempfile = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+scru128 = { workspace = true }
 tiangong-core = { workspace = true }
 tiangong-config = { workspace = true }
 tiangong-llm = { workspace = true }
@@ -16,6 +19,5 @@ tokio = { workspace = true, features = ["sync", "rt"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -8,6 +8,8 @@
 //!   sync_config / load_session 等管理性操作，**不执行 turn**。CoreManager 针对
 //!   TiangongCore，不抽象「其他 Core 类型」——Core 构造内置在 `ensure_core`，
 //!   host 在调用前构造好 plugin 集合并作为参数传入
+//! - **WorkManager**：经 `CoreManager::work()` 共享工作登记、依赖队列及一次性票据。
+//!   `ExecutionRouter` 负责执行终态投递；宿主仍负责身份验证、持久化与回报展示。
 //! - **SessionMetadata**：UI 展示 + 配置构建所需的轻量视图，替代完整 Session 列表
 //!
 //! 真相源仍是磁盘：CoreManager 只做按需加载与缓存，session 真正的写入仍由 Core
@@ -19,6 +21,10 @@
 //! 经 `ensure_core` 从磁盘按需重建。
 
 pub mod core_manager;
+pub mod execution_router;
+pub mod work;
+pub use execution_router::{ExecutionRouter, StreamFinishedHandler};
+pub use work::approval::{CoreManagerEvent, SessionOrigin, WorkspaceAccess};
 mod metadata;
 mod workspace;
 
