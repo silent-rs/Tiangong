@@ -11201,6 +11201,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiangong-plugin-local-bot-core"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tiangong-core",
+ "tiangong-core-manager",
+ "tiangong-llm",
+ "tiangong-types",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "tiangong-plugin-local-bot-sidecar"
 version = "0.1.0"
 dependencies = [
@@ -11219,13 +11233,8 @@ dependencies = [
  "sherpa-onnx",
  "tar",
  "tempfile",
- "tiangong-core",
- "tiangong-core-manager",
- "tiangong-llm",
  "tiangong-plugin-sidecar",
- "tiangong-types",
  "tokio",
- "wiremock",
 ]
 
 [[package]]

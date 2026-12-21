@@ -16,22 +16,51 @@ svg { flex:none } span { white-space:nowrap; overflow:hidden; text-overflow:elli
   proxy.setAttribute('data-star-block', 'true');
   function rename() {
     let name;
-    try { name = localStorage.getItem('tiangong-central-display-name')?.trim(); } catch {}
+    try { name = localStorage.getItem('tiangong-local-bot-display-name')?.trim(); } catch {}
     button.title = button.querySelector('span').textContent = name && name.length <= 32 ? name : '天工·中枢';
   }
   rename();
-  window.addEventListener('tiangong:central-display-name', rename);
+  window.addEventListener('tiangong:local-bot-display-name', rename);
   window.addEventListener('storage', rename);
-  const stop = bridge.on('state.workbench', raw => {
-    if (JSON.parse(raw).centralMode) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
-  });
-  button.onclick = () => button.dispatchEvent(new CustomEvent('tiangong:open-primary-chat', {bubbles:true, composed:true}));
+  const marker = document.createElement('span');
+  marker.hidden = true;
+  marker.setAttribute('data-local-bot-active', '');
+  let timer;
+  function close() {
+    clearTimeout(timer);
+    marker.remove();
+    button.removeAttribute('aria-current');
+    document.removeEventListener('click', navigate, true);
+  }
+  function navigate(event) {
+    const target = event.target.closest?.('button,[role="menuitem"]');
+    if (!target || target.disabled) return;
+    if (target.matches('aside button:has(> span.truncate), aside button[title="在此 workspace 下新建对话"], button[title="新对话"]') ||
+        target.textContent.trim() === '新对话') close();
+  }
+  marker.addEventListener('local-bot:back', () => { close(); button.focus(); });
+  marker.addEventListener('local-bot:ready', () => clearTimeout(timer));
+  button.onclick = () => {
+    if (marker.isConnected) return;
+    const aside = proxy.closest('aside');
+    const main = aside.parentElement.querySelector(':scope > main');
+    const unavailable = () => {
+      close();
+      button.querySelector('span').textContent = '暂时无法打开，请关闭弹窗后重试';
+    };
+    if (!main || main.hasAttribute('data-star-replaced') || main.querySelector('[data-star-protected],[role="dialog"],[role="alertdialog"]')) return unavailable();
+    rename();
+    button.setAttribute('aria-current', 'page');
+    document.addEventListener('click', navigate, true);
+    timer = setTimeout(unavailable, 2500);
+    main.before(marker);
+    const backdrop = aside.previousElementSibling;
+    if (aside.getAttribute('aria-hidden') === 'false' && backdrop?.matches('div.fixed.inset-x-0.top-12')) backdrop.click();
+  };
   registerCleanup(() => {
-    window.removeEventListener('tiangong:central-display-name', rename);
+    window.removeEventListener('tiangong:local-bot-display-name', rename);
     window.removeEventListener('storage', rename);
-    window.dispatchEvent(new CustomEvent("tiangong:release-primary-chat", {detail:pluginRoot.host}));
-    stop();
+    close();
   });
 })();
 </script></body></html>

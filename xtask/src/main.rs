@@ -307,7 +307,7 @@ const SUBAGENT: PluginConfig = PluginConfig {
 const LOCAL_BOT: PluginConfig = PluginConfig {
     id: "local-bot",
     name: "天工·中枢",
-    description: "中枢主会话、本地实时语音与多人讨论",
+    description: "独立工作区、本地实时语音与多人讨论",
     protocol_crate: None,
     sidecar_crate: Some("tiangong-plugin-local-bot-sidecar"),
     sidecar_artifact: Some("tiangong-local-bot-sidecar"),
@@ -348,7 +348,7 @@ fn plugin_ui_entries(config: &PluginConfig) -> &'static [&'static str] {
         "index" => &["app/index.html"],
         // OpenAI 生图设置页（settings.plugin-page，自包含单文件）。
         "generate-image-openai" => &["app/settings.html"],
-        "local-bot" => &["app/console.html", "app/sidebar.html"],
+        "local-bot" => &["app/sidebar.html", "app/workspace.html"],
         "bot" => &["app/im-message.html", "app/settings.html"],
         "volcengine" => &[
             "app/settings.html",

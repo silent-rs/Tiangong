@@ -11,10 +11,9 @@
     "startup_timeout_ms": 15000,
     "request_timeout_ms": 30000
   },
-  "permissions": ["bridge.call", "session.write", "sidecar.invoke"],
-  "capabilities": {"events": ["session.central.accepted", "session.stream.text", "session.turn.completed"]},
+  "permissions": ["bridge.call", "sidecar.invoke"],
   "ui": {"sandbox": "shadow", "contributions": [
-    {"slot":"session.before-input", "id":"local-bot-console", "title":"天工·中枢", "description":"中枢主会话的语音与讨论控制", "entry":"app/console.html", "context":["session"]},
-    {"slot":"global.command", "id":"primary-chat", "title":"天工·中枢", "description":"打开独立主对话", "entry":"app/sidebar.html", "context":[]}
+    {"slot":"global.command", "id":"primary-chat", "title":"天工·中枢", "description":"打开 Bot 工作区", "entry":"app/sidebar.html", "context":[]},
+    {"slot":"global.command", "id":"bot-workspace", "title":"天工·中枢工作区", "description":"按需显示 Bot 工作区", "entry":"app/workspace.html", "context":[]}
   ]}
 }

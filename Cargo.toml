@@ -46,6 +46,7 @@ members = [
     "plugins/tiangong-plugin-browser/sidecar",
     "plugins/tiangong-plugin-workspace-files/sidecar",
     "plugins/tiangong-plugin-bot/sidecar",
+    "plugins/tiangong-plugin-local-bot/core",
     "plugins/tiangong-plugin-local-bot/sidecar",
     "plugins/tiangong-plugin-subagent/protocol",
     "plugins/tiangong-plugin-subagent/sidecar",

@@ -29,9 +29,3 @@ sherpa-onnx = "=1.13.8"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "api-24", "download-binaries", "tls-rustls"] }
 
 tempfile = { workspace = true }
-[dev-dependencies]
-tiangong-core-manager = { workspace = true }
-tiangong-core = { workspace = true }
-tiangong-llm = { workspace = true }
-tiangong-types = { workspace = true }
-wiremock = { workspace = true }

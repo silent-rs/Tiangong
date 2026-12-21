@@ -1,0 +1,19 @@
+[package]
+name = "tiangong-plugin-local-bot-core"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+tiangong-core-manager = { workspace = true }
+tiangong-core = { workspace = true }
+tiangong-llm = { workspace = true }
+tiangong-types = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+wiremock = { workspace = true }
