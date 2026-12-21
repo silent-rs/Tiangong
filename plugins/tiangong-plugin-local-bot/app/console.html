@@ -1,0 +1,122 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>中枢语音</title>
+<style>
+:host{display:block;font:inherit;color:inherit} [hidden]{display:none!important}
+section{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 2px;font-size:12px}
+select,button{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:7px;padding:4px 8px;cursor:pointer}
+button[aria-pressed=true]{background:#b91c1c;color:white;border-color:transparent} label{display:flex;align-items:center;gap:3px}output{opacity:.8;overflow-wrap:anywhere}
+</style></head><body>
+<section hidden>
+<button id="voice" type="button" aria-pressed="false">开启语音</button>
+<select id="mode" aria-label="行为状态"><option value="normal">普通对话</option><option value="discussion">多人讨论</option></select>
+<select id="tts" aria-label="语音合成"><option value="piper">Piper</option><option value="tensa">Tensa 固定音色</option></select>
+<label><input id="aec" type="checkbox">外放打断</label>
+<label hidden id="shareLabel"><input id="share" type="checkbox">回答时共享最近讨论</label>
+<output aria-live="polite">模型和思考强度使用下方主对话设置</output>
+</section>
+<script>
+(() => {
+  const panel = pluginRoot.querySelector('section');
+  const status = pluginRoot.querySelector('output');
+  const el = id => pluginRoot.getElementById(id);
+  const button = el('voice');
+  let active = null;
+  let disposed = false;
+  let serial = Promise.resolve();
+  function call(method, data) {
+    return bridge.call(method, JSON.stringify(data)).then(raw => raw ? JSON.parse(raw) : {});
+  }
+  function controls(on) {
+    button.textContent = on ? '停止语音' : '开启语音';
+    button.setAttribute('aria-pressed', String(on));
+    for (const input of panel.querySelectorAll('input,select')) input.disabled = on;
+  }
+  function stop(reason='语音已关闭') {
+    const previous = active;
+    active = null;
+    controls(false);
+    status.textContent = reason;
+    if (previous) {
+      clearTimeout(previous.timer);
+
+      call('sidecar.stop',{owner:previous.owner}).catch(()=>{});
+    }
+  }
+  function context(ctx) {
+    panel.hidden = ctx?.session?.id !== 'central-hub';
+    if (panel.hidden && active) stop();
+  }
+  context(hostContext);
+  const unsubscribe=onHostContextChange(context);
+  el('mode').onchange=()=>{el('shareLabel').hidden=el('mode').value!=='discussion';};
+  function fail(state,error) {
+    if (state===active) stop('语音失败：'+String(error));
+  }
+  function forward(raw,done) {
+    const state=active;
+    if (!state || !state.accepted || state.turn==null || panel.hidden) return;
+    const event=JSON.parse(raw);
+    if(event.session_id!=='central-hub')return;
+    const turn=state.turn;
+    if (!done && !event.content) return;
+    state.buffer = (state.buffer || '') + (event.content || '');
+    // Batch short deltas instead of routing one IPC call per token.
+    if (!done && state.buffer.length < 80 && !/[，。；！？、.!?\n]/.test(state.buffer)) return;
+    const batch = state.buffer;
+    state.buffer = '';
+    if (done) {
+      state.turn = null;
+      state.accepted = false;
+      status.textContent = event.status === 'error' ? '中枢回复失败，请查看会话' : '聆听中';
+    }
+    serial = serial.then(async () => {
+      if (active !== state) return;
+      if (batch) await call('sidecar.reply', {owner:state.owner, turn, text:batch});
+      if (done && active === state) await call('sidecar.reply', {owner:state.owner, turn, text:''});
+    }).catch(error => fail(state,error));
+  }
+  const offInput=bridge.on("session.central.accepted",raw=>{
+    const event=JSON.parse(raw);
+    if(active && active.turn!=null && event.session_id==="central-hub" && event.content===active.sent){
+      active.accepted=true;active.sent=null;
+    }
+  });
+  const offText=bridge.on('session.stream.text',raw=>forward(raw,false));
+  const offDone=bridge.on('session.turn.completed',raw=>forward(raw,true));
+  async function poll(state) {
+    try {
+      const event=await call('sidecar.poll',{owner:state.owner});
+      if(active!==state || disposed || panel.hidden)return;
+      if(event.kind==='error')return stop(event.text);
+      if(event.kind==="idle"){el("mode").value="normal";el("share").checked=false;el("mode").onchange();return stop(event.text);}
+      if(event.kind==='ready')status.textContent='聆听中 · 转写将提交中枢主会话';
+      if(event.kind==='notice')status.textContent=event.text;
+      if(event.kind==='input') {
+        if (state.turn != null) {
+          // New speech interrupted playback. Ignore the old stream until the host
+          // acknowledges the newly queued input; never cancel the background work.
+          state.buffer = '';
+        }
+        state.turn=event.turn;state.accepted=false;state.sent=event.text.trim();
+        status.textContent='已转写 · 等待中枢回答';
+        await call('session.input.sendText',{text:event.text});
+      }
+      if(active===state) state.timer=setTimeout(()=>poll(state),40);
+    } catch(error){fail(state,error);}
+  }
+  button.onclick=async()=>{
+    if(active)return stop();
+    if(disposed||panel.hidden)return;
+    const state={owner:crypto.randomUUID(),turn:null};
+    active=state;
+    controls(true);
+    status.textContent='正在启动本地语音…';
+    try {
+      const discussion=el('mode').value==='discussion';
+      await call('sidecar.start',{owner:state.owner,tts:el('tts').value,aec:el('aec').checked,discussion,share:discussion&&el('share').checked});
+      if(active!==state){await call('sidecar.stop',{owner:state.owner});return;}
+      poll(state);
+    } catch(error){fail(state,error);}
+  };
+  registerCleanup(()=>{disposed=true;stop();offInput();offText();offDone();unsubscribe();});
+})();
+</script></body></html>

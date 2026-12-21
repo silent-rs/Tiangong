@@ -1,0 +1,17 @@
+[package]
+name = "tiangong-plugin-local-bot-sidecar"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "tiangong-local-bot-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+tiangong-plugin-sidecar = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "process", "io-util", "time"] }

@@ -304,6 +304,17 @@ const SUBAGENT: PluginConfig = PluginConfig {
     protocol_manifest: Some("plugins/tiangong-plugin-subagent/protocol/Cargo.toml"),
 };
 
+const LOCAL_BOT: PluginConfig = PluginConfig {
+    id: "local-bot",
+    name: "天工·中枢",
+    description: "中枢主会话、本地实时语音与多人讨论",
+    protocol_crate: None,
+    sidecar_crate: Some("tiangong-plugin-local-bot-sidecar"),
+    sidecar_artifact: Some("tiangong-local-bot-sidecar"),
+    plugin_root: "plugins/tiangong-plugin-local-bot",
+    plugin_manifest: "plugins/tiangong-plugin-local-bot/plugin.json",
+    protocol_manifest: None,
+};
 const BOT: PluginConfig = PluginConfig {
     id: "bot",
     name: "Bot",
@@ -337,6 +348,7 @@ fn plugin_ui_entries(config: &PluginConfig) -> &'static [&'static str] {
         "index" => &["app/index.html"],
         // OpenAI 生图设置页（settings.plugin-page，自包含单文件）。
         "generate-image-openai" => &["app/settings.html"],
+        "local-bot" => &["app/console.html"],
         "bot" => &["app/im-message.html", "app/settings.html"],
         "volcengine" => &[
             "app/settings.html",
@@ -495,6 +507,7 @@ fn plugin_config(id: &str) -> io::Result<&'static PluginConfig> {
         "terminal" => Ok(&TERMINAL),
         "workspace-files" => Ok(&WORKSPACE_FILES),
         "subagent" => Ok(&SUBAGENT),
+        "local-bot" => Ok(&LOCAL_BOT),
         "bot" => Ok(&BOT),
         other => Err(invalid_input(format!("暂不支持插件: {other}"))),
     }

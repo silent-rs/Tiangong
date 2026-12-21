@@ -11026,6 +11026,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiangong-plugin-local-bot-sidecar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tiangong-plugin-sidecar",
+ "tokio",
+]
+
+[[package]]
 name = "tiangong-plugin-mcp-protocol"
 version = "0.4.0"
 dependencies = [

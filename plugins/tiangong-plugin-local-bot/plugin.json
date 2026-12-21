@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "id": "local-bot",
+  "name": "天工·中枢",
+  "version": "0.1.0",
+  "entrypoints": ["desktop"],
+  "sidecar": {
+    "binary": "tiangong-local-bot-sidecar",
+    "transport_protocol": "0.1.0",
+    "business_protocol": 1,
+    "startup_timeout_ms": 15000,
+    "request_timeout_ms": 30000
+  },
+  "permissions": ["bridge.call", "session.write", "sidecar.invoke"],
+  "capabilities": {"events": ["session.central.accepted", "session.stream.text", "session.turn.completed"]},
+  "ui": {"sandbox": "shadow", "contributions": [
+    {"slot":"session.before-input", "id":"local-bot-console", "title":"天工·中枢", "description":"中枢主会话的语音与讨论控制", "entry":"app/console.html", "context":["session"]}
+  ]}
+}
