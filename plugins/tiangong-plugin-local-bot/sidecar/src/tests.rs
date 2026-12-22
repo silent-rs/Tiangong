@@ -71,7 +71,14 @@ async fn protocol_and_lease() {
     let stale = bot.handle("poll", owner.clone()).await.unwrap();
     assert!(stale["rows"].is_null());
     assert_eq!(stale["audio"]["mic_online"], false);
-    // 无麦克风时文字回答仍能进入播报队列。
+    // 输出离线不能占住半双工轮次；恢复后无麦克风时文字仍能进入播报队列。
+    assert!(bot.handle("begin_reply", owner.clone()).await.unwrap()["turn"].is_null());
+    assert!(!ctrl.player.lock().unwrap().busy());
+    bot.handle("controls", json!({"owner":"demo","retry_output":true}))
+        .await
+        .unwrap();
+    assert!(ctrl.retry_output.swap(false, Ordering::AcqRel));
+    ctrl.speaker_online.store(true, Ordering::Release);
     let reply = bot.handle("begin_reply", owner.clone()).await.unwrap();
     bot.handle(
         "reply",
@@ -79,8 +86,19 @@ async fn protocol_and_lease() {
     )
     .await
     .unwrap();
-    assert_eq!(_rx.try_recv().unwrap().text, "文字回复");
     let turn = reply["turn"].as_u64().unwrap();
+    let next = json!({"owner":"demo", "turn":turn,"text":"第二段"});
+    assert_eq!(
+        bot.handle("reply", next.clone()).await.unwrap()["retry"],
+        true
+    );
+    assert_eq!(_rx.try_recv().unwrap().text, "文字回复");
+    bot.handle("reply", next).await.unwrap();
+    assert_eq!(_rx.try_recv().unwrap().text, "第二段");
+    let stale = json!({"owner":"demo", "turn":turn - 1,"cancel":true,"text":"旧片段"});
+    bot.handle("begin_reply", stale.clone()).await.unwrap();
+    assert_eq!(bot.handle("reply", stale).await.unwrap()["stale"], true);
+    assert!(_rx.try_recv().is_err());
     assert!(ctrl.enqueue(turn, &[0.1; 480]));
     bot.handle(
         "controls",
@@ -406,5 +424,50 @@ fn native_live_preview_mute_and_discussion() -> Result<()> {
         }
         assert_eq!(finals, usize::from(!muted));
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local Piper model"]
+fn native_stream_before_end() -> Result<()> {
+    let voice = tts::Voice::new(&root(), false)?;
+    let (ctrl, _notices) = control();
+    let turn = ctrl.player.lock().unwrap().begin();
+    let (tx, rx) = mpsc::sync_channel(4);
+    let worker = ctrl.clone();
+    let handle = thread::spawn(move || synth(worker, voice, rx));
+    let start = Instant::now();
+    tx.send(Reply {
+        turn,
+        text: "你好，欢迎回来。".into(),
+    })
+    .unwrap();
+    let first = loop {
+        let p = ctrl.player.lock().unwrap();
+        if p.pcm.iter().any(|sample| sample.abs() > 0.01) {
+            assert!(p.pending, "结束标记前应仍可接收后续正文");
+            break p.pcm.len();
+        }
+        drop(p);
+        assert!(start.elapsed() < Duration::from_secs(10), "首段未产生音频");
+        thread::sleep(Duration::from_millis(10));
+    };
+    println!("Piper before EOF: {first} samples in {:?}", start.elapsed());
+    tx.send(Reply {
+        turn,
+        text: "这是第二段回答。".into(),
+    })
+    .unwrap();
+    tx.send(Reply {
+        turn,
+        text: String::new(),
+    })
+    .unwrap();
+    drop(tx);
+    handle.join().unwrap();
+    let p = ctrl.player.lock().unwrap();
+    assert!(p.pcm.len() > first);
+    assert!(!p.pending);
+    assert_eq!(p.recent, "你好，欢迎回来。这是第二段回答。");
     Ok(())
 }

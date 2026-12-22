@@ -1,6 +1,6 @@
 # 天工·中枢：一个 Local Bot，一条主对话，多种临时状态
 
-产品方向与实现边界：[Local Bot 插件](../../plugins/tiangong-plugin-local-bot/README.md) 通过繁星注入侧栏及工作区。主 Core 由插件自行管理，不属于 CoreManager 的普通会话注册表。插件 Sidecar 已装配私有 BotRuntime，文字和语音共享 Bot 的模型选择与私有持久化会话，内置 Core 通过 `model_provider` 使用天工已配置的模型，宿主仅做权限校验、路由和单次厂商 Provider 调用；真实 Worker 端口、会议主持与行为共创仍需接入。本文其余部分为目标设计，旧方案中的宿主模式与专用事件不再适用。
+产品方向与实现边界：[Local Bot 插件](../../plugins/tiangong-plugin-local-bot/README.md) 通过繁星注入侧栏及工作区。主 Core 由插件自行管理，不属于 CoreManager 的普通会话注册表。插件 Sidecar 已装配私有 BotRuntime，文字和语音共享 Bot 的模型选择与私有持久化会话，内置 Core 通过 `model_provider` 使用天工已配置的模型；通过 `tool_provider` 使用宿主逐次授权的只读项目、会话上下文和可用的时间工具。主对话不借用普通会话 Core，也不从插件进程遍历天工存储根；真实 Worker 端口、会议主持与行为共创仍需接入。本文其余部分为目标设计，旧方案中的宿主模式与专用事件不再适用。
 
 ## 显示名称
 

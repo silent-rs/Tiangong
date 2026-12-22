@@ -16,7 +16,53 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MIX_RATE: u32 = 48_000;
 pub type Block = [f32; 480];
+
+// 设备时钟与 48 kHz 管线之间的整数相位。跨回调保留余数，回调内不分配、不等待。
+struct DeviceClock {
+    rate: u32,
+    phase: u32,
+    prev: f32,
+    next: f32,
+}
+impl DeviceClock {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            phase: 0,
+            prev: 0.,
+            next: 0.,
+        }
+    }
+    // 话筒和实际送到外放的参考信号都转成每 10 ms 恰好 480 个采样。
+    fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
+        if self.rate == MIX_RATE {
+            emit(sample);
+            return;
+        }
+        self.phase += MIX_RATE;
+        while self.phase >= self.rate {
+            self.phase -= self.rate;
+            let weight = self.phase as f32 / MIX_RATE as f32;
+            emit(sample + (self.prev - sample) * weight);
+        }
+        self.prev = sample;
+    }
+    // 每个设备帧只输出一个单声道采样，按比例消费内部 PCM，再复制到各声道。
+    fn pull(&mut self, mut read: impl FnMut() -> f32) -> f32 {
+        if self.rate == MIX_RATE {
+            return read();
+        }
+        self.phase += MIX_RATE;
+        while self.phase >= self.rate {
+            self.phase -= self.rate;
+            self.prev = self.next;
+            self.next = read();
+        }
+        self.prev + (self.next - self.prev) * (self.phase as f32 / self.rate as f32)
+    }
+}
 struct Packet {
     pcm: Block,
     delay: i32,
@@ -26,6 +72,7 @@ struct Framer {
     filled: usize,
     tx: SyncSender<Packet>,
     failed: Arc<AtomicBool>,
+    output_tick: Arc<AtomicBool>,
     ctrl: Arc<Control>,
 }
 impl Framer {
@@ -57,6 +104,7 @@ where
 {
     let channels = cfg.channels as usize;
     let failed = frames.failed.clone();
+    let mut clock = DeviceClock::new(cfg.sample_rate.0);
     Ok(device.build_input_stream(
         cfg,
         move |samples: &[T], info| {
@@ -73,7 +121,7 @@ where
                 } else {
                     f32::from_sample(frame[0])
                 };
-                frames.push(v, delay);
+                clock.push(v, |sample| frames.push(sample, delay));
             }
         },
         move |_| failed.store(true, Ordering::Release),
@@ -86,10 +134,14 @@ fn playback<T: SizedSample + FromSample<f32>>(
     mut frames: Framer,
 ) -> Result<Stream> {
     let channels = cfg.channels as usize;
-    let ctrl = frames.ctrl.clone();
+    let failed = frames.failed.clone();
+    let mut playback = DeviceClock::new(cfg.sample_rate.0);
+    let mut reference = DeviceClock::new(cfg.sample_rate.0);
+    let mut turn = 0;
     Ok(device.build_output_stream(
         cfg,
         move |samples: &mut [T], info| {
+            frames.output_tick.store(true, Ordering::Release);
             let ts = info.timestamp();
             let delay = ts
                 .playback
@@ -99,14 +151,22 @@ fn playback<T: SizedSample + FromSample<f32>>(
                 .min(500) as i32;
             let player = frames.ctrl.player.clone();
             let mut q = player.try_lock().ok();
+            if let Some(p) = q.as_ref()
+                && p.turn != turn
+            {
+                // 打断、静音或新轮次不能带出上一轮的插值样本。
+                turn = p.turn;
+                playback.prev = 0.;
+                playback.next = 0.;
+            }
             let mut played = false;
             let mut peak = 0f32;
             for frame in samples.chunks_exact_mut(channels) {
-                let v = q.as_mut().and_then(|p| p.next()).unwrap_or_default();
+                let v = playback.pull(|| q.as_mut().and_then(|p| p.next()).unwrap_or_default());
                 played |= v != 0.;
                 peak = peak.max(v.abs());
                 frame.fill(T::from_sample(v));
-                frames.push(v, delay);
+                reference.push(v, |sample| frames.push(sample, delay));
             }
             frames
                 .ctrl
@@ -116,29 +176,51 @@ fn playback<T: SizedSample + FromSample<f32>>(
                 p.tail = Instant::now() + Duration::from_millis(delay as u64 + 600)
             }
         },
-        move |_| ctrl.fail("扬声器设备断开"),
+        move |_| failed.store(true, Ordering::Release),
         None,
     )?)
 }
-fn stream(device: Device, input: bool, frames: Framer) -> Result<Stream> {
-    let ranges: Vec<_> = if input {
-        device.supported_input_configs()?.collect()
-    } else {
-        device.supported_output_configs()?.collect()
-    };
-    let cfg = ranges
-        .into_iter()
-        .filter(|c| {
-            c.min_sample_rate().0 <= 48000
-                && c.max_sample_rate().0 >= 48000
-                && matches!(
-                    c.sample_format(),
-                    SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
-                )
+fn usable(c: &cpal::SupportedStreamConfig) -> bool {
+    c.channels() > 0
+        && (8000..=384000).contains(&c.sample_rate().0)
+        && matches!(
+            c.sample_format(),
+            SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16 | SampleFormat::I32
+        )
+}
+fn fallback_config(
+    ranges: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
+) -> Option<cpal::SupportedStreamConfig> {
+    ranges
+        .filter_map(|range| {
+            let lo = range.min_sample_rate().0;
+            let hi = range.max_sample_rate().0;
+            (lo <= hi).then(|| range.with_sample_rate(cpal::SampleRate(MIX_RATE.clamp(lo, hi))))
         })
-        .min_by_key(|c| (c.channels(), c.sample_format() != SampleFormat::F32))
-        .context("设备不支持 48kHz 音频，请调整系统音频设置")?
-        .with_sample_rate(cpal::SampleRate(48000));
+        .filter(usable)
+        .min_by_key(|c| {
+            (
+                c.sample_rate().0.abs_diff(MIX_RATE),
+                c.channels(),
+                c.sample_format() != SampleFormat::F32,
+            )
+        })
+}
+fn stream(device: Device, input: bool, frames: Framer) -> Result<Stream> {
+    // 跟随系统当前格式，避免为了 AEC 强制修改设备采样率。只有默认格式不可用才枚举。
+    let default = if input {
+        device.default_input_config()
+    } else {
+        device.default_output_config()
+    };
+    let cfg =
+        match default.ok().filter(usable) {
+            Some(cfg) => cfg,
+            None if input => fallback_config(device.supported_input_configs()?)
+                .context("没有可用的麦克风格式")?,
+            None => fallback_config(device.supported_output_configs()?)
+                .context("没有可用的扬声器格式")?,
+        };
     let config = cfg.config();
     match (input, cfg.sample_format()) {
         (true, SampleFormat::F32) => capture::<f32>(&device, &config, frames),
@@ -147,6 +229,8 @@ fn stream(device: Device, input: bool, frames: Framer) -> Result<Stream> {
         (false, SampleFormat::F32) => playback::<f32>(&device, &config, frames),
         (false, SampleFormat::I16) => playback::<i16>(&device, &config, frames),
         (false, SampleFormat::U16) => playback::<u16>(&device, &config, frames),
+        (true, SampleFormat::I32) => capture::<i32>(&device, &config, frames),
+        (false, SampleFormat::I32) => playback::<i32>(&device, &config, frames),
         _ => bail!("音频格式不支持"),
     }
 }
@@ -245,38 +329,96 @@ impl Framer {
             filled: 0,
             ctrl: ctrl.clone(),
             failed: Arc::new(AtomicBool::new(false)),
+            output_tick: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
-pub fn run(ctrl: Arc<Control>, output: SyncSender<InputFrame>) -> Result<()> {
+// 输出流单独持有。失败时保留采集和模型回答，显式重试才重新连接默认设备，避免意外外放。
+fn monitor_output<S>(
+    ctrl: &Arc<Control>,
+    far: SyncSender<Packet>,
+    mut open: impl FnMut(Framer) -> Result<S>,
+) {
+    let mut ready = false;
+    while ctrl.running() {
+        let frames = Framer::new(ctrl, far.clone());
+        let failed = frames.failed.clone();
+        let tick = frames.output_tick.clone();
+        if let Ok(_stream) = open(frames) {
+            let mut last = Instant::now();
+            while ctrl.running() && !failed.load(Ordering::Acquire) {
+                if tick.swap(false, Ordering::AcqRel) {
+                    last = Instant::now();
+                    if !ctrl.speaker_online.swap(true, Ordering::AcqRel) {
+                        if !ready {
+                            ctrl.emit(serde_json::json!({"kind":"ready"}));
+                            ready = true;
+                        } else {
+                            ctrl.notice("扬声器已恢复，下一轮回复可播报");
+                        }
+                    }
+                } else if last.elapsed() >= Duration::from_secs(2) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        if !ctrl.running() {
+            return;
+        }
+        ctrl.speaker_online.store(false, Ordering::Release);
+        ctrl.player.lock().unwrap().cancel();
+        ctrl.output_level.store(0, Ordering::Release);
+        ctrl.aec.store(false, Ordering::Release);
+        if !ready {
+            ctrl.emit(serde_json::json!({"kind":"ready"}));
+            ready = true;
+        }
+        ctrl.notice("扬声器不可用，已保留转写和文字回复。检查系统输出后点击扬声器重试");
+        while ctrl.running() && !ctrl.retry_output.swap(false, Ordering::AcqRel) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+pub fn run(ctrl: Arc<Control>, output: SyncSender<InputFrame>, has_voice: bool) {
     let host = cpal::default_host();
     let (far, reference) = mpsc::sync_channel(60);
-    // 播报流归通话持有，而不是归某次麦克风连接持有。
-    let speaker = stream(
-        host.default_output_device().context("没有扬声器")?,
-        false,
-        Framer::new(&ctrl, far),
-    )?;
-    speaker.play()?;
-    ctrl.emit(serde_json::json!({"kind":"ready"}));
-    monitor_input(
-        &ctrl,
-        &reference,
-        &output,
-        |name, frames| {
-            let device = selected_input(&host, name)?;
-            let label = device.name().ok();
-            let input = stream(device, true, frames)?;
-            input.play()?;
-            Ok((input, label))
-        },
-        || {
-            host.default_input_device()
-                .and_then(|device| device.name().ok())
-        },
-    );
-    Ok(())
+    std::thread::scope(|scope| {
+        if has_voice {
+            let speaker = ctrl.clone();
+            scope.spawn(move || {
+                monitor_output(&speaker, far, |frames| {
+                    let device = cpal::default_host()
+                        .default_output_device()
+                        .context("没有扬声器")?;
+                    let stream = stream(device, false, frames)?;
+                    stream.play()?;
+                    Ok(stream)
+                })
+            });
+        } else {
+            ctrl.aec.store(false, Ordering::Release);
+            ctrl.emit(serde_json::json!({"kind":"ready"}));
+        }
+        monitor_input(
+            &ctrl,
+            &reference,
+            &output,
+            |name, frames| {
+                let device = selected_input(&host, name)?;
+                let label = device.name().ok();
+                let input = stream(device, true, frames)?;
+                input.play()?;
+                Ok((input, label))
+            },
+            || {
+                host.default_input_device()
+                    .and_then(|device| device.name().ok())
+            },
+        );
+    });
 }
 
 // 采集失败只销毁该代输入流。等待期间继续排空扬声器参考帧，避免恢复时混用旧音频。
@@ -431,6 +573,121 @@ fn capture_session(
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    #[ignore = "requires a default audio output device; plays silence only"]
+    fn native_output_silence() -> Result<()> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .context("测试环境没有默认输出设备")?;
+        if let Ok(config) = device.default_output_config() {
+            println!(
+                "default output: {} Hz, {} channels, {}",
+                config.sample_rate().0,
+                config.channels(),
+                config.sample_format()
+            );
+        }
+        let (events, _ui) = tokio::sync::mpsc::channel(16);
+        let ctrl = Arc::new(Control::new(events, false));
+        let (far, reference) = mpsc::sync_channel(60);
+        let speaker = stream(device, false, Framer::new(&ctrl, far))?;
+        speaker.play()?;
+        for _ in 0..10 {
+            let block = reference.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(block.pcm, [0.; 480]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn device_rates_preserve_duration_and_reference_clock() {
+        for rate in [
+            8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000,
+        ] {
+            let range = cpal::SupportedStreamConfigRange::new(
+                2,
+                cpal::SampleRate(rate),
+                cpal::SampleRate(rate),
+                cpal::SupportedBufferSize::Unknown,
+                SampleFormat::F32,
+            );
+            assert_eq!(
+                fallback_config([range].into_iter())
+                    .unwrap()
+                    .sample_rate()
+                    .0,
+                rate
+            );
+            let mut output = DeviceClock::new(rate);
+            let mut reference = DeviceClock::new(rate);
+            let mut consumed = 0;
+            let mut samples = Vec::new();
+            for _ in 0..rate {
+                let value = output.pull(|| {
+                    let v =
+                        (std::f32::consts::TAU * 440. * consumed as f32 / MIX_RATE as f32).sin();
+                    consumed += 1;
+                    v
+                });
+                reference.push(value, |sample| samples.push(sample));
+            }
+            assert_eq!(consumed, MIX_RATE);
+            assert_eq!(samples.len(), 48_000);
+            let crossings = samples
+                .windows(2)
+                .filter(|s| s[0] <= 0. && s[1] > 0.)
+                .count();
+            assert!(crossings.abs_diff(440) <= 1, "{rate} Hz: {crossings}");
+            assert!(samples.iter().all(|v| v.abs() <= 1.));
+        }
+    }
+
+    #[test]
+    fn output_failure_keeps_call_and_retry_does_not_replay_old_pcm() {
+        let (events, mut ui) = tokio::sync::mpsc::channel(16);
+        let ctrl = Arc::new(Control::new(events, true));
+        let (far, _reference) = mpsc::sync_channel(60);
+        let (opened, attempts) = mpsc::channel();
+        let worker = ctrl.clone();
+        let handle = thread::spawn(move || {
+            let mut first = true;
+            monitor_output(&worker, far, |frames| {
+                if std::mem::take(&mut first) {
+                    bail!("模拟无输出设备");
+                }
+                frames.output_tick.store(true, Ordering::Release);
+                opened.send(frames.failed.clone()).unwrap();
+                Ok(frames)
+            });
+        });
+        let mut wait = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(event) = ui.try_recv() {
+                    return event;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(wait()["kind"], "ready");
+        assert_eq!(wait()["kind"], "notice");
+        assert!(ctrl.running() && !ctrl.can_play() && !ctrl.aec.load(Ordering::Acquire));
+        ctrl.retry_output.store(true, Ordering::Release);
+        let failed = attempts.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(wait()["kind"], "notice");
+        assert!(ctrl.can_play());
+        let turn = ctrl.player.lock().unwrap().begin();
+        assert!(ctrl.enqueue(turn, &[0.5; 480]));
+        failed.store(true, Ordering::Release);
+        assert_eq!(wait()["kind"], "notice");
+        assert!(ctrl.running() && !ctrl.can_play());
+        assert!(!ctrl.player.lock().unwrap().busy());
+        assert!(!ctrl.enqueue(turn, &[0.5]));
+        ctrl.stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
 
     #[test]
     fn missing_input_then_switch_disconnect_and_recover_without_stopping_playback() {

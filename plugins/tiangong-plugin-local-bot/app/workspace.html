@@ -6,10 +6,33 @@
 <section id="workspace" aria-label="Local Bot">
   <div id="messages">
     <div id="capsules" class="caps" role="group" aria-label="对话和语音控制"></div>
+    <section id="calls" aria-label="语音通话" hidden>
+      <div class="identity">
+        <h2 id="call-name"></h2>
+        <div class="duration"><span id="call-mode"></span><time id="elapsed" aria-label="通话时长">00:00</time></div>
+      </div>
+      <div id="orb" aria-hidden="true">
+        <div class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      </div>
+      <output id="call-state"></output>
+      <div class="keypad" role="group" aria-label="通话控制">
+        <button id="mic" aria-label="麦克风静音" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/><path class="slash" d="M3 3l18 18"/></svg>
+          <span>静音</span>
+        </button>
+        <button id="hangup" aria-label="挂断">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M1 13C1 6 23 6 23 13v2a1.5 1.5 0 0 1-1.8 1.5l-4-.9A1.5 1.5 0 0 1 16 14v-2a14 14 0 0 0-8 0v2a1.5 1.5 0 0 1-1.2 1.6l-4 .9A1.5 1.5 0 0 1 1 15Z"/></svg>
+          <span>挂断</span>
+        </button>
+        <button id="speaker" aria-label="扬声器静音" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3Z"/><path class="sound" d="M16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"/><path class="slash" d="M16 10l5 5m0-5-5 5"/></svg>
+          <span>扬声器</span>
+        </button>
+      </div>
+    </section>
     <article id="empty"><div><svg width="48" height="48" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3H9M9 12v2m6-2v2M2 12v3m20-3v3"/></svg><h2 id="title">天工·中枢</h2><p>文字与语音共用独立对话，不影响普通会话。</p></div></article>
     <div id="history" role="log" aria-label="本次对话" hidden></div>
   </div>
-  <section id="calls"></section>
   <div id="composer">
     <div id="input"></div>
   </div>

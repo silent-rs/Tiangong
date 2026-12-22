@@ -10,19 +10,16 @@
       <span class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
       <span id="phase"></span><span id="partial" hidden></span>
     </button>
-    <button id="tasks" aria-expanded="false" aria-label="后台任务 · 未连接" title="后台任务 · 未连接"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="16" rx="3"/><path d="M9 5V3h6v2M8 11l1.5 1.5L12 10m2 2h2m-8 4h8"/></svg></button>
+    <button id="tasks" aria-expanded="false" aria-label="项目资料与后台任务" title="项目资料与后台任务"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="16" rx="3"/><path d="M9 5V3h6v2M8 11l1.5 1.5L12 10m2 2h2m-8 4h8"/></svg></button>
     <button id="settings" aria-label="语音设置" title="语音设置" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg></button>
     <div class="pop" id="details" hidden></div>
     <div class="pop" id="notice" role="status" hidden><span></span><button id="dismiss" aria-label="关闭提示">×</button></div>`;
   const at = selector => caps.querySelector(selector);
   const details = at('#details'), notice = at('#notice');
-  const bar = document.createElement('div');
-  bar.className = 'bar';
-  bar.innerHTML = `<time hidden></time><button id="mic" hidden></button><button id="speaker" hidden></button><output></output>`;
-  panel.append(bar);
-  const history = find('#history');
-  history.hidden = true;
-  const status = find('output');
+  const history = find('#history'), empty = find('#empty');
+  const elapsed = find('#elapsed'), status = find('#call-state');
+  const mic = find('#mic'), speaker = find('#speaker');
+  const meter = at('.meter').querySelectorAll('i'), wave = find('.wave').querySelectorAll('i');
   let speakerMuted = false;
 
   const names = new Map();
@@ -57,7 +54,7 @@
     for (const [id, expiry] of seen) if (now >= expiry) seen.delete(id);
     if (seen.has(key)) return;
     seen.set(key, now + (key === 'overlap' ? 30000 : 3000));
-    queue.push({text, priority});
+    queue.push({text, priority, key});
     queue.sort((a,b) => a.priority - b.priority);
     if (queue.length > 5) queue.pop();
     if (current && priority < current.priority) dismiss(); else present();
@@ -84,13 +81,14 @@
   }
   // 预览只属于当前话筒，不拿上一句的声纹标签给未定稿内容署名。
   function renderCaption(state) {
+    renderCall(state);
     const rows = state.rows || [];
     const draft = state.draft || '';
     const final = !draft && Date.now() < state.showUntil && rows.length;
     const [id, text] = final ? rows[rows.length - 1] : ['', draft];
     const who = draft ? (discussion ? '待区分' : '我') : final ? caption(id) : '';
     const label = who || (micMuted ? '麦克风静音' : state.playing ? '天工播报中'
-      : state.micOnline === false ? (state.listenOnly ? '等待麦克风' : '文字输入 · 语音回复')
+      : state.micOnline === false ? (state.listenOnly ? '等待麦克风' : speakerMuted || state.speakerOnline === false ? '文字输入' : '文字输入 · 语音回复')
       : !state.started || state.micOnline === null ? '连接中' : state.phase === 2 ? '正在识别' : state.phase === 1 ? '检测到发言'
       : discussion ? `聆听 · ${names.size} 人` : '聆听中');
     if (phase.textContent !== label) phase.textContent = label;
@@ -122,7 +120,6 @@
         const label = discussion ? '多人讨论' : '普通对话';
         at('#mode span').textContent = label;
         at('.dot').style.background = discussion ? '#3b82f6' : '#22c55e';
-        status.textContent = discussion ? '本地识别不同发言人，开启前请告知参与者' : '';
         toggle(''); pop(`已切换至${label}`);
       });
     } else if (open === 'settings') {
@@ -143,7 +140,15 @@
       renderCaption(active);
       updatePeople();
     } else if (open === 'tasks') {
-      details.innerHTML = '<h3>后台工作</h3><p>当前宿主未提供 Bot 工作状态，无法查询任务和审批。未连接不代表没有任务。</p>';
+      details.innerHTML = `<h3>项目资料</h3>
+        <p>只插入文字草稿。检查后发送，资料才会进入 Bot 历史并交给所选模型。</p>
+        <button class="choice" id="pick-project">选择项目目录<small>只取根目录和 docs 下的 TODO、PROGRESS、PLAN、README 等进度文档</small></button>
+        <button class="choice" id="pick-files">选择文件<small>手选存档、日志或说明，最多 10 个文本文件，合计 64 KB</small></button>
+        <p>可直接提问「上次的项目进展如何？」。支持的宿主会逐次请求授权，查询项目或历史会话。后台派工尚未接入。</p>`;
+      at('#pick-project').disabled = !input?.pickProject || !('webkitdirectory' in document.createElement('input'));
+      at('#pick-files').disabled = !input?.pickFiles;
+      at('#pick-project').onclick = () => { toggle(''); input.pickProject(); };
+      at('#pick-files').onclick = () => { toggle(''); input.pickFiles(); };
     }
   }
   function bindDevices(state) {
@@ -224,14 +229,16 @@
     const who = document.createElement('b'); who.textContent = id === 'user' ? '我' : id === 'bot' ? find('#title').textContent : caption(id);
     if (id === 'user') row.dataset.user = '';
     if (names.has(id)) { who.dataset.person = id; who.style.setProperty('--speaker', ['#0284c7','#9363db','#d97706','#0d9488'][(Number(id.slice(1))-1)%4]); }
-    const time = document.createElement('time'); time.textContent = new Date().toLocaleTimeString();
+    const time = document.createElement('time');
+    time.textContent = new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
     row.append(who,time);
     if (addressed && discussion) { const tag = document.createElement('em'); tag.textContent = '@天工'; row.append(tag); }
     if (id === '重叠') { text = overlapNote; pop(text,1,'overlap'); }
     row.append(document.createElement('br'),document.createTextNode(text));
     const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
-    find('#empty').hidden = true;
-    history.hidden = false; history.append(row);
+    empty.hidden = true;
+    history.hidden = false;
+    history.append(row);
     if (history.childElementCount > 150) history.firstElementChild.remove();
     if (follow) history.scrollTop = history.scrollHeight;
     return row;
@@ -239,14 +246,44 @@
 
   const call = async (method,data) => JSON.parse(await bridge.call(method,JSON.stringify(data)) || '{}');
   const live = state => active === state && !disposed && !panel.hidden && marker.isConnected;
+  // 卡片显隐会让消息重新折行。阅读旧消息时保留首条可见消息的位置。
+  function showCall() {
+    const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
+    const offset = row => row.getBoundingClientRect().top - history.getBoundingClientRect().top;
+    const anchor = !follow && Array.from(history.children).find(row => offset(row) + row.offsetHeight > 0);
+    const before = anchor && offset(anchor);
+    panel.hidden = signal.hidden = !active;
+    empty.hidden = !!active || !!history.childElementCount;
+    if (follow) history.scrollTop = history.scrollHeight;
+    else if (anchor) history.scrollTop += offset(anchor) - before;
+  }
   function controls() {
-    bar.hidden = !active;
-    at('#signal').hidden = bar.querySelector('time').hidden = find('#mic').hidden = find('#speaker').hidden = !active;
-    for (const [id, muted, label] of [['#mic',micMuted,'麦克风'],['#speaker',speakerMuted,'扬声器']]) {
-      const offline = id === '#mic' && active?.micOnline === false;
-      find(id).textContent = label + (muted ? ' · 静音' : offline ? ' · 未连接' : ' · 开');
-      find(id).setAttribute('aria-pressed',String(muted));
-    }
+    const offline = active.micOnline === false;
+    mic.setAttribute('aria-pressed',String(micMuted));
+    mic.querySelector('span').textContent = micMuted ? '取消静音' : offline ? '未连接' : '静音';
+    mic.title = micMuted ? '取消麦克风静音' : '麦克风静音';
+    speaker.hidden = active.listenOnly;
+    const retry = active.speakerOnline === false;
+    speaker.setAttribute('aria-pressed',String(speakerMuted || retry));
+    speaker.setAttribute('aria-label',retry ? '重试扬声器' : '扬声器静音');
+    speaker.querySelector('span').textContent = retry ? '重试播放' : speakerMuted ? '已静音' : '扬声器';
+    speaker.title = retry ? '重新连接系统默认扬声器' : speakerMuted ? '开启扬声器' : '关闭扬声器';
+  }
+  function renderCall(state) {
+    let kind = 'listening', text = discussion ? `聆听中 · ${names.size} 人` : '聆听中';
+    if (!state.started) { kind = 'dialing'; text = '正在连接…'; }
+    else if (state.playing && !speakerMuted) { kind = 'speaking'; text = '正在播报'; }
+    else if (chatJob?.voice === state) { kind = 'thinking'; text = '正在回答…'; }
+    else if (state.micOnline === false) {
+      kind = 'offline';
+      text = state.listenOnly ? '等待麦克风 · 自动重试中' : '麦克风不可用 · 可打字' + (speakerMuted || state.speakerOnline === false ? '' : '听回复');
+    } else if (micMuted) { kind = 'muted'; text = '麦克风已静音'; }
+    else if (state.speakerOnline === false && !state.listenOnly) { kind = 'offline'; text = '扬声器离线 · 文字回复'; }
+    else if (state.micOnline === null) { kind = 'dialing'; text = '正在连接麦克风…'; }
+    else if (state.phase === 2 || state.draft) text = '正在识别';
+    else if (state.phase === 1) text = '检测到发言';
+    if (panel.dataset.state !== kind) panel.dataset.state = kind;
+    if (status.textContent !== text) status.textContent = text;
   }
   function stop(message = '已挂断', error = false) {
     const state = active;
@@ -259,31 +296,57 @@
     micMuted = speakerMuted = false;
     for (const tag of history.querySelectorAll('[data-person]')) delete tag.dataset.person;
     names.clear(); seen.clear(); queue.length = 0; dismiss();
-    controls(); status.textContent = message;
-    if (!panel.hidden) pop(message,error ? 0 : 2);
+    showCall();
+    pop(message,error ? 0 : 2,'call-ended');
   }
   function fail(state) { if (live(state)) stop('通话失败，请检查音频设备、权限和语音模型',true); }
   function change(key, value) {
     const state = active;
     if (!state) return;
     if (key === 'mic_muted') { micMuted = value; state.micRevision++; clearCaption(state); }
-    if (key === 'speaker_muted') speakerMuted = value;
+    if (key === 'speaker_muted') {
+      speakerMuted = value;
+      if (value) state.playback = null; // controls 会清空播放器，恢复时不补播静音期间的文字。
+      state.playing = false;
+      state.lastOutput = undefined;
+    }
+    drawLevels(state.levels.fill(0));
+    renderCaption(state);
     controls();
     call('sidecar.controls',{owner:state.owner,[key]:value}).catch(()=>fail(state));
   }
-  find('#mic').onclick = () => change('mic_muted',!micMuted);
-  find('#speaker').onclick = () => change('speaker_muted',!speakerMuted);
-  function audio(state,frame) {
-    if (!state.started || !frame) return;
-    if (state.echo !== frame.aec) { state.echo = frame.aec; updatePeople(); }
-    const output = frame.output > 0;
-    const level = output ? frame.output : micMuted ? 0 : frame.input;
+  mic.onclick = () => change('mic_muted',!micMuted);
+  speaker.onclick = () => {
+    if (active?.speakerOnline !== false) return change('speaker_muted',!speakerMuted);
+    const state = active;
+    call('sidecar.controls',{owner:state.owner,retry_output:true})
+      .catch(()=>{ if (live(state)) pop('无法重试扬声器，请检查系统输出设备',1); });
+  };
+  find('#hangup').onclick = () => stop();
+  function drawLevels(levels) {
+    meter.forEach((el,i) => { el.style.height = (3 + 13 * levels[i]) + 'px'; });
+    wave.forEach((el,i) => {
+      const distance = Math.abs(i - 4);
+      el.style.transform = `scaleY(${0.14 + (0.86 - distance * 0.13) * levels[4 - distance]})`;
+    });
+  }
+  function audio(state,frame,audible) {
+    if (!state.started) return;
     const seconds = Math.floor((Date.now() - state.started)/1000);
-    bar.querySelector('time').textContent = [Math.floor(seconds/60),seconds%60].map(n => String(n).padStart(2,'0')).join(':');
-    state.levels.push(Math.min(16,3 + Math.sqrt(level || 0))); state.levels.shift();
-    at('.meter').querySelectorAll('i').forEach((el,i) => { el.style.height = state.levels[i] + 'px'; });
-    state.phase = frame.phase;
-    state.playing = output;
+    if (seconds !== state.seconds) {
+      state.seconds = seconds;
+      elapsed.textContent = [Math.floor(seconds/60),seconds%60].map(n => String(n).padStart(2,'0')).join(':');
+    }
+    if (!frame) return;
+    if (state.echo !== frame.aec) { state.echo = frame.aec; updatePeople(); }
+    const output = !speakerMuted && !state.listenOnly && state.speakerOnline !== false && frame.output > 0;
+    const level = output ? frame.output : audible ? frame.input : 0;
+    state.levels.push(Math.min(1,Math.sqrt((level || 0) / 250))); state.levels.shift();
+    drawLevels(state.levels);
+    state.phase = audible ? frame.phase : 0;
+    // 跨过音节间的短暂停顿，避免颜色和读屏状态频繁跳动。
+    if (output) state.lastOutput = Date.now();
+    state.playing = state.lastOutput != null && Date.now() - state.lastOutput < 320;
   }
   function updateInput(state, frame) {
     if (typeof frame?.mic_online !== 'boolean' || !state.started) return;
@@ -300,12 +363,7 @@
     state.micOnline = frame.mic_online;
     if (changed || !state.micOnline) clearCaption(state);
     controls();
-    if (state.micOnline) {
-      status.textContent = state.modeLabel;
-      if (recovered) pop(micMuted ? '麦克风已连接，仍保持静音' : '麦克风已连接', 2);
-    } else {
-      status.textContent = state.listenOnly ? '等待麦克风 · 自动重试中' : '麦克风不可用 · 可打字听回复';
-    }
+    if (recovered) pop(micMuted ? '麦克风已连接，仍保持静音' : '麦克风已连接', 2);
     if (open === 'settings') at('#device-hint').textContent = state.micOnline
       ? '输入设备已连接。' : '请检查权限或切换设备，系统会自动重试。';
   }
@@ -321,14 +379,20 @@
       }
       if (event.kind === 'ready') {
         state.started = Date.now();
-        state.modeLabel = state.listenOnly ? '仅本地转写' : discussion ? '多人讨论 · 按需回答' : '语音对话';
-        status.textContent = state.modeLabel;
-        if (event.audio?.mic_online !== false) pop(state.modeLabel);
       }
       if (event.kind === 'people') { state.counts = event.text; updatePeople(); }
       if (event.kind === 'notice') {
-        status.textContent = event.text;
         pop(event.text,/失败|超时|半双工/.test(event.text) ? 1 : 2);
+      }
+      const online = event.audio?.speaker_online;
+      if (state.started && !state.listenOnly && typeof online === 'boolean' && state.speakerOnline !== online) {
+        state.speakerOnline = online;
+        if (!online) {
+          state.playback = null;
+          state.lastOutput = undefined;
+          state.playing = false;
+        }
+        controls();
       }
       updateInput(state, event.audio);
       const audible = !micMuted && revision === state.micRevision && event.audio?.mic_online !== false && state.micOnline !== false
@@ -348,21 +412,27 @@
       }
       if (event.kind === 'input' && !state.listenOnly) {
         if (audible) void submit(event.text,state,event.turn);
-        else call('sidecar.reply',{owner:state.owner,turn:event.turn,text:''}).catch(()=>{});
+        else cancelAudio(state,event.turn);
       }
-      audio(state,event.audio);
+      audio(state,event.audio,audible);
       renderCaption(state);
       if (live(state)) state.timer = setTimeout(()=>poll(state),35);
     } catch { fail(state); }
   }
   async function start() {
-    if (active || disposed || panel.hidden) return;
+    if (active || disposed) return;
+    // 确认框打开期间暂存的旧通话提示不应覆盖新卡片。
+    const ended = queue.findIndex(item => item.key === 'call-ended');
+    if (ended !== -1) queue.splice(ended,1);
     toggle('');
-    const state = {micRevision:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[3,3,3,3,3]};
-    active = state; refresh(); controls(); at('#phase').textContent = '连接中';
+    const state = {micRevision:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
+    active = state;
+    find('#call-mode').textContent = state.listenOnly ? '仅本地转写' : discussion ? '多人讨论 · 按需回答' : '语音通话';
+    elapsed.textContent = '00:00';
+    drawLevels(state.levels);
+    showCall(); controls(); renderCaption(state); refresh();
     // 确认按钮已移除。在本次点击内恢复输入焦点，不在轮询或识别回调中抢焦点。
     pluginRoot.host.querySelector('[data-stars-component="chat.composer"] [role="textbox"]')?.focus({preventScroll:true});
-    bar.querySelector('time').textContent = '00:00'; status.textContent = '正在启动本地语音…';
     try {
       await call('sidecar.start',{owner:state.owner,aec,discussion,listen_only:state.listenOnly,speaker_muted:speakerMuted});
       if (!live(state)) { await call('sidecar.stop',{owner:state.owner}); return; }
@@ -382,7 +452,7 @@
   const rename = () => {
     let name;
     try { name = localStorage.getItem('tiangong-local-bot-display-name')?.trim(); } catch {}
-    find('#title').textContent = name && name.length <= 32 ? name : '天工·中枢';
+    find('#call-name').textContent = find('#title').textContent = name && name.length <= 32 ? name : '天工·中枢';
   };
   rename();
   for (const key of ['storage','tiangong:local-bot-display-name']) {
@@ -395,6 +465,7 @@
   if (!input) find('#input').textContent = '请更新天工宿主以使用共享输入组件。';
   function refresh() {
     if (disposed) return;
+    if (active) renderCall(active);
     input?.update({busy:!!chatJob, connected, talking:!!active, lockModel:!!active && !active.listenOnly, models, usage,
       status:failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model ? '仅转写' : undefined,
     });
@@ -408,33 +479,88 @@
     const job = chatJob;
     if (!job) return;
     job.cancel = true;
-    if (job.voice && live(job.voice)) call('sidecar.begin_reply',{owner:job.voice.owner,cancel:true}).catch(()=>{});
+    stopSpeech(job);
     if (job.turn) {
       try { await call('sidecar.chat_cancel',{turn:job.turn}); }
       catch { pop('停止失败，请重新打开对话',1); }
     }
   }
-  async function speak(job,text) {
+  // 同一轮只有一个发送循环。chat_poll 给出累计正文，而非增量；只消费未读后缀。
+  function stopSpeech(job) {
     const state = job.voice;
-    if (!state || state.listenOnly || !live(state) || speakerMuted || job.cancel) return;
-    state.playback = job;
+    if (!state || state.playback !== job) return;
+    state.playback = null;
+    if (live(state) && job.audioTurn) cancelAudio(state,job.audioTurn);
+  }
+  function cancelAudio(state,turn) {
+    call('sidecar.begin_reply',{owner:state.owner,turn,cancel:true}).catch(()=>{});
+  }
+  function speechPart(tail, done, waited) {
+    // 首个自然停顿就开播；对长句和慢速无标点输出设上限，不按 token 逐字合成。
+    const head = tail.match(/^.{1,64}/su)?.[0] || '';
+    const pause = head.match(/^[^\p{L}\p{N}]*[\p{L}\p{N}].*?(?:[。！？!?；;，、：\n]+|[.,:](?=\s|$))[”’」』）)"']*/su);
+    if (pause) return pause[0];
+    if (done || head.length >= 32 || waited >= 350) return head;
+    return '';
+  }
+  function updateSpeech(job, view) {
+    const state = job.voice;
+    if (!state || state.playback !== job || !live(state)) return;
+    const text = view.text || '';
+    // 提供方重试或改写已送播的正文时不能撤回已发出的声音，停止本轮而不重读。
+    if (job.cancel || view.failed || view.cancelled || !text.startsWith(job.spoken)) {
+      stopSpeech(job);
+      return;
+    }
+    job.body = text;
+    job.done = !view.busy;
+    if (!job.sending) void drainSpeech(job);
+  }
+  async function drainSpeech(job) {
+    const state = job.voice;
     const current = () => live(state) && state.playback === job && !speakerMuted && !job.cancel;
-    const send = text => call('sidecar.reply',{owner:state.owner,turn:job.audioTurn,text});
-    try {
-      // 语音输入自带播报轮次；文字输入只在已有可播报的最终回答时申请轮次。
-      if (!job.audioTurn) {
-        if (!text) return;
-        job.audioTurn = (await call('sidecar.begin_reply',{owner:state.owner})).turn;
-        if (!job.audioTurn) return;
+    const send = async text => {
+      while (current()) {
+        const result = await call('sidecar.reply',{owner:state.owner,turn:job.audioTurn,text});
+        if (result.stale && current()) state.playback = null;
+        if (!result.retry) return;
+        // 队列满只重试未入队的片段，不能阻塞正文轮询或下一轮输入。
+        await new Promise(resolve => setTimeout(resolve,150));
       }
-      for (const part of text.match(/.{1,240}/gsu) || []) {
-        if (!current()) break;
+    };
+    job.sending = true;
+    try {
+      while (current()) {
+        const tail = job.body.slice(job.spoken.length);
+        if (!tail) {
+          job.waitingSince = null;
+          if (!job.done) return;
+          if (job.audioTurn) await send(''); // 仅在最终正文耗尽后结束一次。
+          if (current()) state.playback = null;
+          return;
+        }
+        job.waitingSince ??= Date.now();
+        const part = speechPart(tail,job.done,Date.now() - job.waitingSince);
+        if (!part) return;
+        if (!/[\p{L}\p{N}]/u.test(part)) {
+          job.spoken += part;
+          job.waitingSince = null;
+          continue;
+        }
+        if (!job.audioTurn) {
+          // 文字输入首次有可读片段才占用播放器，语音提问复用已有轮次。
+          job.audioTurn = (await call('sidecar.begin_reply',{owner:state.owner})).turn;
+          if (!job.audioTurn) { stopSpeech(job); return; }
+          if (!current() && live(state)) cancelAudio(state,job.audioTurn);
+          continue; // 等待期间正文可能已修订，重新取最新后缀。
+        }
+        job.spoken += part;
+        job.waitingSince = null;
         await send(part);
       }
-      // 旧轮次只结束自己的音频，不能误取消后来的回复。
-      if (live(state)) await send('');
-    } catch { if (current()) pop('语音播放失败，文本已保留',1); }
-    finally { if (state.playback === job) state.playback = null; }
+    } catch {
+      if (current()) { stopSpeech(job); pop('语音播放失败，文本已保留',1); }
+    } finally { job.sending = false; }
   }
   async function watch(job) {
     try {
@@ -442,13 +568,36 @@
       if (disposed || chatJob !== job) return;
       const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
       const stopped = job.cancel || view.cancelled;
-      job.row.lastChild.textContent = stopped ? '已停止' : view.failed ? '回答失败，请检查天工模型授权、配置和网络' : view.text || (view.busy ? '正在回答…' : '未收到正文');
+      const pending = view.using_tools ? '正在查询资料，请留意宿主授权窗口…' : '正在回答…';
+      job.row.lastChild.textContent = stopped ? '已停止' : view.failed ? '回答失败，请检查天工模型授权、配置和网络' : view.text || (view.busy ? pending : '未收到正文');
+      if (!stopped && !view.failed && !view.busy && view.project_pick) {
+        const choose = (label, pick) => {
+          if (!pick) return;
+          const button = document.createElement('button');
+          button.textContent = label;
+          button.onclick = () => pick(job.question);
+          job.row.append(' ',button);
+        };
+        job.row.append(document.createElement('br'));
+        if ('webkitdirectory' in document.createElement('input')) choose('选择项目目录',input?.pickProject);
+        choose('选择进度文件',input?.pickFiles);
+      }
+      if (view.project_source && !job.source) {
+        job.source = document.createElement('em');
+        job.source.textContent = `已读取 ${view.project_source}`;
+        job.row.querySelector('time').after(job.source);
+      }
       if (follow) history.scrollTop = history.scrollHeight;
+      // 读取项目、会话不等于同意向周围的人播报；本轮只展示文字。
+      if (view.private_context && job.voice && job.voice.playback === job) {
+        stopSpeech(job);
+        pop('本轮查询了项目或会话资料，仅显示文字，不外放');
+      }
+      updateSpeech(job,view);
       if (view.busy) { chatTimer = setTimeout(()=>watch(job),85); return; }
       if (view.usage) usage = view.usage;
-      // 文字轮次结束即可再次输入和发送，合成与播放独立收尾。
-      if (!stopped) void speak(job,view.failed ? '' : view.text);
     } catch {
+      stopSpeech(job);
       job.row.lastChild.textContent = '连接已中断，请重新打开对话查看结果';
     }
     if (!disposed && job === chatJob) { chatJob = null; refresh(); }
@@ -458,17 +607,20 @@
     if (chatJob) {
       if (state) {
         pop('上一轮还在回答，本次发言未发送',1);
-        call('sidecar.reply',{owner:state.owner,turn,text:''}).catch(()=>{});
+        cancelAudio(state,turn);
       }
       return false;
     }
-    const job = {voice:state || active,audioTurn:turn};
+    const job = {voice:state || active,audioTurn:turn,spoken:'',question:text};
+    if (job.voice && !job.voice.listenOnly && job.voice.speakerOnline !== false && !speakerMuted) {
+      if (job.voice.playback) stopSpeech(job.voice.playback);
+      job.voice.playback = job;
+    }
     chatJob = job; refresh();
     try {
       // 先提交给独立 Core，文字不依赖音频设备、播报队列或通话是否仍在线。
       const result = await call('sidecar.chat_send',{text,model:marker.model,effort:marker.effort || 'medium'});
       job.turn = result.turn;
-      if (job.voice) job.voice.playback = null;
       if (disposed) return true;
       if (job.cancel) void cancel();
       if (!state) line('user',text);
@@ -476,7 +628,7 @@
       void watch(job);
       return true;
     } catch {
-      if (job.audioTurn) void speak(job,'');
+      stopSpeech(job);
       if (!disposed) { chatJob = null; refresh(); pop('发送失败，请检查所选天工模型或重新打开对话',0); }
       return false;
     }
@@ -494,11 +646,13 @@
 
     for (const item of view.history) {
       const row = line(item.role,item.text);
-      row.querySelector('time').textContent = item.at;
+      // 历史为本地时间字符串，不经 Date 解析，避免时区转换或改写存档。
+      row.querySelector('time').textContent = item.at.replace(/(\d{2}:\d{2}:\d{2})\.\d+/, '$1');
     }
     history.scrollTop = history.scrollHeight;
     if (view.busy) {
-      chatJob = {turn:view.turn,row:line('bot',view.text || '正在回答…')};
+      if (view.project_question) line('user',view.project_question);
+      chatJob = {turn:view.turn,question:view.project_question,row:line('bot',view.text || '正在回答…')};
       void watch(chatJob);
     }
     refresh();
@@ -513,7 +667,6 @@
     if (marker.isConnected) back();
   });
   marker.dispatchEvent(new Event('local-bot:ready'));
-  controls();
   function visibility() { if (document.hidden) stop('窗口已隐藏，通话已结束'); }
   document.addEventListener('visibilitychange',visibility);
   registerCleanup(()=>{
