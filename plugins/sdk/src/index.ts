@@ -455,6 +455,8 @@ export const pluginStorage = {
 export interface HostModel {
   id: string;
   name: string;
+  provider?: string;
+  label?: string;
   is_default: boolean;
   capabilities: string[];
   context_window: number | null;

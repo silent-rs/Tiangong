@@ -109,7 +109,8 @@ pub fn reported_tokens(id: &str) -> u64 {
 fn catalog(config: &ModelsConfig) -> Vec<Value> {
     let default = config.routing.get(&RoutingSlot::Chat);
     let mut entries = config.models.iter().collect::<Vec<_>>();
-    entries.sort_by_key(|(key, _)| *key);
+    // 与普通对话相同：先按供应商，再按注册表 key；展示名可能跨组重复。
+    entries.sort_by_key(|(key, entry)| (&entry.provider, *key));
     let mut rows = Vec::new();
     let mut routed = false;
     for (key, entry) in entries {
@@ -140,7 +141,12 @@ fn usable(config: &ModelsConfig, entry: &tiangong_llm::ModelEntry) -> bool {
         })
 }
 fn item(id: String, name: &str, entry: &tiangong_llm::ModelEntry, is_default: bool) -> Value {
-    json!({"id":id,"name":name,"is_default":is_default,"capabilities":entry.capabilities.iter().map(|c|c.key()).collect::<Vec<_>>(),"context_window":entry.context_window})
+    json!({
+        "id": id, "name": name, "provider": entry.provider, "label": entry.model,
+        "is_default": is_default,
+        "capabilities": entry.capabilities.iter().map(|c| c.key()).collect::<Vec<_>>(),
+        "context_window": entry.context_window,
+    })
 }
 fn resolve(
     mut config: ModelsConfig,
@@ -452,6 +458,41 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tiangong_llm::ProviderProtocol;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[test]
+    fn catalog_groups_by_provider_then_key_without_merging_duplicate_labels() {
+        let mut cfg = ModelsConfig::default();
+        for provider in ["B", "A"] {
+            cfg.upsert_provider(
+                provider,
+                "https://example.invalid",
+                "mock",
+                ProviderProtocol::OpenAi,
+                1000,
+            );
+        }
+        for (key, provider, label) in [
+            ("a", "B", "same"),
+            ("z", "A", "another"),
+            ("m", "A", "same"),
+        ] {
+            cfg.upsert_model(key, provider, label, vec![ModelCapability::Chat]);
+        }
+        cfg.set_route_by_name(RoutingSlot::Chat, "a").unwrap();
+        let rows = catalog(&cfg);
+        let fields = rows
+            .iter()
+            .map(|r| json!([r["provider"], r["id"], r["label"], r["is_default"]]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            json!(fields),
+            json!([
+                ["A", "key:m", "same", false],
+                ["A", "key:z", "another", false],
+                ["B", "key:a", "same", true]
+            ])
+        );
+    }
 
     fn request(id: &str, model: &str) -> Value {
         json!({"id":id,"request":{"model":model,"session_id":"primary","messages":[{"role":"user","content":[{"text":"Hello"}]}],"max_tokens":512,"reasoning_effort":"high","tools":[{"name":"example","description":"demo","input_schema":{"type":"object"}}]}})

@@ -81,6 +81,12 @@ async fn call(method: &str, payload: Value) -> Result<Value> {
 pub struct HostModel {
     pub id: String,
     pub name: String,
+    /// 仅供分组；旧宿主缺省为空。
+    #[serde(default)]
+    pub provider: String,
+    /// 与普通对话一致的模型显示名，旧宿主回落到 name。
+    #[serde(default)]
+    pub label: String,
     pub is_default: bool,
     pub capabilities: Vec<String>,
     pub context_window: Option<usize>,

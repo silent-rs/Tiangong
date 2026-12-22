@@ -271,7 +271,7 @@ example-plugin/
 
 | 权限 | 方法 | 边界 |
 |---|---|---|
-| `model.list` | `model.list` | 返回 Chat 目录的 `id`、展示名、默认标识、能力和上下文窗口；不含 URL、密钥或认证头。|
+| `model.list` | `model.list` | 返回 Chat 目录的 `id`、注册名 `name`、供应商 `provider`、显示名 `label`、默认标识、能力和上下文窗口；不含 URL、密钥或认证头。|
 | `model.invoke` | `model.invoke`、`model.next`、`model.cancel` | 仅已启用插件可用。桌面首次按插件版本、模型、供应商和目标请求用户授权，确认前不向供应商发消息。停用、卸载、升级、重载或退出撤销。未注册确认回调的宿主默认拒绝。|
 
 Rust stdio Sidecar 在 `plugin.json` 声明 `sidecar.invoke`、`model.list`、`model.invoke`，依赖 `tiangong-plugin-sidecar` 的 `host-model` 特性。在握手完成后的业务处理里：
