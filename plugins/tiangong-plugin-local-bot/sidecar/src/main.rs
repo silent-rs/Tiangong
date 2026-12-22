@@ -752,6 +752,10 @@ async fn main() -> Result<()> {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(bot) = weak.upgrade() else { break };
                 bot.reap_expired().await;
+                let voice_active = bot.0.lock().await.is_some();
+                if let Ok(mut chat) = bot.1.try_lock() {
+                    chat.tick(voice_active).await;
+                }
             }
         });
         Ok(bot)

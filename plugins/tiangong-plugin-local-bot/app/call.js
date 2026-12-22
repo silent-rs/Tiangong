@@ -144,7 +144,29 @@
         <p>只插入文字草稿。检查后发送，资料才会进入 Bot 历史并交给所选模型。</p>
         <button class="choice" id="pick-project">选择项目目录<small>只取根目录和 docs 下的 TODO、PROGRESS、PLAN、README 等进度文档</small></button>
         <button class="choice" id="pick-files">选择文件<small>手选存档、日志或说明，最多 10 个文本文件，合计 64 KB</small></button>
-        <p>可直接提问「上次的项目进展如何？」。支持的宿主会逐次请求授权，查询项目或历史会话。后台派工尚未接入。</p>`;
+        <h3>工具与上下文</h3>
+        <p id="tool-status"></p>
+        <button class="choice" id="compact">立即整理上下文<small>使用当前对话模型生成摘要，保留原始历史</small></button>
+        <label class="row"><input id="idle-auto" type="checkbox">空闲 30 分钟后自动整理</label>
+        <p>上下文达到窗口一半且有多轮历史时仅执行一次，会消耗模型额度。关闭后仅提醒。通话期间不启动。</p>
+        <p id="task-note"></p>`;
+      at('#tool-status').textContent = toolCount == null ? '宿主工具服务不可用，请检查宿主版本与插件权限。' : toolCount ? `已连接 ${toolCount} 个只读工具：${toolNames.join("、")}。读取项目和会话需逐次确认。` : '宿主没有开放可用工具，可手动选择资料。';
+      at('#task-note').textContent = attention.maintenance ? '正在整理上下文…' : attention.notice || '当前仅跟踪本次对话与项目查询，未连接后台 Worker。';
+      const auto = at('#idle-auto');
+      auto.checked = !!attention.auto;
+      auto.disabled = !connected;
+      auto.onchange = async () => {
+        auto.disabled = true;
+        try { showAttention(await call('sidecar.chat_auto',{enabled:auto.checked})); }
+        catch { auto.checked = !!attention.auto; pop('保存自动整理设置失败',0); }
+        finally { auto.disabled = false; }
+      };
+      at('#compact').disabled = !connected || !marker.model || !!active || !!chatJob || !!attention.maintenance;
+      at('#compact').onclick = async () => {
+        toggle('');
+        try { showAttention(await call('sidecar.chat_compact',{model:marker.model})); }
+        catch { pop('暂时无法整理，请在当前模型完成对话后重试',1); }
+      };
       at('#pick-project').disabled = !input?.pickProject || !('webkitdirectory' in document.createElement('input'));
       at('#pick-files').disabled = !input?.pickFiles;
       at('#pick-project').onclick = () => { toggle(''); input.pickProject(); };
@@ -459,6 +481,49 @@
     window.addEventListener(key,rename); releases.push(()=>window.removeEventListener(key,rename));
   }
   let chatJob = null, chatTimer, connected = false, defaultModel = "", failed = false, models = [], usage;
+  let attention = {}, toolCount, toolNames = [], reading = false, attentionTimer;
+  const jump = document.createElement('button');
+  jump.id = 'unread'; jump.hidden = true;
+  find('#messages').append(jump);
+  function showAttention(next) {
+    if (disposed || !Number.isSafeInteger(next?.revision) || next.revision < (attention.revision ?? 0)) return;
+    if (next.revision === attention.revision && !attention.unread && next.unread) return;
+    const changed = attention.revision !== next.revision;
+    const wasBusy = !!attention.maintenance;
+    attention = next;
+    marker.dispatchEvent(new CustomEvent('local-bot:attention',{detail:next}));
+    jump.hidden = !next.unread;
+    jump.textContent = `${next.unread} 条未读 ↓`;
+    if (wasBusy !== !!next.maintenance) refresh();
+    if (open === "tasks" && (changed || wasBusy !== !!next.maintenance)) renderDetails();
+    if (changed && next.unread && next.notice && next.notice !== '有新回复') pop(next.notice, 1, `attention-${next.revision}`);
+    void acknowledge();
+  }
+  async function acknowledge() {
+    if (reading || disposed || !connected || !attention.unread || document.hidden || !document.hasFocus() || !marker.isConnected || chatJob || open || history.scrollHeight - history.scrollTop - history.clientHeight >= 48) return;
+    reading = true;
+    try { showAttention(await call('sidecar.chat_read',{revision:attention.revision})); }
+    catch { /* 保留未读，下次进入前台重试 */ }
+    finally { reading = false; }
+  }
+  jump.onclick = () => { history.scrollTop = history.scrollHeight; void acknowledge(); };
+  async function checkAttention() {
+    if (disposed) return;
+    try {
+      if (connected && !chatJob && !document.hidden) showAttention(await call('sidecar.chat_attention',{}));
+    } catch { /* 临时断连不重置未读 */ }
+    if (!disposed) attentionTimer = setTimeout(checkAttention, attention.maintenance ? 750 : 5000);
+  }
+  history.addEventListener('scroll',acknowledge);
+  window.addEventListener('focus',acknowledge);
+  document.addEventListener('visibilitychange',acknowledge);
+  attentionTimer = setTimeout(checkAttention,5000);
+  releases.push(()=>{
+    clearTimeout(attentionTimer);
+    history.removeEventListener('scroll',acknowledge);
+    window.removeEventListener('focus',acknowledge);
+    document.removeEventListener('visibilitychange',acknowledge);
+  });
   const input = typeof mountComponent === 'function' ? BotInput.mount(mountComponent,find('#input'),{
     marker, send:submit, stop:cancel, voice:toggleVoice, selectModel, notify:pop, refresh,
   }) : null;
@@ -466,8 +531,8 @@
   function refresh() {
     if (disposed) return;
     if (active) renderCall(active);
-    input?.update({busy:!!chatJob, connected, talking:!!active, lockModel:!!active && !active.listenOnly, models, usage,
-      status:failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model ? '仅转写' : undefined,
+    input?.update({busy:!!chatJob || !!attention.maintenance, connected, talking:!!active, lockModel:!!active && !active.listenOnly, models, usage,
+      status:attention.maintenance ? "整理上下文中" : failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model ? '仅转写' : undefined,
     });
   }
   function selectModel(id) {
@@ -477,6 +542,11 @@
   }
   async function cancel() {
     const job = chatJob;
+    if (!job && attention.maintenance) {
+      try { showAttention(await call('sidecar.chat_cancel_compact',{revision:attention.revision})); }
+      catch { pop('整理已结束或无法停止，请查看任务面板',1); }
+      return;
+    }
     if (!job) return;
     job.cancel = true;
     stopSpeech(job);
@@ -568,8 +638,10 @@
       if (disposed || chatJob !== job) return;
       const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
       const stopped = job.cancel || view.cancelled;
-      const pending = view.using_tools ? '正在查询资料，请留意宿主授权窗口…' : '正在回答…';
-      job.row.lastChild.textContent = stopped ? '已停止' : view.failed ? '回答失败，请检查天工模型授权、配置和网络' : view.text || (view.busy ? pending : '未收到正文');
+      toolCount = view.tool_count; toolNames = view.tools || [];
+      showAttention(view.attention);
+      const pending = view.attention?.compressing ? "正在整理上下文…" : view.using_tools ? '正在查询资料，请留意宿主授权窗口…' : '正在回答…';
+      job.row.lastChild.textContent = stopped ? '已停止' : view.failed ? '回答失败，请检查模型配置和网络' : view.text || (view.busy ? pending : '未收到正文');
       if (!stopped && !view.failed && !view.busy && view.project_pick) {
         const choose = (label, pick) => {
           if (!pick) return;
@@ -596,14 +668,17 @@
       updateSpeech(job,view);
       if (view.busy) { chatTimer = setTimeout(()=>watch(job),85); return; }
       if (view.usage) usage = view.usage;
+      if (view.tool_failed) pop("部分工具未完成，请检查授权或重试",1);
+      if (view.attention?.compression) pop(`上下文：${view.attention.compression}`,2);
     } catch {
       stopSpeech(job);
       job.row.lastChild.textContent = '连接已中断，请重新打开对话查看结果';
     }
-    if (!disposed && job === chatJob) { chatJob = null; refresh(); }
+    if (!disposed && job === chatJob) { chatJob = null; refresh(); void acknowledge(); }
   }
   async function submit(text,state,turn) {
     if (!marker.model || disposed || (state && !live(state))) return false;
+    if (attention.maintenance) { pop("正在整理上下文，请稍后发送",1); return false; }
     if (chatJob) {
       if (state) {
         pop('上一轮还在回答，本次发言未发送',1);
@@ -636,7 +711,7 @@
   refresh();
   call('sidecar.chat_open',{}).then(view=>{
     if (disposed) return;
-    usage = view.usage; connected = true;
+    usage = view.usage; connected = true; toolCount = view.tool_count; toolNames = view.tools || [];
     models = view.models;
     defaultModel = view.default_model || "";
     marker.model = view.selected_model || (view.missing_model ? "" : defaultModel);
@@ -650,7 +725,8 @@
       row.querySelector('time').textContent = item.at.replace(/(\d{2}:\d{2}:\d{2})\.\d+/, '$1');
     }
     history.scrollTop = history.scrollHeight;
-    if (view.busy) {
+    showAttention(view.attention);
+    if (view.busy && !view.attention?.maintenance) {
       if (view.project_question) line('user',view.project_question);
       chatJob = {turn:view.turn,question:view.project_question,row:line('bot',view.text || '正在回答…')};
       void watch(chatJob);

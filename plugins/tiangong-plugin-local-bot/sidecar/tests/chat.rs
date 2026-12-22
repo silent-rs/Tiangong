@@ -14,9 +14,11 @@ struct Client {
     catalog: Value,
     calls: Vec<Value>,
     tools: Vec<Value>,
+    discovery_failures: usize,
     invocations: Vec<Value>,
     lookup: Option<Value>,
     tool_cancelled: bool,
+    overflow_once: bool,
     pending: bool,
     stream: Option<Vec<Value>>,
     cancelled: bool,
@@ -45,9 +47,11 @@ impl Client {
             catalog: json!([]),
             calls: vec![],
             tools: vec![],
+            discovery_failures: 0,
             invocations: vec![],
             lookup: None,
             tool_cancelled: false,
+            overflow_once: false,
             pending: false,
             stream: None,
             cancelled: false,
@@ -81,6 +85,11 @@ impl Client {
             }
             assert_eq!(v["kind"], "host_call");
             let result = match v["method"].as_str().unwrap() {
+                "tool.list" if self.discovery_failures > 0 => {
+                    self.discovery_failures -= 1;
+                    self.send(json!({"kind":"host_reply","request_id":v["request_id"],"error":"service unavailable"})).await;
+                    continue;
+                }
                 "tool.list" => json!(self.tools),
                 "tool.invoke" => {
                     match v["payload"]["name"].as_str() {
@@ -134,6 +143,10 @@ impl Client {
                     assert!(request.get("api_key").is_none() && request.get("base_url").is_none());
                     self.calls.push(request.clone());
                     json!({"accepted":true})
+                }
+                "model.next" if self.overflow_once => {
+                    self.overflow_once = false;
+                    json!({"events":[],"done":true,"error":"context_length_exceeded","retryable":false})
                 }
                 "model.next" if self.stream.is_some() => {
                     let events = self.stream.take().unwrap();
@@ -482,6 +495,174 @@ async fn only_empty_search_can_request_separately_approved_history() {
                 .to_string()
                 .contains("我完成了阶段三")
         );
+        c.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unread_survives_reopen_and_manual_compaction_preserves_history() {
+    timeout(Duration::from_secs(18), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = project_client(dir.path()).await;
+        for text in ["第一问", "第二问"] {
+            let turn = c
+                .call(
+                    "chat_send",
+                    json!({"text":text,"model":"key:a","effort":"low"}),
+                )
+                .await;
+            let view = finish(&mut c, turn).await;
+            assert_eq!(view["tool_count"], 2);
+        }
+        let state = c.call("chat_attention", json!({})).await;
+        assert_eq!(state["unread"], 2);
+        assert_eq!(
+            c.call("chat_read", json!({"revision":1})).await["unread"],
+            2
+        );
+        let view = c.call("chat_open", json!({})).await;
+        assert_eq!(view["attention"]["unread"], 2);
+        assert_eq!(
+            c.call("chat_read", json!({"revision":2})).await["unread"],
+            0
+        );
+        assert_eq!(
+            c.call("chat_auto", json!({"enabled":true})).await["auto"],
+            true
+        );
+        assert_eq!(
+            c.call("chat_compact", json!({"model":"key:a"})).await["maintenance"],
+            true
+        );
+        loop {
+            sleep(Duration::from_millis(30)).await;
+            let status = c.call("chat_attention", json!({})).await;
+            if status["maintenance"] == false {
+                assert_eq!(status["compression"], "压缩", "{status}");
+                break;
+            }
+        }
+        assert!(
+            c.calls.last().unwrap()["messages"]
+                .to_string()
+                .contains("[[SUMMARY]]")
+        );
+        assert!(c.invocations.is_empty());
+        c.close().await;
+        let mut restored = Client::start(dir.path()).await;
+        let state = restored.call("chat_attention", json!({})).await;
+        assert_eq!(state["unread"], 1);
+        assert_eq!(state["auto"], true);
+        let history = restored.call("chat_open", json!({})).await;
+        assert!(history["history"].to_string().contains("第一问"));
+        assert!(history["history"].to_string().contains("第二问"));
+        restored.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn high_context_is_compacted_before_resuming_chat() {
+    use tiangong_core::session::{MessageRole, Session};
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("长对话").with_storage_root(dir.path());
+        session.id = "primary".into();
+        session.append_message(MessageRole::User, "上一轮");
+        session.append_message(MessageRole::Assistant, "以前的回答");
+        session.current_tokens = 150_000;
+        session.try_persist_to_disk().unwrap();
+        let mut c = project_client(dir.path()).await;
+        let turn = c
+            .call(
+                "chat_send",
+                json!({"text":"继续","model":"key:a","effort":"low"}),
+            )
+            .await;
+        let view = finish(&mut c, turn).await;
+        assert_eq!(view["failed"], false);
+        assert_eq!(view["attention"]["compression"], "自动压缩");
+        assert!(c.calls[0]["messages"].to_string().contains("[[SUMMARY]]"));
+        assert!(c.calls.len() >= 2);
+        assert!(
+            Session::load_from_storage(dir.path(), "primary")
+                .unwrap()
+                .summary_up_to
+                > 0
+        );
+        c.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn upstream_context_overflow_forces_summary_then_retries_original_question() {
+    use tiangong_core::session::{MessageRole, Session};
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("旧历史").with_storage_root(dir.path());
+        session.id = "primary".into();
+        session.append_message(MessageRole::User, "旧问题");
+        session.append_message(MessageRole::Assistant, "旧答案");
+        session.try_persist_to_disk().unwrap();
+        let mut c = project_client(dir.path()).await;
+        c.overflow_once = true;
+        let turn = c
+            .call(
+                "chat_send",
+                json!({"text":"本轮问题","model":"key:a","effort":"low"}),
+            )
+            .await;
+        let view = finish(&mut c, turn).await;
+        assert_eq!(view["failed"], false, "{view}");
+        assert!(c.calls[1]["messages"].to_string().contains("[[SUMMARY]]"));
+        assert!(c.calls[2]["messages"].to_string().contains("本轮问题"));
+        assert_eq!(view["text"], "收到");
+        assert_eq!(view["attention"]["unread"], 1);
+        c.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn discovery_recovers_once_and_never_invokes_unavailable_tools() {
+    timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = project_client(dir.path()).await;
+        c.discovery_failures = 1;
+        let turn = c
+            .call(
+                "chat_send",
+                json!({"text":"你好","model":"key:a","effort":"low"}),
+            )
+            .await;
+        let view = finish(&mut c, turn).await;
+        assert_eq!(view["tools"], json!(["workspace_search", "workspace_read"]));
+        assert!(
+            c.calls[0]["tools"]
+                .to_string()
+                .contains("host__workspace_search")
+        );
+        assert!(
+            !c.calls[0]["system"]
+                .to_string()
+                .contains("host__session_history")
+        );
+        c.discovery_failures = 2;
+        let turn = ask_project(&mut c).await;
+        let view = finish(&mut c, turn).await;
+        assert!(view["tool_count"].is_null());
+        assert_eq!(view["tools"], json!([]));
+        assert_eq!(view["project_pick"], true);
+        assert!(c.invocations.is_empty());
+        c.tools.clear();
+        let turn = ask_project(&mut c).await;
+        assert_eq!(finish(&mut c, turn).await["tool_count"], 0);
         c.close().await;
     })
     .await

@@ -22,7 +22,31 @@ svg { flex:none } span { white-space:nowrap; overflow:hidden; text-overflow:elli
   rename();
   window.addEventListener('tiangong:local-bot-display-name', rename);
   window.addEventListener('storage', rename);
+  const badge = document.createElement('strong');
+  badge.hidden = true;
+  badge.setAttribute('role', 'status');
+  badge.style.cssText = 'margin-left:auto;border-radius:12px;background:#c2410c;color:white;padding:1px 6px;font-size:11px;line-height:16px';
+  button.append(badge);
+  let disposed = false, checkTimer, revision = -1;
+  function showAttention(state) {
+    if (disposed || !Number.isSafeInteger(state?.revision) || state.revision < revision) return;
+    if (state.revision === revision && badge.hidden && state.unread) return;
+    revision = state.revision;
+    const count = Number(state.unread) || 0;
+    badge.hidden = !count;
+    badge.textContent = count > 99 ? '99+' : String(count);
+    badge.setAttribute('aria-label', `${count} 条未读`);
+    badge.title = count ? `${count} 条未读 · ${state.notice || '有新消息'}` : '';
+  }
+  async function check() {
+    try {
+      if (!document.hidden) showAttention(JSON.parse(await bridge.call('sidecar.chat_attention', '{}')));
+    } catch { /* 旧宿主或插件关闭不影响入口 */ }
+    if (!disposed) checkTimer = setTimeout(check, 5000);
+  }
   const marker = document.createElement('span');
+  marker.addEventListener('local-bot:attention', event => showAttention(event.detail));
+  void check();
   marker.hidden = true;
   marker.setAttribute('data-local-bot-active', '');
   let timer;
@@ -58,6 +82,8 @@ svg { flex:none } span { white-space:nowrap; overflow:hidden; text-overflow:elli
     if (aside.getAttribute('aria-hidden') === 'false' && backdrop?.matches('div.fixed.inset-x-0.top-12')) backdrop.click();
   };
   registerCleanup(() => {
+    disposed = true;
+    clearTimeout(checkTimer);
     window.removeEventListener('tiangong:local-bot-display-name', rename);
     window.removeEventListener('storage', rename);
     close();

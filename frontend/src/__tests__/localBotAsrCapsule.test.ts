@@ -519,3 +519,51 @@ it('项目来源随正文显示且不会被后续文本增量覆盖', async () =
   expect(get('#history .entry:last-child').textContent).toContain('已完成第一步。');
   expect(replies()).toEqual([]);
 });
+
+it('后台完成的回复保持未读，回到前台且滚到底部才确认对应版本', async () => {
+  const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+  try {
+    const { get, call, send, responses } = await mountCall(false, true);
+    const history = get('#history');
+    Object.defineProperty(history, 'scrollHeight', { value: 900 });
+    Object.defineProperty(history, 'clientHeight', { value: 300 });
+    responses.push({ busy: false, text: '已完成', attention: { revision: 9, unread: 1, notice: '有新回复' } });
+    await send('任务状态');
+    await vi.advanceTimersByTimeAsync(100);
+    const reads = () => call.mock.calls.filter(([op]) => op === 'sidecar.chat_read');
+    expect(get('#unread').hidden).toBe(false);
+    expect(reads()).toHaveLength(0);
+    focus.mockReturnValue(true);
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toHaveLength(0);
+    call.mockResolvedValueOnce(JSON.stringify({ revision: 9, unread: 0 }));
+    get('#unread').click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([['sidecar.chat_read', JSON.stringify({revision: 9})]]);
+    expect(get('#unread').hidden).toBe(true);
+  } finally { focus.mockRestore(); }
+});
+
+it('侧栏仅展示未读数，不自动标记已读，卸载时停止查询', async () => {
+  vi.useFakeTimers();
+  document.body.innerHTML = '<aside><star-mount-proxy><div></div></star-mount-proxy></aside>';
+  const root = document.querySelector('star-mount-proxy div')!.attachShadow({ mode: 'open' });
+  const doc = new DOMParser().parseFromString(resource('sidebar.html'), 'text/html');
+  root.innerHTML = doc.body.innerHTML;
+  const call = vi.fn(async () => JSON.stringify({ revision: 1, unread: 2 }));
+  new Function('pluginRoot','bridge','registerCleanup',doc.querySelector('script')!.textContent!)(
+    root, {call}, (fn: () => void) => { cleanup = fn; },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  const badge = root.querySelector('strong')!;
+  expect(badge.hidden).toBe(false);
+  expect(badge.textContent).toBe('2');
+  expect(call).toHaveBeenCalledWith('sidecar.chat_attention', '{}');
+  call.mockResolvedValueOnce(JSON.stringify({ revision: 1, unread: 0 }));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(badge.hidden).toBe(true);
+  cleanup?.(); cleanup = undefined;
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(call).toHaveBeenCalledTimes(2);
+});

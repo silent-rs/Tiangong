@@ -1,4 +1,5 @@
 //! 独立会话；只保存宿主模型引用，凭据与供应商请求均留在宿主。
+mod attention;
 use crate::project::{self, Lookup};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -28,6 +29,9 @@ struct ProjectRequest {
 
 #[derive(Default)]
 pub(super) struct Chat {
+    attention: attention::Attention,
+    tool_count: Option<usize>,
+    tool_failed: bool,
     project: Option<ProjectRequest>,
     project_pick: bool,
     project_source: Option<String>,
@@ -58,7 +62,7 @@ impl Drop for Chat {
     }
 }
 impl Chat {
-    // 不在 chat_send 内等待原生对话框。仅在本轮轮询时消费完成结果，取消后不能启动模型。
+    // 不在 chat_send 内等待原生对话框。在轮询或后台检查时消费完成结果，取消后不能启动模型。
     async fn finish_lookup(&mut self) -> Result<()> {
         if !self.project.as_ref().is_some_and(|r| r.task.is_finished()) {
             return Ok(());
@@ -91,11 +95,32 @@ impl Chat {
                 self.project_pick = true;
                 self.text = reason.into();
             }
-            Lookup::Stopped(reason) => self.text = reason.into(),
+            Lookup::Stopped(reason) => {
+                self.tool_failed = true;
+                self.text = reason.into();
+            }
+        }
+        if !self.pending {
+            self.completed();
         }
         Ok(())
     }
-    fn snapshot(&mut self) -> Value {
+    fn completed(&mut self) {
+        self.attention.idle_since = (!self.cancelled).then(std::time::Instant::now);
+        if !self.cancelled
+            && let Some(root) = &self.root
+        {
+            let message = if self.failed {
+                "上次回答失败，请检查模型或重试。"
+            } else if self.tool_failed || self.project_pick {
+                "项目或工具查询未完成，请查看对话。"
+            } else {
+                "有新回复"
+            };
+            self.attention.notify(root, message);
+        }
+    }
+    fn drain(&mut self) -> bool {
         let mut busy = false;
         if let Some(r) = &self.running {
             busy = r.bot.core().is_busy();
@@ -130,7 +155,13 @@ impl Chat {
                                 || name.starts_with("host__workspace_")
                         });
                     }
-                    StreamEvent::ToolResult { .. } => {
+                    StreamEvent::ContextCompressing { .. } => self.attention.compressing = true,
+                    StreamEvent::ContextCompressed { action, .. } => {
+                        self.attention.compressing = false;
+                        self.attention.compression = Some(action);
+                    }
+                    StreamEvent::ToolResult { ok, .. } => {
+                        self.tool_failed |= !ok;
                         self.pending_tools = self.pending_tools.saturating_sub(1)
                     }
                     StreamEvent::UserMessage { message_id, .. } => self.anchor = Some(message_id),
@@ -140,7 +171,8 @@ impl Chat {
             }
         }
         // Non-streaming providers may only produce a persisted final reply.
-        if !busy && std::mem::take(&mut self.pending) && !self.cancelled && !self.failed {
+        let completed = !busy && std::mem::take(&mut self.pending);
+        if completed && !self.cancelled && !self.failed {
             let reply = self
                 .root
                 .as_ref()
@@ -167,8 +199,35 @@ impl Chat {
                 self.failed = true;
             }
         }
+        if completed {
+            self.attention.compressing = false;
+            self.completed();
+        }
+        if !busy && std::mem::take(&mut self.attention.maintenance) {
+            self.attention.compressing = false;
+            if let Some(root) = &self.root {
+                let note = match self.attention.compression.as_ref() {
+                    Some(tiangong_types::stream::ContextCompressAction::Compress) => {
+                        "上下文已整理，可继续对话。"
+                    }
+                    Some(tiangong_types::stream::ContextCompressAction::Cancelled) => {
+                        "已取消整理，原历史已保留。"
+                    }
+                    Some(tiangong_types::stream::ContextCompressAction::Noop) => {
+                        "暂无可整理的历史。"
+                    }
+                    _ => "上下文整理未完成，原历史已保留。",
+                };
+                self.attention.notify(root, note);
+            }
+        }
+        busy
+    }
+    fn snapshot(&mut self) -> Value {
+        let busy = self.drain();
         let looking = self.project.is_some();
         json!({"usage":self.usage,"turn":self.turn,"busy":busy || looking,"text":self.text,"failed":self.failed,"cancelled":self.cancelled,
+            "attention":self.attention.view(), "tool_count":self.tool_count, "tools":self.tools.names(), "tool_failed":self.tool_failed,
             "private_context":self.private_context,"using_tools":looking || (busy && self.pending_tools > 0),
             "project_pick":self.project_pick,"project_source":self.project_source,
             "project_question":self.project.as_ref().map(|p| &p.question)})
@@ -187,8 +246,12 @@ impl Chat {
                 .open(root.join("bot.lock"))
                 .context("无法打开 Bot 锁")?;
             file.try_lock().context("Bot 已在其他进程运行")?;
+            self.attention = attention::Attention::load(&root);
             self.lease = Some(file);
             self.root = Some(root.clone());
+        }
+        if self.running.is_none() {
+            self.tool_count = self.tools.refresh().await;
         }
         let mut view = self.snapshot();
         let entries = host_model::list().await;
@@ -243,7 +306,59 @@ impl Chat {
         if op == "chat_open" {
             return self.open().await;
         }
+        if op == "chat_attention" {
+            if self.root.is_none() {
+                let root = std::env::var_os("TIANGONG_PLUGIN_STORAGE_DATA_DIR")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .context("缺少插件私有目录")?;
+                return Ok(attention::Attention::load(&root).view());
+            }
+            self.drain();
+            return Ok(self.attention.view());
+        }
         let root = self.root.as_ref().context("请重新打开 Bot")?.clone();
+        if op == "chat_read" {
+            self.attention.read(&root, args["revision"].as_u64())?;
+            return Ok(self.attention.view());
+        }
+        if op == "chat_auto" {
+            self.attention
+                .configure(&root, args["enabled"].as_bool().context("缺少开关状态")?)?;
+            return Ok(self.attention.view());
+        }
+        if op == "chat_cancel_compact" {
+            ensure!(
+                self.attention.maintenance && args["revision"] == self.attention.revision,
+                "整理任务已结束"
+            );
+            if let Some(r) = &self.running
+                && r.bot.core().is_busy()
+            {
+                r.bot
+                    .core()
+                    .deliver(AgentInputKind::cancel())
+                    .map_err(|_| anyhow::anyhow!("停止整理失败"))?;
+            }
+            self.drain();
+            return Ok(self.attention.view());
+        }
+        if op == "chat_compact" {
+            ensure!(!self.drain() && self.project.is_none(), "Bot 正忙");
+            let r = self
+                .running
+                .as_ref()
+                .context("先发送一条消息以绑定当前模型")?;
+            ensure!(args["model"] == r.model, "请先使用所选模型对话");
+            r.bot
+                .core()
+                .deliver(AgentInputKind::compress_context())
+                .map_err(|_| anyhow::anyhow!("未能启动整理"))?;
+            self.attention.idle_since = None;
+            self.attention.maintenance = true;
+            self.attention.compression = None;
+            return Ok(self.attention.view());
+        }
         if op == "chat_send" {
             ensure!(self.snapshot()["busy"] == false, "Bot 正在回答");
             let text = args["text"]
@@ -260,7 +375,7 @@ impl Chat {
             let model_id = provider.id.clone();
             let effort: ReasoningEffort = serde_json::from_value(args["effort"].clone())
                 .map_err(|_| anyhow::anyhow!("无效思考强度"))?;
-            self.tools.refresh().await;
+            self.tool_count = self.tools.refresh().await;
             let tools = self.tools.clone();
             let r = self.running.get_or_insert_with(|| {
                 let (tx, events) = mpsc::channel();
@@ -291,6 +406,9 @@ impl Chat {
             )
             .context("保存模型偏好失败")?;
             core.set_reasoning_effort(effort);
+            self.attention.idle_since = None;
+            self.attention.compression = None;
+            self.tool_failed = false;
             self.project_pick = false;
             self.project_source = None;
             self.text.clear();
@@ -328,6 +446,9 @@ impl Chat {
             self.anchor = None;
             self.failed = false;
             self.cancelled = false;
+            if !self.pending && self.project.is_none() {
+                self.completed();
+            }
             return Ok(json!({"turn":self.turn}));
         }
         ensure!(args["turn"] == self.turn, "Bot 轮次已失效");
