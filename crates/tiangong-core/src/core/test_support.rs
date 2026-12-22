@@ -1125,7 +1125,7 @@ pub fn core_with(
         .workspace_dir(env.root.to_string_lossy())
         .stream_tx(event_tx)
         .plugins(plugins)
-        .model_endpoint(test_model(endpoint))
+        .model_provider(test_model(endpoint))
         .build();
     (core, EventLog::new(event_rx))
 }
@@ -1167,8 +1167,7 @@ pub fn core_for_client(
         .workspace_dir(env.root.to_string_lossy())
         .stream_tx(event_tx)
         .plugins(Vec::new())
-        .model_endpoint(test_model("http://scripted-provider.invalid"))
-        .test_client(client)
+        .model_provider(client)
         .build();
     (core, EventLog::new(event_rx))
 }

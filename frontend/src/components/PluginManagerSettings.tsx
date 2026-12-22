@@ -587,6 +587,15 @@ function InstalledPluginRow({
             <Badge variant={healthy ? 'secondary' : 'outline'} className="px-1.5 py-0 text-[10px]">
               {stateLabel[plugin.state]}
             </Badge>
+            {(plugin.model_access === 'invoke' || plugin.model_access === 'config') && (
+              <Badge
+                variant="outline"
+                className="gap-1 whitespace-nowrap border-violet-300 bg-violet-100 px-2 text-xs text-violet-800 dark:border-violet-400/50 dark:bg-violet-500/20 dark:text-violet-200"
+              >
+                <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
+                使用天工 LLM
+              </Badge>
+            )}
             {canUpgrade && (
               <Badge className="border-primary/30 bg-primary/10 px-1.5 py-0 text-[10px] text-primary">
                 发现新版本

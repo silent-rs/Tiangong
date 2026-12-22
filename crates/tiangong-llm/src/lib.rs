@@ -15,7 +15,12 @@ mod headers;
 mod http;
 pub mod message;
 pub mod model;
+mod model_service;
 pub mod models_config;
+pub use model_service::{
+    LocalModelService, ModelBinding, ModelHandle, ModelKey, ModelSelection, ModelService,
+    ModelSession,
+};
 pub mod provider;
 pub mod provider_client;
 pub mod providers;

@@ -1270,7 +1270,7 @@ mod tests {
             .storage_root(storage_root.path())
             .workspace_dir(storage_root.path().to_string_lossy())
             .trust_mode(session.trust_mode)
-            .model_endpoint(tiangong_llm::ModelEndpoint {
+            .model_provider(tiangong_llm::ModelEndpoint {
                 base_url: "http://test.invalid".to_string(),
                 api_key: "test-key".to_string(),
                 model: "test-model".to_string(),

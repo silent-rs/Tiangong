@@ -175,7 +175,7 @@ impl StdioSidecarConnection {
                 }
                 // 临时校验进程完全不经过共享 state：按需调用可能正在进行
                 //（state.process 是其活跃进程），经 state 启停会误杀它。
-                let process = Arc::new(self.spawn(None)?);
+                let process = self.spawn(None)?;
                 let result = self.handshake_exchange(&process);
                 let cleanup = process
                     .child
@@ -248,7 +248,7 @@ impl StdioSidecarConnection {
     /// state.process（全局终止/换代语义用）由调用方决定。
     fn spawn_ready(&self, sandbox_workspace: Option<&Path>) -> Result<Arc<StdioProcess>> {
         let ready_started = std::time::Instant::now();
-        let process = Arc::new(self.spawn(sandbox_workspace)?);
+        let process = self.spawn(sandbox_workspace)?;
         match self.handshake_exchange(&process) {
             Ok(handshake) => {
                 *process
@@ -407,7 +407,7 @@ impl StdioSidecarConnection {
         }
     }
 
-    fn spawn(&self, sandbox_workspace: Option<&Path>) -> Result<StdioProcess> {
+    fn spawn(&self, sandbox_workspace: Option<&Path>) -> Result<Arc<StdioProcess>> {
         match self.spawn_once(sandbox_workspace) {
             Ok(process) => Ok(process),
             Err(SpawnAttemptError::Preparation(error)) => Err(error),
@@ -464,7 +464,7 @@ impl StdioSidecarConnection {
     fn spawn_once(
         &self,
         sandbox_workspace: Option<&Path>,
-    ) -> std::result::Result<StdioProcess, SpawnAttemptError> {
+    ) -> std::result::Result<Arc<StdioProcess>, SpawnAttemptError> {
         // 启动准备计时起点：到进程创建为止的宿主侧准备（目标程序摘要、
         // Launcher 验签、策略组装），其中整文件摘要与解释器/插件体积成正比。
         let spawn_started = std::time::Instant::now();
@@ -981,15 +981,7 @@ impl StdioSidecarConnection {
             Arc::new(Mutex::new(HashMap::new()));
         let child = Arc::new(Mutex::new(child));
         let closed = Arc::new(AtomicBool::new(false));
-        spawn_stdio_reader(
-            self.config.plugin_id.clone(),
-            stdout,
-            Arc::clone(&pending),
-            Arc::clone(&child),
-            Arc::clone(&closed),
-            Arc::clone(&self.config.events),
-        );
-        Ok(StdioProcess {
+        let process = Arc::new(StdioProcess {
             child,
             stdin: Mutex::new(stdin),
             pending,
@@ -999,7 +991,14 @@ impl StdioSidecarConnection {
             closed,
             #[cfg(windows)]
             lifecycle,
-        })
+        });
+        spawn_stdio_reader(
+            self.config.plugin_id.clone(),
+            stdout,
+            &process,
+            Arc::clone(&self.config.events),
+        );
+        Ok(process)
     }
 
     /// 就绪/验证握手：认证链路可用且进程已进入协议处理状态，校验插件
@@ -1329,16 +1328,61 @@ fn remove_pending(process: &StdioProcess, request_id: &str) {
     }
 }
 
+/// 反向调用串行投递，避免取消先于开始；不持有进程强引用等待，防止延长 stdin 生命周期。
+fn host_worker(
+    plugin: String,
+    process: std::sync::Weak<StdioProcess>,
+    events: Arc<dyn crate::sidecar::SidecarEvents>,
+) -> SyncSender<(String, String, Value)> {
+    let (tx, rx) = sync_channel::<(String, String, Value)>(16);
+    std::thread::spawn(move || {
+        let connection = scru128::new().to_string();
+        for (request_id, method, payload) in rx {
+            let Some(p) = process.upgrade() else {
+                break;
+            };
+            if p.closed.load(Ordering::Acquire) {
+                break;
+            }
+            if !p.readiness.lock().is_ok_and(|r| r.is_some()) {
+                continue;
+            }
+            let (result, error) = match events.host_call(&plugin, &connection, &method, payload) {
+                Ok(v) => (Some(v), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let frame = IpcFrame::HostReply {
+                request_id,
+                result,
+                error,
+            };
+            if write_with_protection(&p, Duration::from_secs(5), || {
+                let mut stdin = p.stdin.lock().map_err(|_| anyhow!("stdio 写端不可用"))?;
+                write_line(&mut stdin, &frame)
+            })
+            .is_err()
+            {
+                break;
+            }
+        }
+        events.disconnected(&plugin, &connection);
+    });
+    tx
+}
+
 /// 常驻读线程：解析 stdout 的 JSON Lines 帧，按 request_id 路由响应与进度，
 /// Notification 帧经全局转发器送出（与 TCP 通知监听等价）。
 fn spawn_stdio_reader(
     plugin_id: String,
     stdout: std::process::ChildStdout,
-    pending: Arc<Mutex<HashMap<String, PendingWaiter>>>,
-    child: Arc<Mutex<Child>>,
-    closed: Arc<AtomicBool>,
+    process: &Arc<StdioProcess>,
     events: Arc<dyn crate::sidecar::SidecarEvents>,
 ) {
+    let pending = process.pending.clone();
+    let child = process.child.clone();
+    let closed = process.closed.clone();
+    let weak = Arc::downgrade(process);
+    let mut host_calls = None;
     std::thread::Builder::new()
         .name(format!("plugin-sidecar-stdio-reader-{plugin_id}"))
         .spawn(move || {
@@ -1355,6 +1399,23 @@ fn spawn_stdio_reader(
                     continue;
                 };
                 match frame {
+                    IpcFrame::HostCall {
+                        request_id,
+                        method,
+                        payload,
+                    } => {
+                        if request_id.len() > 96
+                            || method.len() > 64
+                            || line.len() > 5 * 1024 * 1024
+                        {
+                            continue;
+                        }
+                        let calls = host_calls.get_or_insert_with(|| {
+                            host_worker(plugin_id.clone(), weak.clone(), events.clone())
+                        });
+                        let _ = calls.try_send((request_id, method, payload));
+                    }
+                    IpcFrame::HostReply { .. } => {}
                     IpcFrame::Response(response) => {
                         let waiter = pending
                             .lock()
@@ -1413,6 +1474,7 @@ fn spawn_stdio_reader(
                 }
             }
             closed.store(true, Ordering::Release);
+            drop(host_calls);
             fail_all_pending(&pending, "stdio sidecar 已关闭".to_string());
             // 自行退出的常驻 sidecar（如最后一个 PTY 会话关闭后的
             // terminal）必须由宿主回收。轮询时不长期持有 child 锁，保证

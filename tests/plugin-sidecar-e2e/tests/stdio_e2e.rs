@@ -408,3 +408,83 @@ fn process_alive(pid: libc::pid_t) -> bool {
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
+#[test]
+#[serial_test::serial]
+fn host_model_stream_and_drop_cancel_over_real_stdio() {
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[derive(Default, Debug)]
+    struct Peer {
+        calls: AtomicUsize,
+        cancel: AtomicBool,
+    }
+    impl tiangong_plugin_runtime::sidecar::SidecarEvents for Peer {
+        fn host_call(
+            &self,
+            plugin: &str,
+            _: &str,
+            method: &str,
+            payload: Value,
+        ) -> anyhow::Result<Value> {
+            assert_eq!(plugin, "test-stdio");
+            Ok(match method {
+                "model.list" => {
+                    json!([{"id":"key:mock","name":"demo","provider":"mock-provider","model_id":"shared-id","label":"display","is_default":true,"capabilities":["chat"]}])
+                }
+                "model.invoke" => {
+                    assert_eq!(payload["request"]["model"], "key:mock");
+                    assert_eq!(
+                        payload["expected"],
+                        json!({"provider":"mock-provider","model":"shared-id"})
+                    );
+                    assert!(payload["request"]["messages"].to_string().contains("probe"));
+                    assert!(payload["request"].get("api_key").is_none());
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    json!({"accepted":true})
+                }
+                "model.next" if self.calls.load(Ordering::SeqCst) == 1 => {
+                    json!({"events":["MessageStart",{"TextDelta":"ok"},{"MessageEnd":{"stop_reason":"end_turn"}}],"done":true})
+                }
+                "model.next" => json!({"events":[],"done":false}),
+                "model.cancel" => {
+                    self.cancel.store(true, Ordering::SeqCst);
+                    json!({"cancelled":true})
+                }
+                _ => anyhow::bail!("unexpected"),
+            })
+        }
+    }
+    let peer = Arc::new(Peer::default());
+    let (endpoint, log, data) = temp_paths("model");
+    let cfg = SidecarConfig::new(
+        "test-stdio",
+        "0.0.0",
+        echo_sidecar_binary(),
+        endpoint,
+        log,
+        data,
+        std::env::temp_dir(),
+    )
+    .with_sidecar_events(peer.clone())
+    .with_lifecycle(SidecarLifecycle::Resident);
+    let connection = StdioSidecarConnection::new(cfg);
+    for expected in ["ok", "cancelled"] {
+        let raw = connection.invoke("model_probe", "{}").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap()["text"],
+            expected
+        );
+    }
+    let start = Instant::now();
+    while !peer.cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(peer.cancel.load(Ordering::SeqCst));
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(connection.active_request_count(), 0);
+    tiangong_plugin_runtime::test_support::finish_stdio_connection(
+        &connection,
+        tiangong_plugin_runtime::test_support::can_terminate_child_processes(),
+    );
+}

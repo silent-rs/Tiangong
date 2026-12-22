@@ -1376,6 +1376,8 @@ export interface RemotePairing {
 
 /// 插件设置页贡献项。
 export interface PluginStatus {
+  /** 清单声明的模型访问需求；不是独立的授权开关。 */
+  model_access?: 'catalog' | 'invoke' | 'config';
   id: string;
   name: string;
   description?: string;

@@ -35,6 +35,7 @@ pub mod events;
 mod inventory;
 mod keepalive;
 mod loader;
+pub mod model_service;
 pub(crate) mod reverify;
 pub mod tool_icons;
 pub mod tool_titles;
@@ -324,8 +325,33 @@ pub(crate) struct LoadedPlugin {
     pub(crate) enabled: bool,
 }
 
+/// 仅用于插件管理展示声明的需求，不作为运行时权限凭据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginModelAccess {
+    Config,
+    Invoke,
+    Catalog,
+}
+
+impl PluginModelAccess {
+    fn declared(manifest: &PluginManifest) -> Option<Self> {
+        if manifest.has_permission("model-config.read") {
+            Some(Self::Config)
+        } else if manifest.has_permission("model.invoke") {
+            Some(Self::Invoke)
+        } else if manifest.has_permission("model.list") {
+            Some(Self::Catalog)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PluginStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_access: Option<PluginModelAccess>,
     pub id: String,
     pub name: String,
     /// 插件描述（manifest.description）；None 表示未声明。
@@ -568,8 +594,35 @@ impl crate::sidecar::SidecarAccess for RegistrySidecarAccess {
 /// 传输层通知事件的注册表实现：工具恢复直接分发，prompt 与工具规格变更
 /// 走重取流程（阻塞 I/O，由传输层在读循环外另起线程调用）。
 #[derive(Debug)]
-pub(crate) struct RegistrySidecarEvents;
+pub(crate) struct RegistrySidecarEvents {
+    pub directory: PathBuf,
+    pub version: String,
+    pub permissions: Vec<String>,
+}
 impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
+    fn host_call(
+        &self,
+        plugin: &str,
+        connection: &str,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let permission = if method == "model.list" {
+            "model.list"
+        } else {
+            "model.invoke"
+        };
+        if !self.permissions.iter().any(|p| p == permission)
+            || plugin_install_directory(plugin).as_ref() != Some(&self.directory)
+            || !plugin_manifest(plugin).is_some_and(|m| m.version == self.version)
+        {
+            bail!("插件实例无权使用此模型能力");
+        }
+        model_service::call(plugin, connection, method, payload)
+    }
+    fn disconnected(&self, plugin: &str, connection: &str) {
+        model_service::disconnect(plugin, connection);
+    }
     fn tools_recovered(&self, plugin_id: &str, payload: &str) {
         dispatch_tools_recovered(plugin_id, payload);
     }

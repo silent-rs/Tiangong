@@ -220,6 +220,17 @@ pub struct IpcAuth {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcFrame {
     Auth(IpcAuth),
+    /// stdio 反向请求；与普通插件请求独立编号，身份由宿主连接绑定。
+    HostCall {
+        request_id: String,
+        method: String,
+        payload: serde_json::Value,
+    },
+    HostReply {
+        request_id: String,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    },
     Request(IpcRequest),
     /// 请求级取消控制帧；不占用普通请求并发配额。
     Cancel {

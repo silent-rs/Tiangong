@@ -265,6 +265,49 @@ example-plugin/
 
 不需要 sidecar 的插件应删除整个 `sidecar` 字段，并可将 `permissions` 留空。
 
+### 使用天工模型（原生 Provider v1）
+
+插件只需模型推理时，使用这套接口，**不要**申请 `model-config.read` 或复制密钥。普通插件和官方插件使用相同的模型权限；安装和进程启动仍遵守各自的验签、信任与沙箱规则。
+
+| 权限 | 方法 | 边界 |
+|---|---|---|
+| `model.list` | `model.list` | 返回 Chat 目录的 `id`、注册名 `name`、供应商 `provider`、厂商模型 ID `model_id`、显示名 `label`、默认标识、能力和上下文窗口；不含 URL、密钥或认证头。|
+| `model.invoke` | `model.invoke`、`model.next`、`model.cancel` | 仅已启用且声明该权限的插件可用。桌面和无界面宿主均不弹出模型审批；停用、卸载、升级或重载会取消未完成的调用。|
+
+「设置 → 插件管理 → 已安装」为声明 `model.invoke` 或 `model-config.read` 的插件显示「使用天工 LLM」标签，仅作提示，不设单独的授权开关。仅声明 `model.list` 的插件只能读取目录，不显示该标签。`model_requirements` 只描述能力依赖，不授予调用权限。
+
+Rust stdio Sidecar 在 `plugin.json` 声明 `sidecar.invoke`、`model.list`、`model.invoke`，依赖 `tiangong-plugin-sidecar` 的 `host-model` 特性。在握手完成后的业务处理里：
+
+```rust
+use tiangong_plugin_sidecar::host_model;
+
+let model = host_model::resolve(None).await?; // None 解析当前默认 Chat，Some(id) 严格选定
+// 有独立 Agent 的插件：在原有 builder 上调用 .model_provider(model)，
+// 空闲时用 core.switch_model(host_model::resolve(Some(id)).await?)? 切换。
+// 只做一次推理，不需要创建 Core：
+let answer = model.bind("my-session")?.stream(messages)?.collect_text().await?;
+```
+
+保存偏好时仅存不透明 `id`，不要把展示名、原始模型 ID 或密钥当引用。默认路由需重新跟随时再次 `resolve(None)`。指定项失效则提示重新选择，不自动替换。调用前可 `host_model::list().await?`。也可通过 `HostModelProvider` 的 `LlmProvider::stream` 或 `complete` 直接消费一次通用 `ProviderRequest`。Rust SDK 丢弃未完成流会自动发送取消。
+
+纯 UI 插件使用 `bridge.call` 和上述两项模型权限，`@tiangong/plugin-sdk` 提供 `createHostModels(bridge)`：
+
+```ts
+const models = createHostModels(bridge);
+const entries = await models.list();
+const request = { messages: [{ role: 'user' as const, content: [{ text: '你好' }] }] };
+for await (const event of models.stream(request, signal)) {
+  if (typeof event === 'object' && 'TextDelta' in event) show(event.TextDelta);
+}
+// 或 await models.complete(request, signal)，得到完整事件数组。
+```
+
+**原生传输契约**：不是 OpenAI 网关，也不经过宿主 Agent。stdio 使用扩展帧 `host_call { request_id, method, payload }` 和 `host_reply { request_id, result, error }`，UI 使用同名桥接方法。`request_id` 仅关联单次 RPC；生成任务用调用方产生的 `id`（1–96 字符，ASCII 字母、数字、连字符）。
+
+1. `model.invoke { id, request, expected? }`：新版 Rust SDK 绑定模型时附带 `expected: { provider, model }`，仅用来拒绝已改绑的引用，路由仍由宿主查表。`request` 为 `tiangong_llm::request::ProviderRequest`，`model` 填目录 ID 或空串（默认），不允许 `metadata`，`max_tokens` 范围 1–131072。返回 `accepted` 仅表示受理，执行结果随流返回。
+2. `model.next { id }` → `{ events, done, error, retryable }`，按顺序批量返回 `ProviderStreamEvent`。空批次稍后再取；`MessageEnd` 后仍可能有用量，读到 `done` 才结束。工具由调用方执行，宿主不执行工具、不持久化消息。调用方拥有重试和取消，宿主按请求只调用一次厂商 Provider，关闭其生成重试；认证刷新和连接建立回退仍按已有适配器处理。
+3. `model.cancel { id }` 释放本连接的任务；断连、停用或闲置 30 秒也会终止未完成请求。每插件最多 3 个任务，单次最多 300 秒，请求与事件总输出各限 4 MiB。宿主按插件隔离会话缓存键，并只统计供应商上报的用量。旧宿主或 TCP 插件不提供该反向通道，不回退读取模型文件。
+
 ### 工具展示信息（`tool_icons` / `tool_titles`）
 
 工具插件的界面展示信息由插件在清单中自行声明，宿主各端（桌面前端、CLI）经运行时查询使用：

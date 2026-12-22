@@ -4734,10 +4734,7 @@ fn seed_missing_session(session_id: &str) {
     cache_put_missing(session_id, Instant::now());
 }
 
-/// 桥接调用：`method` 按命名空间路由。
-///
-/// `plugin-dev.*` 含构建（可长达数分钟）与安装原生确认（等待用户点击），
-/// 经 spawn_blocking 执行，避免阻塞 tokio worker。
+/// 桥接调用：宿主校验窗口与工作区归属，由 Plugin Runtime 选择执行线程。
 #[tauri::command]
 pub async fn bridge_call(
     webview: tauri::Webview,
@@ -4786,63 +4783,43 @@ pub async fn bridge_call(
     } else {
         None
     };
-    // plugin-dev.* / dialog.*：可能长时间阻塞（构建、等待用户确认）。
-    // webview.*：协作原语同步等待页面加载（可达数十秒），webview 原语需要
-    // 获取浏览器状态锁并可能同步等待主线程——放到阻塞线程，避免并发调用
-    // 占满 tokio 工作线程拖垮整个 app。
-    // window-anchor.* 等待桌面主线程；sidecar.* 可能同步等待本地进程。
-    if method.starts_with("plugin-dev.")
-        || method.starts_with("dialog.")
-        || method.starts_with("webview.")
-        || method.starts_with("window-anchor.")
-        || method.starts_with("sidecar.")
-    {
-        let label = webview.label().to_owned();
-        let app = webview.app_handle().clone();
-        let native_session = if method == "sidecar.syncAnchor" {
-            Some(session_id.ok_or("缺少原生窗口会话")?)
+    let label = webview.label().to_owned();
+    let app = webview.app_handle().clone();
+    let native_session = if method == "sidecar.syncAnchor" {
+        Some(session_id.ok_or("缺少原生窗口会话")?)
+    } else {
+        None
+    };
+    tiangong_plugin_runtime::bridge::dispatch_call(method, move |method| {
+        let payload = if let Some(session) = native_session {
+            match crate::plugin_popout::native_sync_payload(
+                &app,
+                &label,
+                &plugin_id,
+                &session,
+                instance_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("缺少原生窗口实例"))?,
+                &payload,
+            )
+            .map_err(anyhow::Error::msg)?
+            {
+                Some(payload) => payload,
+                None => return Ok(r#"{"mode":"hidden","follow":true}"#.to_owned()),
+            }
         } else {
-            None
+            payload
         };
-        return tokio::task::spawn_blocking(move || {
-            let payload = if let Some(session) = native_session {
-                match crate::plugin_popout::native_sync_payload(
-                    &app,
-                    &label,
-                    &plugin_id,
-                    &session,
-                    instance_id
-                        .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("缺少原生窗口实例"))?,
-                    &payload,
-                )
-                .map_err(anyhow::Error::msg)?
-                {
-                    Some(payload) => payload,
-                    None => return Ok(r#"{"mode":"hidden","follow":true}"#.to_owned()),
-                }
-            } else {
-                payload
-            };
-            crate::plugin_popout::with_bridge_window(label, instance_id, || {
-                tiangong_plugin_runtime::bridge_call_with_workspace(
-                    &plugin_id,
-                    &method,
-                    &payload,
-                    authoritative_workspace.as_deref(),
-                )
-            })
+        crate::plugin_popout::with_bridge_window(label, instance_id, || {
+            tiangong_plugin_runtime::bridge_call_with_workspace(
+                &plugin_id,
+                method,
+                &payload,
+                authoritative_workspace.as_deref(),
+            )
         })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string());
-    }
-    tiangong_plugin_runtime::bridge_call_with_workspace(
-        &plugin_id,
-        &method,
-        &payload,
-        authoritative_workspace.as_deref(),
-    )
+    })
+    .await
     .map_err(|error| error.to_string())
 }
 

@@ -116,7 +116,7 @@ impl ContextCompression {
         notify_started(ctx);
         Self {
             task: start_task(
-                ContextCompressor::new(ctx.session.clone(), ctx.client.clone()),
+                ContextCompressor::new(ctx.session.clone(), ctx.client().clone()),
                 organizer,
                 observed_tokens,
                 compression_split_point(&ctx.session),
@@ -347,7 +347,7 @@ pub(crate) async fn run_manual_context_compression(
     let observed_tokens = ctx.session.current_tokens;
     let organizer = ContextOrganizer::new(ctx.context_limit);
 
-    let compressor = ContextCompressor::new(ctx.session.clone(), ctx.client.clone());
+    let compressor = ContextCompressor::new(ctx.session.clone(), ctx.client().clone());
     if !compressor.has_pending_messages() {
         notify_result(&ctx, ContextCompressAction::Noop);
         return ManualCompressionOutcome::Noop;
@@ -783,7 +783,7 @@ mod tests {
             ..Default::default()
         });
         let ctx = TurnContext::builder()
-            .client(client)
+            .model(client)
             .session(session)
             .stream_tx(stream_tx)
             .plugins(Vec::new())

@@ -14,8 +14,8 @@ use crate::config::agent::AgentConfig;
 use crate::core::plugin::Plugin;
 use crate::session::{Message, MessageRole, Session};
 use crate::tools::extension::ToolOverrideHandler;
-use tiangong_llm::SingleProviderClient;
 use tiangong_llm::tool::ToolSpec;
+use tiangong_llm::{ModelHandle, SingleProviderClient};
 use tiangong_types::{StreamEvent, TurnStatus};
 
 use typed_builder::TypedBuilder;
@@ -40,8 +40,9 @@ pub struct TurnContext {
     /// 计时从该值起累计，最终写回起轮消息的是整轮（失败前 + 接续后）的总时长。
     #[builder(default)]
     pub(crate) resumed_elapsed_ms: u64,
-    /// 模型请求客户端
-    pub client: SingleProviderClient,
+    /// 本轮绑定的模型快照
+    #[builder(setter(into))]
+    pub model: ModelHandle,
     /// 本轮会话（turn 期间独占,turn 结束时取回落盘）
     pub session: Session,
     /// 本轮内部事件发送端。
@@ -138,18 +139,18 @@ impl TurnContext {
 
     /// 发布后续请求的不可变配置快照；旧请求/派生压缩客户端不受影响。
     pub(crate) fn configure_client(&mut self) {
-        let mut options = self.client.options().clone();
+        let mut options = self.client().options().clone();
         options.tools = self.tools.clone();
         options.reasoning_effort = self.agent_config.reasoning_effort;
         options.max_output_tokens =
-            crate::config::max_output::max_output_tokens(self.client.model_name());
+            crate::config::max_output::max_output_tokens(&self.model.selection.key.model);
         options.cache_key = Some(self.session.id.clone());
-        self.client = self.client.clone().with_options(options);
+        self.model.set_options(options);
     }
     // ===== 能力 accessor =====
 
     pub fn client(&self) -> &SingleProviderClient {
-        &self.client
+        self.model.client()
     }
 
     pub fn agent_config(&self) -> &AgentConfig {

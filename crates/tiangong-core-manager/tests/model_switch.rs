@@ -136,7 +136,7 @@ async fn 模型不同时先压缩再切换() {
 
     let before = {
         let registry = manager.registry();
-        registry.get("switch-ok").unwrap().current_endpoint().model
+        registry.get("switch-ok").unwrap().current_model_key().model
     };
     assert_eq!(before, "model-a", "初始模型来自 Session.model_ref");
 
@@ -157,7 +157,7 @@ async fn 模型不同时先压缩再切换() {
     // 模型已切换。
     let after = {
         let registry = manager.registry();
-        registry.get("switch-ok").unwrap().current_endpoint().model
+        registry.get("switch-ok").unwrap().current_model_key().model
     };
     assert_eq!(after, "model-b");
     manager.retire_core("switch-ok", true).await.unwrap();
@@ -201,7 +201,7 @@ async fn 压缩失败仍继续切换模型() {
         registry
             .get("compact-fail")
             .unwrap()
-            .current_endpoint()
+            .current_model_key()
             .model
     };
     assert_eq!(current, "model-b", "压缩失败后仍应切换到目标模型");
@@ -237,7 +237,7 @@ async fn 无可整理历史时零模型调用直接切换() {
         registry
             .get("empty-history")
             .unwrap()
-            .current_endpoint()
+            .current_model_key()
             .model
     };
     assert_eq!(current, "model-b");
@@ -269,13 +269,13 @@ fn 默认模型变化时目标随之变化() {
 
     // None = 跟随默认：解析结果应是当前默认模型。
     let first = manager.resolve_turn_model(None).unwrap();
-    assert_eq!(first.model, "model-a");
+    assert_eq!(first.key.model, "model-a");
 
     // 默认改为 model-b 后，同样的 None 解析出不同目标——这正是不能直接
     // 用 None 与当前模型比较的原因。
     seed_models(&dir, "http://unused.invalid", "model-b");
     let second = manager.resolve_turn_model(None).unwrap();
-    assert_eq!(second.model, "model-b");
+    assert_eq!(second.key.model, "model-b");
 }
 
 /// 投递未携带模型选择（插件 sendText、队列放行等）时沿用会话已记录的
@@ -313,7 +313,7 @@ async fn 未携带模型的投递沿用会话选择而非路由默认() {
         registry
             .get("keep-session-model")
             .unwrap()
-            .current_endpoint()
+            .current_model_key()
             .model
     };
     assert_eq!(current, "model-b", "未携带模型时应沿用会话选择 model-b");
@@ -341,7 +341,7 @@ async fn core重建后从会话恢复目标模型() {
         registry
             .get("restore-model")
             .unwrap()
-            .current_endpoint()
+            .current_model_key()
             .model
     };
     assert_eq!(
@@ -378,7 +378,7 @@ async fn 失效引用不静默回退默认且重选有效模型仍识别为切�
 
     let current = {
         let registry = manager.registry();
-        registry.get("stale-ref").unwrap().current_endpoint()
+        registry.get("stale-ref").unwrap().current_model()
     };
     assert!(
         !current.is_usable(),
@@ -404,7 +404,7 @@ async fn 失效引用不静默回退默认且重选有效模型仍识别为切�
     );
     let after = {
         let registry = manager.registry();
-        registry.get("stale-ref").unwrap().current_endpoint().model
+        registry.get("stale-ref").unwrap().current_model_key().model
     };
     assert_eq!(after, "model-a");
     manager.retire_core("stale-ref", true).await.unwrap();
@@ -448,7 +448,7 @@ async fn 会话执行中拒绝切换模型() {
         registry
             .get("busy-switch")
             .unwrap()
-            .current_endpoint()
+            .current_model_key()
             .model
     };
     assert_eq!(current, "model-a", "拒绝切换后保持旧模型");
@@ -520,11 +520,73 @@ async fn 同名模型跨服务端切换仍先压缩再切换() {
     );
     let current = {
         let registry = manager.registry();
-        registry.get("same-name").unwrap().current_endpoint()
+        registry.get("same-name").unwrap().current_model()
     };
-    assert_eq!(current.model, "qwen3-max");
-    assert_eq!(current.base_url, new_server.uri(), "端点应指向新服务端");
+    assert_eq!(current.key.model, "qwen3-max");
+    assert_eq!(current.key.provider, "new", "模型必须指向新供应商");
     manager.retire_core("same-name", true).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 同网关同名模型按所选供应商发送且不压缩() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply("收到"))
+        .mount(&server)
+        .await;
+    let provider = |tenant: &str| {
+        serde_json::json!({
+            "base_url": server.uri(), "api_key": format!("mock-{tenant}"),
+            "protocol": "openai_chat_completions", "timeout_ms": 60000,
+            "headers": {"x-tenant": tenant}
+        })
+    };
+    let config = serde_json::json!({
+        "providers": {"a": provider("a"), "b": provider("b")},
+        "models": {
+            "first": {"provider":"a", "model":"shared", "capabilities":["chat"]},
+            "second": {"provider":"b", "model":"shared", "capabilities":["chat"], "context_window":64000}
+        },
+        "routing": {"chat":"first"}
+    });
+    std::fs::write(dir.path().join("models.json"), config.to_string()).unwrap();
+    let id = "same-gateway";
+    seed_session(&dir, id, Some("first"));
+    let manager = manager_at(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager
+        .ensure_core(id, CoreConfig::default(), "/tmp".into(), None, tx, Vec::new)
+        .await
+        .unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    manager
+        .deliver_user_message(
+            id,
+            AgentInputKind::prepared_with_id(
+                "route-test",
+                vec![tiangong_types::ContentBlock::text("check-tenant-route")],
+            )
+            .with_model_ref(Some("second".into())),
+        )
+        .await
+        .unwrap();
+    let events = collect_events_until_done(&rx);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, tiangong_types::StreamEvent::ModelSwitchStarted { .. }))
+    );
+    let requests = server.received_requests().await.unwrap();
+    let turn = requests
+        .iter()
+        .find(|r| String::from_utf8_lossy(&r.body).contains("check-tenant-route"))
+        .unwrap();
+    assert_eq!(turn.headers["x-tenant"], "b");
+    assert!(turn.headers["authorization"] == "Bearer mock-b");
+    assert_eq!(manager.session_context_limit(id), Some(64000));
+    assert_eq!(manager.load_session(id).unwrap().summary_up_to, 0);
+    manager.retire_core(id, true).await.unwrap();
 }
 
 /// 两个注册表条目指向同一服务端的同一模型时，不得判为切换。
@@ -608,7 +670,7 @@ async fn 切换在压缩进入终态后才发生() {
         !core.is_busy(),
         "返回时压缩任务必须已进入终态，任务槽已释放"
     );
-    assert_eq!(core.current_endpoint().model, "model-b");
+    assert_eq!(core.current_model_key().model, "model-b");
     let session = manager.load_session("await-terminal").unwrap();
     assert!(session.summary_up_to > 0, "慢压缩应等到收敛而不是被跳过");
     manager.retire_core("await-terminal", true).await.unwrap();
@@ -666,7 +728,7 @@ async fn 上下文窗口随模型切换同步生效() {
 
     let before = {
         let registry = manager.registry();
-        registry.get("window-follow").unwrap().current_endpoint()
+        registry.get("window-follow").unwrap().current_model()
     };
     assert_eq!(before.context_window, Some(400_000), "初始窗口来自当前模型");
 
@@ -680,7 +742,7 @@ async fn 上下文窗口随模型切换同步生效() {
 
     let after = {
         let registry = manager.registry();
-        registry.get("window-follow").unwrap().current_endpoint()
+        registry.get("window-follow").unwrap().current_model()
     };
     assert_eq!(
         after.context_window,
@@ -690,9 +752,8 @@ async fn 上下文窗口随模型切换同步生效() {
     // 窗口不属于模型身份：仅窗口不同不触发切换。
     let mut same_model_wider = after.clone();
     same_model_wider.context_window = Some(400_000);
-    assert!(after.is_same_model(&same_model_wider));
-    // 往返不丢失。
-    assert_eq!(after.to_resolved().context_window, Some(32_768));
+    assert!(after.key == same_model_wider.key);
+    assert_eq!(manager.session_context_limit("window-follow"), Some(32_768));
     manager.retire_core("window-follow", true).await.unwrap();
 }
 
@@ -748,9 +809,9 @@ async fn 模型解析失败不投递消息且保持当前模型() {
     // Core 仍在且模型未变。
     let current = {
         let registry = manager.registry();
-        registry.get("bad-model").unwrap().current_endpoint()
+        registry.get("bad-model").unwrap().current_model()
     };
-    assert_eq!(current.model, "model-a", "失败后仍保持原模型");
+    assert_eq!(current.key.model, "model-a", "失败后仍保持原模型");
     assert!(
         server.received_requests().await.unwrap().is_empty(),
         "解析失败不应触发任何模型调用"
@@ -787,9 +848,9 @@ async fn 投递用户消息时自动完成模型切换() {
     // 切换已在投递路径内完成。
     let current = {
         let registry = manager.registry();
-        registry.get("deliver-switch").unwrap().current_endpoint()
+        registry.get("deliver-switch").unwrap().current_model()
     };
-    assert_eq!(current.model, "model-b", "投递路径内部应完成模型切换");
+    assert_eq!(current.key.model, "model-b", "投递路径内部应完成模型切换");
     // 用户选择已记录，供前端回显。
     let session = manager.load_session("deliver-switch").unwrap();
     assert_eq!(session.model_ref.as_deref(), Some("model-b"));
@@ -886,7 +947,7 @@ async fn 执行中的引导消息跳过模型编排且投递成功() {
         registry
             .get("busy-inject")
             .unwrap()
-            .current_endpoint()
+            .current_model_key()
             .model
     };
     assert_eq!(current, "model-a", "执行中沿用当前模型，不做切换");
@@ -994,9 +1055,9 @@ async fn 新对话首次选定模型不触发切换编排() {
     // 新 Core 出生即目标模型，投递前比较已经一致。
     {
         let registry = manager.registry();
-        let current = registry.get("first-send").unwrap().current_endpoint();
+        let current = registry.get("first-send").unwrap().current_model();
         assert_eq!(
-            current.model, "model-b",
+            current.key.model, "model-b",
             "新 Core 应直接以本次发送的目标模型初始化"
         );
     }
@@ -1128,7 +1189,7 @@ async fn 有回复历史后首次选定模型仍走切换编排() {
         registry
             .get("late-select")
             .unwrap()
-            .current_endpoint()
+            .current_model_key()
             .model
     };
     assert_eq!(current, "model-b");

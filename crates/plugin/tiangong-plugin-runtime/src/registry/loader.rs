@@ -100,6 +100,7 @@ pub fn list_plugins(_storage_root: &Path, runtime: RuntimeKind) -> Vec<PluginSta
                 // 展示名优先级：清单 name（静态声明）→ id 兜底。
                 name: manifest.name.clone().unwrap_or_else(|| manifest.id.clone()),
                 description: manifest.description.clone(),
+                model_access: PluginModelAccess::declared(manifest),
                 manifest_version: manifest.version.clone(),
                 loaded_version: None,
                 state: state.to_string(),
@@ -122,6 +123,7 @@ pub fn list_plugins(_storage_root: &Path, runtime: RuntimeKind) -> Vec<PluginSta
                 id: entry.id.clone(),
                 name: entry.name.clone(),
                 description: None,
+                model_access: None,
                 manifest_version: entry.manifest_version.clone().unwrap_or_default(),
                 loaded_version: None,
                 state: "invalid".to_string(),
@@ -1136,6 +1138,7 @@ pub(crate) fn list_plugin_status_without_preload(
         id: manifest.id.clone(),
         name: manifest.name.clone().unwrap_or_else(|| manifest.id.clone()),
         description: manifest.description.clone(),
+        model_access: PluginModelAccess::declared(manifest),
         manifest_version: manifest.version.clone(),
         loaded_version: None,
         state: state.to_string(),
@@ -1151,6 +1154,26 @@ pub(crate) fn list_plugin_status_without_preload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_access_reports_declared_permissions_not_model_requirements() {
+        for (permissions, expected) in [
+            (vec![], None),
+            (vec!["model.list"], Some("catalog")),
+            (vec!["model.invoke"], Some("invoke")),
+            (vec!["model.list", "model.invoke"], Some("invoke")),
+            (vec!["model-config.read"], Some("config")),
+        ] {
+            let manifest = serde_json::from_value(serde_json::json!({
+                "schema_version": 2, "id": "example", "version": "0.1.0",
+                "permissions": permissions,
+                "model_requirements": [{"kind": "chat", "required": false}]
+            }))
+            .unwrap();
+            let access = serde_json::to_value(PluginModelAccess::declared(&manifest)).unwrap();
+            assert_eq!(access, serde_json::json!(expected));
+        }
+    }
 
     #[test]
     fn tool_specs_响应解析_形状与回退() {

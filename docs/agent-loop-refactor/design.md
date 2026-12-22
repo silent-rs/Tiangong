@@ -42,7 +42,8 @@ TiangongCore::deliver
 | --- | --- |
 | `core/mod.rs` | `TiangongCore` 对外入口；加载 Session、构建 `TurnContext`、空闲起轮、运行中投递命令、空闲期维护与关闭 |
 | `shared_runtime.rs` | 共享 Tokio runtime；turn task 注册、启动、命令投递、活动查询、取消与等待 |
-| `turn_context.rs` | 单个 turn 所需的 Session、模型客户端、插件、工具、配置与事件发送端 |
+| `turn_runtime.rs` | 注入共享模型服务，在起轮时绑定模型快照和会话级传输缓存 |
+| `turn_context.rs` | 单个 turn 所需的 Session、模型句柄、插件、工具、配置与事件发送端 |
 | `react/turn.rs` | 单轮生命周期、执行结果提交、插件通知、终态和最终持久化 |
 | `react/execute.rs` | 当前 turn 内的 Agent Loop：模型请求、工具调用、阶段切换和命令仲裁 |
 | `react/command.rs` | 活动 turn 的命令处理；用户引导消息通过 `save_user_message_and_restart` 保存并重启分析 |
