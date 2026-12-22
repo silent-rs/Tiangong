@@ -391,6 +391,7 @@ async fn infer(
     while let Some(event) = stream.next().await {
         let event = event.map_err(classify)?;
         match &event {
+            Event::Error(message) if overflow(message) => return Err(OVERFLOW),
             Event::Error(_) => return Err(FAILED),
             Event::MessageEnd { .. } => terminal = true,
             Event::Usage(u) => {
@@ -421,7 +422,22 @@ async fn infer(
 
 // 不转发可能含上游正文、URL 或凭据的错误，保留调用方的重试判断。
 const TEMPORARY: &str = "上游暂时不可用";
+fn overflow(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "maximum context length",
+        "prompt is too long",
+    ]
+    .iter()
+    .any(|code| message.contains(code))
+}
+const OVERFLOW: &str = "context_length_exceeded";
 fn classify(e: tiangong_llm::error::LlmError) -> &'static str {
+    if overflow(&e.to_string()) {
+        return OVERFLOW;
+    }
     if e.is_retryable() {
         TEMPORARY
     } else {
@@ -435,6 +451,29 @@ mod tests {
     use super::*;
     use tiangong_llm::ProviderProtocol;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[test]
+    fn overflow_signal_reaches_core_without_upstream_details() {
+        use tiangong_llm::error::LlmError;
+        for text in [
+            "context_length_exceeded",
+            "context_window_exceeded",
+            "Maximum context length",
+            "prompt is too long",
+        ] {
+            let upstream = format!("private body {text} mock-private");
+            assert_eq!(
+                classify(LlmError::InvalidRequest(upstream.clone())),
+                OVERFLOW
+            );
+            assert_eq!(classify(LlmError::Stream(upstream)), OVERFLOW);
+        }
+        assert_ne!(
+            classify(LlmError::Authentication("mock-private".into())),
+            OVERFLOW
+        );
+        assert_eq!(classify(LlmError::Timeout(10)), TEMPORARY);
+    }
 
     #[test]
     fn catalog_groups_by_provider_then_key_without_merging_duplicate_labels() {
