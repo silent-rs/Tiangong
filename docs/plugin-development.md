@@ -287,6 +287,31 @@ impl ManagerAware for Service {
 ```
 
 业务请求中可用 `self.manager.get()` 检查是否已注入，并将 `manager.plugin()` 放入插件自己创建的 Core 的 `.plugins(...)`。当前 stdio 仅提供按需注入，不发布 Worker 工具。进程内接入 `WorkerPort` 时可提供派工、控制和查询。插件不提供工作区审批入口，接入不会授予目录访问权。TCP、未注册 Manager 的宿主及旧宿主不会注入。
+### 使用宿主只读工具（ToolProvider v1）
+
+这是插件**消费**工具的接口，不是为宿主提供工具的 `tool.provide` / `tool.resolve`。宿主显式安装 `ToolProvider` 后才可用；不透传任意插件操作。Rust stdio Sidecar 使用 `tiangong-plugin-sidecar` 的 `host-tools` 特性，UI 使用 `bridge.call` 和 `createHostTools(bridge)`。除对应入口权限外，按用途声明：
+
+- `tool.list` → `tool.list {}` 返回按权限过滤的 `ToolSpec[]`，没有项目或会话数据。
+- `tool.invoke` → `tool.invoke {id,name,arguments}`、`tool.next {id}`、`tool.cancel {id}`。调用返回 `accepted`，轮询返回 `{done:false}` 或终态 `{done:true,result}` / `{done:true,error}`。同一插件一次一个任务，15 秒无轮询或 120 秒到期；请求上限 16 KiB，结果上限 128 KiB。调用方取消、断线或插件停用、换代后不得继续取结果。原生确认窗口可能仍需关闭，迟到的批准不生效。
+- `workspace.read` → `workspace_current`（默认工作区）、`workspace_list`、`workspace_search {query}`、`workspace_read {workspace,path}`。仅默认及已确认工作区，搜索根和直接子目录；只读项目根或 `docs` 中的 README、TODO、PLAN、PROGRESS、STATUS、ROADMAP、进度、计划（md/txt，32 KiB）。不允许任意绝对路径、隐藏路径、软链接。引用不是访问凭证。
+- `session.read` → `session_list`、`session_search {query}` 按标题查找，最多 20 条；`session_history {session}` 单独确认，最近 12 条用户输入与最终回复，每条最多 1600 字符。没有推理内容、工具结果或原始会话文件。
+- 官方文件插件可用时额外提供 `current_time {}`。桌面端每次实际调用均须原生确认，资料可能进入插件对话、历史和所选模型。未授权或旧宿主应降级，不得让模型自己决定批准。
+
+```rust
+use tiangong_plugin_sidecar::host_tools;
+let tools = host_tools::list().await?;
+if tools.iter().any(|t| t.name == "workspace_search") {
+    let projects = host_tools::invoke("workspace_search", serde_json::json!({"query":"demo"})).await?;
+}
+```
+
+```ts
+const tools = createHostTools(bridge);
+const specs = await tools.list();
+if (specs.some(t => t.name === 'workspace_search')) {
+  const projects = await tools.invoke('workspace_search', { query: 'demo' });
+}
+```
 
 ### 使用天工模型（原生 Provider v1）
 

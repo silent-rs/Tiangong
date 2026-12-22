@@ -39,6 +39,7 @@ pub mod manager_service;
 pub mod model_service;
 pub(crate) mod reverify;
 pub mod tool_icons;
+pub mod tool_provider;
 pub mod tool_titles;
 mod views;
 
@@ -592,18 +593,25 @@ impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
         let permission = match method {
             "model.list" => "model.list",
             "model.invoke" | "model.next" | "model.cancel" => "model.invoke",
-            _ => bail!("不支持的宿主调用方法"),
+            "tool.list" => "tool.list",
+            "tool.invoke" | "tool.next" | "tool.cancel" => "tool.invoke",
+            _ => bail!("不支持的宿主服务"),
         };
         if !self.permissions.iter().any(|p| p == permission)
             || plugin_install_directory(plugin).as_ref() != Some(&self.directory)
-            || !plugin_manifest(plugin).is_some_and(|m| m.version == self.version)
+            || !plugin_manifest(plugin)
+                .is_some_and(|m| m.version == self.version && m.permissions == self.permissions)
         {
-            bail!("插件实例无权使用此模型能力");
+            bail!("插件实例无权使用此宿主能力");
+        }
+        if method.starts_with("tool.") {
+            return tool_provider::call(plugin, connection, method, payload);
         }
         model_service::call(plugin, connection, method, payload)
     }
     fn disconnected(&self, plugin: &str, connection: &str) {
         model_service::disconnect(plugin, connection);
+        tool_provider::disconnect(plugin, connection);
     }
     fn tools_recovered(&self, plugin_id: &str, payload: &str) {
         dispatch_tools_recovered(plugin_id, payload);

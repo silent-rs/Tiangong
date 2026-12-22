@@ -38,6 +38,7 @@ docking = ["dep:block2", "dep:dispatch2", "dep:core-foundation", "dep:core-graph
 host-model = ["dep:tiangong-llm", "dep:futures-util"]
 # 可选：接收作用域受限的宿主 Manager，并可装载到插件自己的 Core。
 host-manager = ["dep:tiangong-core", "dep:tiangong-core-manager"]
+host-tools = ["dep:tiangong-llm"]
 
 [dev-dependencies]
 serial_test = { workspace = true }

@@ -525,3 +525,33 @@ export function createHostModels(bridge: HostBridge) {
     },
   };
 }
+
+/** 只列出宿主向本插件开放的工具；授权由宿主原生界面完成。 */
+export function createHostTools(bridge: HostBridge) {
+  const call = async (method: string, payload: unknown) => JSON.parse(await bridge.call(method, JSON.stringify(payload)));
+  return {
+    list: (): Promise<Array<{ name: string; description: string; input_schema: Record<string, unknown> }>> => call('tool.list', {}),
+    async invoke(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+      signal?.throwIfAborted();
+      const id = crypto.randomUUID();
+      let done = false;
+      try {
+        const response = await call('tool.invoke', { id, name, arguments: args });
+        if (!response.accepted) throw Error('工具请求未受理');
+        while (true) {
+          signal?.throwIfAborted();
+          const view = await call('tool.next', { id });
+          signal?.throwIfAborted();
+          if (view.done) {
+            done = true;
+            if (view.error) throw Error(view.error);
+            return view.result;
+          }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      } finally {
+        if (!done) await call('tool.cancel', { id }).catch(() => {});
+      }
+    },
+  };
+}

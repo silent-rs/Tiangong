@@ -652,6 +652,7 @@ fn run_gui() {
                     identity.plugin_id == "plugin-creator" && identity.official_signed
                 },
             ));
+            tiangong_app::plugin_tools::install(app.handle().clone())?;
             // 3) 收件箱导入确认 = 宿主原生对话框征求用户批准（fail-closed：
             //    对话框不可用、用户拒绝或关闭均视为拒绝）。inbox 产物来源
             //    不受控（沙箱内进程可写收件箱），授权依据只能是用户本人
