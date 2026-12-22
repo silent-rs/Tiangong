@@ -327,8 +327,13 @@ it('受信任插件按需挂载输入区：仅使用插件数据和操作，卸�
       };
       try { mountComponent('chat.composer', document.body, provider); } catch { target.dataset.foreign = 'blocked'; }
       try { mountComponent('unknown', target, provider); } catch { target.dataset.unknown = 'blocked'; }
+      const first = mountComponent('chat.composer', target, provider);
+      try { mountComponent('chat.composer', target, provider); } catch { target.dataset.duplicate = 'blocked'; }
+      first.dispose();
+      first.dispose();
       const view = mountComponent('chat.composer', target, provider);
       view.update(state);
+      first.update({ ...state, text: '旧绑定' });
       target.late = () => view.update(state);
     </script>`);
   await act(async () => {
@@ -338,6 +343,9 @@ it('受信任插件按需挂载输入区：仅使用插件数据和操作，卸�
   const target = host.shadowRoot!.querySelector<HTMLElement & { late(): void }>('#target')!;
   expect(target.dataset.foreign).toBe('blocked');
   expect(target.dataset.unknown).toBe('blocked');
+  expect(target.dataset.duplicate).toBe('blocked');
+  expect(target.querySelectorAll('slot')).toHaveLength(1);
+  expect(host.querySelectorAll('[data-stars-component]')).toHaveLength(1);
   const component = host.querySelector<HTMLElement>('[data-stars-component="chat.composer"]')!;
   expect(component.assignedSlot).toBe(target.querySelector('slot'));
   expect(component.textContent).toContain('总计 123');

@@ -195,6 +195,11 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         const dispose = () => {
           if (closed) return;
           closed = true;
+          // 主动卸载时释放对视图和回调的引用；宿主卸载时由外层统一清空，避免修改迭代中的数组。
+          if (!disposed) {
+            const index = cleanups.indexOf(dispose);
+            if (index !== -1) cleanups.splice(index, 1);
+          }
           try { view.dispose(); } finally { release(); }
         };
         registerCleanup(dispose);
