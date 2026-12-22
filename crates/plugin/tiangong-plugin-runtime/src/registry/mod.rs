@@ -325,8 +325,33 @@ pub(crate) struct LoadedPlugin {
     pub(crate) enabled: bool,
 }
 
+/// 仅用于插件管理展示声明的需求，不作为运行时权限凭据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginModelAccess {
+    Config,
+    Invoke,
+    Catalog,
+}
+
+impl PluginModelAccess {
+    fn declared(manifest: &PluginManifest) -> Option<Self> {
+        if manifest.has_permission("model-config.read") {
+            Some(Self::Config)
+        } else if manifest.has_permission("model.invoke") {
+            Some(Self::Invoke)
+        } else if manifest.has_permission("model.list") {
+            Some(Self::Catalog)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PluginStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_access: Option<PluginModelAccess>,
     pub id: String,
     pub name: String,
     /// 插件描述（manifest.description）；None 表示未声明。

@@ -4,9 +4,9 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tiangong_llm::{
@@ -19,14 +19,6 @@ const MAX_CALLS: usize = 3;
 const IDLE: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(300);
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-/// 仅由宿主安装；未安装（包括无交互宿主）拒绝推理。参数为插件 ID、版本、模型、供应商。
-pub type Confirm = Arc<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>;
-static CONFIRM: OnceLock<Confirm> = OnceLock::new();
-pub fn set_confirm(confirm: Confirm) -> Result<()> {
-    CONFIRM
-        .set(confirm)
-        .map_err(|_| anyhow::anyhow!("模型授权回调已安装"))
-}
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -42,18 +34,8 @@ struct State {
 }
 #[derive(Default)]
 struct Client {
-    grants: HashSet<Grant>,
     jobs: HashMap<String, Job>,
-    consent: Arc<tokio::sync::Mutex<()>>,
     usage: u64,
-}
-#[derive(Hash, Eq, PartialEq, Clone)]
-struct Grant {
-    generation: u64,
-    version: String,
-    alias: String,
-    provider: String,
-    target: String,
 }
 struct Job {
     source: String,
@@ -65,7 +47,7 @@ enum Output {
     Event(Event),
     End(Option<&'static str>),
 }
-#[derive(Clone)]
+#[derive(PartialEq, Eq)]
 struct Identity {
     id: String,
     version: String,
@@ -91,7 +73,7 @@ fn identity(id: &str, permission: &str) -> Result<Identity> {
         root: super::storage_root_of(&p.directory).context("插件未安装")?,
     })
 }
-/// 同时撤销未完成的授权、运行中的任务以及排队的输出。
+/// 停用或换代时丢弃输出并关闭所有任务的取消通道。
 pub fn revoke(id: &str) {
     STATE.lock().unwrap().clients.remove(id);
 }
@@ -100,7 +82,7 @@ pub(crate) fn disconnect(id: &str, source: &str) {
         c.jobs.retain(|_, j| j.source != source);
     }
 }
-/// 当前授权周期内供应商上报的 token 合计；未上报的用量不估算。
+/// 当前启用周期内供应商上报的 token 合计；未上报的用量不估算。
 pub fn reported_tokens(id: &str) -> u64 {
     STATE.lock().unwrap().clients.get(id).map_or(0, |c| c.usage)
 }
@@ -148,31 +130,19 @@ fn item(id: String, name: &str, entry: &tiangong_llm::ModelEntry, is_default: bo
         "context_window": entry.context_window,
     })
 }
-fn resolve(
-    mut config: ModelsConfig,
-    model: &str,
-    who: &Identity,
-) -> Result<(Grant, ModelEndpoint)> {
+fn resolve(mut config: ModelsConfig, model: &str) -> Result<ModelEndpoint> {
     if !model.is_empty() && model != "default" {
         let key = model.strip_prefix("key:").context("无效模型引用")?;
         config
             .set_route_by_name(RoutingSlot::Chat, key)
             .map_err(|_| anyhow::anyhow!("模型不可用，请重新选择"))?;
     }
-    let entry = config
+    config
         .routing
         .get(&RoutingSlot::Chat)
         .filter(|m| usable(&config, m))
         .context("未配置可用的对话模型")?;
-    let endpoint = tiangong_config::default_chat_endpoint_at(&config).context("模型不可用")?;
-    let grant = Grant {
-        version: who.version.clone(),
-        generation: who.generation,
-        alias: model.into(),
-        provider: entry.provider.clone(),
-        target: endpoint.model_key(),
-    };
-    Ok((grant, endpoint))
+    tiangong_config::default_chat_endpoint_at(&config).context("模型不可用")
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,8 +183,8 @@ pub(crate) fn call(plugin: &str, source: &str, method: &str, payload: Value) -> 
                     && req.metadata.is_none(),
                 "模型请求参数无效"
             );
-            let (grant, endpoint) = resolve(config(), &req.model, &who)?;
-            start(who, source, invocation, grant, endpoint)?;
+            let endpoint = resolve(config(), &req.model)?;
+            start(who, source, invocation, endpoint)?;
             Ok(json!({"accepted":true}))
         }
         _ => poll(plugin, source, job_id(&payload)?, method == "model.cancel"),
@@ -265,13 +235,12 @@ fn start(
     who: Identity,
     source: &str,
     invocation: Invocation,
-    grant: Grant,
     endpoint: ModelEndpoint,
 ) -> Result<()> {
     let Invocation { id, request } = invocation;
     let (tx, rx) = mpsc::channel(128);
     let (stop, mut cancel) = watch::channel(());
-    let consent = {
+    {
         let mut state = STATE.lock().unwrap();
         let c = state.clients.entry(who.id.clone()).or_default();
         c.jobs.retain(|_, j| j.last_poll.elapsed() <= IDLE);
@@ -288,8 +257,7 @@ fn start(
                 _stop: stop,
             },
         );
-        c.consent.clone()
-    };
+    }
     // 任务完成后若调用方消失，也必须回收尚未消费的事件；旧计时器不能清除复用编号的新任务。
     let owner = who.id.clone();
     let mut expiry = cancel.clone();
@@ -317,16 +285,15 @@ fn start(
     });
     RUNTIME.spawn(async move {
         let run = async {
-            authorize(&who, &grant, &endpoint, &consent).await?;
-            // 确认期间配置或插件实例可能发生变化。按最新配置绑定，不能复用旧地址。
-            let current = identity(&who.id, "model.invoke").map_err(|_| "模型授权已撤销")?;
+            // 排队期间可能发生换代、停用或路由更新。发送前再次检查，不向旧端点发送数据。
+            let current =
+                identity(&who.id, "model.invoke").map_err(|_| "插件已停用或无模型调用权限")?;
             let config = tiangong_config::io::load_models_config_at(&current.root);
-            let (now, endpoint) =
-                resolve(config, &request.model, &current).map_err(|_| "模型配置已失效")?;
-            if grant != now || !active(&who.id, &consent) {
-                return Err("模型配置或授权已变更");
+            let latest = resolve(config, &request.model).map_err(|_| "模型配置已失效")?;
+            if current != who || !latest.is_same_model(&endpoint) || tx.is_closed() {
+                return Err("插件状态或模型配置已变更");
             }
-            infer(&who.id, request, endpoint, &tx).await
+            infer(&who.id, request, latest, &tx).await
         };
         let error = tokio::select! {
             biased;
@@ -336,54 +303,6 @@ fn start(
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(Output::End(error))).await;
     });
-    Ok(())
-}
-type Consent = Arc<tokio::sync::Mutex<()>>;
-fn active(plugin: &str, consent: &Consent) -> bool {
-    STATE
-        .lock()
-        .unwrap()
-        .clients
-        .get(plugin)
-        .is_some_and(|c| Arc::ptr_eq(&c.consent, consent))
-}
-async fn authorize(
-    who: &Identity,
-    grant: &Grant,
-    endpoint: &ModelEndpoint,
-    consent: &Consent,
-) -> Result<(), &'static str> {
-    let _guard = consent.lock().await;
-    if !active(&who.id, consent) {
-        return Err("模型授权已撤销");
-    }
-    if STATE
-        .lock()
-        .unwrap()
-        .clients
-        .get(&who.id)
-        .is_some_and(|c| c.grants.contains(grant))
-    {
-        return Ok(());
-    }
-    let confirm = CONFIRM.get().ok_or("当前宿主无法请求模型授权")?.clone();
-    let user = who.clone();
-    let provider = grant.provider.clone();
-    let model = endpoint.model.clone();
-    let approved =
-        tokio::task::spawn_blocking(move || confirm(&user.id, &user.version, &model, &provider))
-            .await
-            .unwrap_or(false);
-    if !approved {
-        return Err("未授权插件调用此模型");
-    }
-    let mut state = STATE.lock().unwrap();
-    let c = state
-        .clients
-        .get_mut(&who.id)
-        .filter(|c| Arc::ptr_eq(&c.consent, consent))
-        .ok_or("模型授权已撤销")?;
-    c.grants.insert(grant.clone());
     Ok(())
 }
 async fn infer(
@@ -455,7 +374,6 @@ fn classify(e: tiangong_llm::error::LlmError) -> &'static str {
 mod tests {
     use super::super::{LoadedPlugin, loaded_plugins};
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tiangong_llm::ProviderProtocol;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
@@ -554,7 +472,7 @@ mod tests {
             .headers
             .insert("x-session".into(), "${session_id}".into());
         cfg.upsert_model("chat", "p", "upstream", vec![ModelCapability::Chat]);
-        cfg.upsert_model("denied", "p", "other", vec![ModelCapability::Chat]);
+        cfg.upsert_model("other", "p", "other", vec![ModelCapability::Chat]);
         cfg.upsert_model("image", "p", "image", vec![ModelCapability::Multimodal]);
         cfg.set_route_by_name(RoutingSlot::Chat, "chat").unwrap();
         tiangong_config::io::save_models_config_at(root.path(), &cfg).unwrap();
@@ -579,22 +497,14 @@ mod tests {
         for model in ["key:image", "key:deleted", "http://example.test"] {
             assert!(call(&id, "a", "model.invoke", request("1", model)).is_err());
         }
-        let prompts = Arc::new(AtomicUsize::new(0));
-        let count = prompts.clone();
-        set_confirm(Arc::new(move |_, _, model, _| {
-            count.fetch_add(1, Ordering::SeqCst);
-            model == "upstream"
-        }))
-        .unwrap();
-        call(&id, "a", "model.invoke", request("1", "key:denied")).unwrap();
-        assert!(drain(&id, "1").await["error"].is_string());
         assert!(server.received_requests().await.unwrap().is_empty());
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).insert_header("content-type","text/event-stream").set_body_string(concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\n",
             "data: [DONE]\n\n"))).mount(&server).await;
-        for job in ["2", "3"] {
-            call(&id, "a", "model.invoke", request(job, "key:chat")).unwrap();
+        // 无 UI、无确认回调：连续请求和切换模型均只依赖启用状态与清单权限。
+        for (job, model) in [("1", "key:chat"), ("2", "key:chat"), ("3", "key:other")] {
+            call(&id, "a", "model.invoke", request(job, model)).unwrap();
             assert!(call(&id, "b", "model.cancel", json!({"id":job})).is_err());
             let output = drain(&id, job).await;
             assert!(output["error"].is_null(), "{output}");
@@ -605,10 +515,10 @@ mod tests {
                     .contains(&json!({"TextDelta":"Hi"}))
             );
         }
-        assert_eq!(prompts.load(Ordering::SeqCst), 2);
-        assert_eq!(reported_tokens(&id), 6);
+        assert_eq!(reported_tokens(&id), 9);
         let calls = server.received_requests().await.unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].body_json::<Value>().unwrap()["model"], "other");
         assert_eq!(calls[0].headers["x-session"], calls[1].headers["x-session"]);
         assert_ne!(calls[0].headers["x-session"], "primary");
         let body = calls[0].body_json::<Value>().unwrap();
@@ -650,8 +560,31 @@ mod tests {
         disconnect(&id, "a");
         assert!(poll(&id, "a", "6", false).is_err());
         call(&id, "a", "model.invoke", request("9", "key:chat")).unwrap();
-        revoke(&id);
+        loaded_plugins()
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .enabled = false;
+        crate::events::announce_plugin_change(
+            crate::events::PluginChangeKind::Disabled,
+            &id,
+            Some(root.path()),
+        );
         assert!(poll(&id, "a", "9", false).is_err());
+        assert_eq!(reported_tokens(&id), 0);
+        assert!(call(&id, "a", "model.list", json!({})).is_err());
+        assert!(call(&id, "a", "model.invoke", request("10", "key:chat")).is_err());
+        loaded_plugins()
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .enabled = true;
+        assert!(call(&id, "a", "model.next", json!({"id":"9"})).is_err());
+        call(&id, "a", "model.invoke", request("11", "key:chat")).unwrap();
+        call(&id, "a", "model.cancel", json!({"id":"11"})).unwrap();
+        revoke(&id);
         loaded_plugins().lock().unwrap().remove(&id);
     }
 }
