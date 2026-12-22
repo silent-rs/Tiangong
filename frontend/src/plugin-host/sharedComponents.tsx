@@ -11,7 +11,7 @@ interface ComposerState {
   busy: boolean;
   disabled: boolean;
   status?: string;
-  models: string[];
+  models: (string | { key: string; label: string; provider: string })[];
   model: string;
   modelLocked?: boolean;
   effort: string;
@@ -41,12 +41,14 @@ function BoundComposer({ state, provider }: { state: ComposerState; provider: Co
     provider.send(text);
   };
   // The plugin may use any string as an alias, including the host's default sentinel.
-  const options = state.models.map(label => ({ key: `model:${label}`, label }));
+  const options = state.models.map(item => typeof item === 'string'
+    ? { key: `model:${item}`, label: item, provider: '模型' }
+    : { key: `model:${item.key}`, label: item.label, provider: item.provider || '模型' });
   return (
     <ComposerFrame>
       <ComposerToolbar busy={state.busy} status={state.status}
         sessionModelRef={state.model ? `model:${state.model}` : null}
-        modelGroups={options.length ? [{ provider: '模型', options }] : []}
+        modelOptions={options}
         modelSelectorDisabled={state.disabled || state.busy || !!state.modelLocked}
         modelSelectorTitle="选择模型" defaultModelLabel="默认"
         onModelChange={key => key === MODEL_DEFAULT_VALUE && provider.addModel
@@ -92,7 +94,10 @@ export function mountSharedComponent(name: string, node: HTMLElement, provider: 
     update(value: unknown) {
       const state = value as ComposerState;
       if (!state || typeof state.text !== 'string' || !Array.isArray(state.models)
-        || !state.models.every(item => typeof item === 'string')
+        || !state.models.every(item => typeof item === 'string'
+          || (item && typeof item === 'object' && typeof item.key === 'string' && item.key.length > 0
+            && typeof item.label === 'string' && typeof item.provider === 'string'))
+        || new Set(state.models.map(item => typeof item === 'string' ? item : item.key)).size !== state.models.length
         || typeof state.model !== 'string' || typeof state.effort !== 'string'
         || typeof state.busy !== 'boolean' || typeof state.disabled !== 'boolean'
         || (state.status != null && typeof state.status !== 'string')

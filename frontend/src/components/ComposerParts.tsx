@@ -1,5 +1,5 @@
 // Pure views shared by ordinary conversations and opt-in plugin mounts. No session/store imports.
-import { useId, type CSSProperties, forwardRef, type ComponentPropsWithoutRef, type ReactNode, type Ref } from 'react';
+import { useId, useMemo, type CSSProperties, forwardRef, type ComponentPropsWithoutRef, type ReactNode, type Ref } from 'react';
 import { formatTps, round1 } from '@/utils/tps';
 import { Zap, Circle, Clock, Cpu, Brain, Paperclip, Square, Send, MessageSquarePlus } from 'lucide-react';
 import { MentionEditor, type MentionEditorHandle } from './MentionEditor';
@@ -40,7 +40,7 @@ interface ToolbarProps {
   runSummary?: string | null;
   sessionModelRef: string | null;
   defaultModelLabel?: string;
-  modelGroups: { provider: string; options: { key: string; label: string }[] }[];
+  modelOptions: { key: string; label: string; provider: string }[];
   modelSelectorDisabled: boolean;
   modelSelectorTitle: string;
   modelUnavailable?: boolean;
@@ -54,9 +54,19 @@ interface ToolbarProps {
 }
 export function ComposerToolbar({
   children, liveDurationLabel, busy, status, runSummary, sessionModelRef, defaultModelLabel,
-  modelGroups, modelSelectorDisabled, modelSelectorTitle, modelUnavailable, modelDisplay,
+  modelOptions, modelSelectorDisabled, modelSelectorTitle, modelUnavailable, modelDisplay,
   onModelChange, onModelOpen, onAdd, reasoningEffort, setReasoningEffort, effortDisabled,
 }: ToolbarProps) {
+  // 普通会话与插件共用；保留目录顺序，不把跨供应商的同名模型合并。
+  const modelGroups = useMemo(() => {
+    const groups = new Map<string, typeof modelOptions>();
+    for (const option of modelOptions) {
+      const options = groups.get(option.provider);
+      if (options) options.push(option);
+      else groups.set(option.provider, [option]);
+    }
+    return Array.from(groups, ([provider, options]) => ({ provider, options }));
+  }, [modelOptions]);
   return (
     <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground">
       <div className="flex items-center gap-2 min-w-0">

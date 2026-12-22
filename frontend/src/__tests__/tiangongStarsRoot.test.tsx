@@ -354,3 +354,34 @@ it('受信任插件按需挂载输入区：仅使用插件数据和操作，卸�
   expect(() => target.late()).not.toThrow();
   expect(component.childElementCount).toBe(0);
 });
+
+
+it('共享输入区按提供方分组，同名模型按独立 key 回传', async () => {
+  const { mountSharedComponent } = await import('@/plugin-host/sharedComponents');
+  Element.prototype.scrollIntoView ??= () => {};
+  const node = document.createElement('div');
+  document.body.append(node);
+  const model = vi.fn();
+  const binding = mountSharedComponent('chat.composer', node, {
+    change: vi.fn(), send: vi.fn(), cancel: vi.fn(), model, effort: vi.fn(),
+  });
+  try {
+    await act(async () => binding.update({
+      text: '', busy: false, disabled: false, effort: 'medium', model: 'key:1',
+      models: [
+        { key: 'key:1', label: '同名模型', provider: '服务甲' },
+        { key: 'key:2', label: '同名模型', provider: '服务乙' },
+        { key: 'key:3', label: '另一模型', provider: '服务甲' },
+      ],
+    }));
+    const trigger = node.querySelector<HTMLElement>('[title="选择模型"]')!;
+    await act(async () => { trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    const groups = Array.from(document.querySelectorAll('[role="listbox"] [role="group"]'));
+    expect(groups.map(group => group.textContent)).toEqual(['服务甲同名模型另一模型', '服务乙同名模型']);
+    await act(async () => groups[1].querySelector<HTMLElement>('[role="option"]')!.click());
+    expect(model).toHaveBeenCalledWith('key:2');
+  } finally {
+    await act(async () => binding.dispose());
+    node.remove();
+  }
+});

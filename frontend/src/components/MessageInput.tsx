@@ -290,21 +290,6 @@ export function MessageInput({
   const modelDisplay = modelUnavailable
     ? `${sessionModelRef}（不可用）`
     : (modelOptions.find((option) => option.key === sessionModelRef)?.label ?? defaultModelLabel);
-  // 按服务提供方分组：同名模型可能来自不同提供方（如各平台都有的开源
-  // 模型），只列模型名无从区分。后端已按 provider→key 排序，这里顺序
-  // 聚合即可保持稳定分组。
-  const modelGroups = useMemo(() => {
-    const groups: { provider: string; options: typeof modelOptions }[] = [];
-    for (const option of modelOptions) {
-      const last = groups[groups.length - 1];
-      if (last && last.provider === option.provider) {
-        last.options.push(option);
-      } else {
-        groups.push({ provider: option.provider, options: [option] });
-      }
-    }
-    return groups;
-  }, [modelOptions]);
   // 新对话也可选择（随首条消息作为初始引用写入会话）；已有会话立即写
   // 引用，执行端点在下一次发送时按引用校正——切走又切回时端点不变。
   const modelSelectorDisabled = currentRunStatus !== 'idle' || modelSwitching;
@@ -1054,7 +1039,7 @@ export function MessageInput({
             {/* 输入框上方：运行状态 + 思考强度 */}
             <ComposerToolbar
               liveDurationLabel={liveDurationLabel} busy={currentRunStatus !== 'idle'} runSummary={runSummary}
-              sessionModelRef={sessionModelRef} defaultModelLabel={defaultModelLabel} modelGroups={modelGroups}
+              sessionModelRef={sessionModelRef} defaultModelLabel={defaultModelLabel} modelOptions={modelOptions}
               modelSelectorDisabled={modelSelectorDisabled} modelSelectorTitle={modelSelectorTitle}
               modelUnavailable={modelUnavailable} modelDisplay={modelDisplay}
               onModelChange={handleSessionModelChange} onModelOpen={refreshModelOptions}
