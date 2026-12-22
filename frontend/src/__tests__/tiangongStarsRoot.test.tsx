@@ -308,3 +308,80 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
     expect(customToolbar.querySelector('star-mount-proxy')).toBeNull();
   });
 });
+
+it('受信任插件按需挂载输入区：仅使用插件数据和操作，卸载后旧绑定失效', async () => {
+  mocks.listSlotContributions.mockResolvedValueOnce([{
+    plugin_id: 'demo-composer', contribution_id: 'view', slot: 'global.command',
+    title: '输入演示', sandbox: 'shadow', source: 'manifest', has_view: true,
+  }]);
+  mocks.pluginOpenEntry.mockResolvedValueOnce(`
+    <meta name="stars-ui" content="1" data-stars-selector="[data-demo]" data-stars-op="insert" data-stars-position="append">
+    <section><div id="target"></div></section>
+    <script>
+      const target = pluginRoot.querySelector('#target');
+      const state = { text:'插件草稿', busy:false, disabled:false, model:'示例模型', models:['示例模型'], effort:'medium', usage:{total:123} };
+      const provider = {
+        change(text){ state.text = text; view.update(state); },
+        send(text){ target.dataset.sent = text; state.busy = true; view.update(state); },
+        cancel(){ target.dataset.cancelled = 'yes'; }, model(){}, effort(){}
+      };
+      try { mountComponent('chat.composer', document.body, provider); } catch { target.dataset.foreign = 'blocked'; }
+      try { mountComponent('unknown', target, provider); } catch { target.dataset.unknown = 'blocked'; }
+      const view = mountComponent('chat.composer', target, provider);
+      view.update(state);
+      target.late = () => view.update(state);
+    </script>`);
+  await act(async () => {
+    root!.render(<TiangongStarsRoot><main><textarea defaultValue="普通草稿" /><div data-demo /></main></TiangongStarsRoot>);
+  });
+  const host = container!.querySelector<HTMLElement>('[data-star-shadow-host]')!;
+  const target = host.shadowRoot!.querySelector<HTMLElement & { late(): void }>('#target')!;
+  expect(target.dataset.foreign).toBe('blocked');
+  expect(target.dataset.unknown).toBe('blocked');
+  const component = host.querySelector<HTMLElement>('[data-stars-component="chat.composer"]')!;
+  expect(component.assignedSlot).toBe(target.querySelector('slot'));
+  expect(component.textContent).toContain('总计 123');
+  expect(component.querySelector('[role=textbox]')?.textContent).toBe('插件草稿');
+  expect(component.querySelector('button[title="添加图片、音视频或文件"]')).toBeNull();
+  await act(async () => component.querySelector<HTMLButtonElement>('[title="发送消息"]')!.click());
+  expect(target.dataset.sent).toBe('插件草稿');
+  await act(async () => component.querySelector<HTMLButtonElement>('[title="取消执行"]')!.click());
+  expect(target.dataset.cancelled).toBe('yes');
+  expect(container!.querySelector('textarea')!.value).toBe('普通草稿');
+  mocks.listSlotContributions.mockResolvedValueOnce([]);
+  await act(async () => { window.dispatchEvent(new Event('tiangong:plugin-changed')); });
+  expect(component.isConnected).toBe(false);
+  expect(() => target.late()).not.toThrow();
+  expect(component.childElementCount).toBe(0);
+});
+
+
+it('共享输入区按提供方分组，同名模型按独立 key 回传', async () => {
+  const { mountSharedComponent } = await import('@/plugin-host/sharedComponents');
+  Element.prototype.scrollIntoView ??= () => {};
+  const node = document.createElement('div');
+  document.body.append(node);
+  const model = vi.fn();
+  const binding = mountSharedComponent('chat.composer', node, {
+    change: vi.fn(), send: vi.fn(), cancel: vi.fn(), model, effort: vi.fn(),
+  });
+  try {
+    await act(async () => binding.update({
+      text: '', busy: false, disabled: false, effort: 'medium', model: 'key:1',
+      models: [
+        { key: 'key:1', label: '同名模型', provider: '服务甲' },
+        { key: 'key:2', label: '同名模型', provider: '服务乙' },
+        { key: 'key:3', label: '另一模型', provider: '服务甲' },
+      ],
+    }));
+    const trigger = node.querySelector<HTMLElement>('[title="选择模型"]')!;
+    await act(async () => { trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    const groups = Array.from(document.querySelectorAll('[role="listbox"] [role="group"]'));
+    expect(groups.map(group => group.textContent)).toEqual(['服务甲同名模型另一模型', '服务乙同名模型']);
+    await act(async () => groups[1].querySelector<HTMLElement>('[role="option"]')!.click());
+    expect(model).toHaveBeenCalledWith('key:2');
+  } finally {
+    await act(async () => binding.dispose());
+    node.remove();
+  }
+});

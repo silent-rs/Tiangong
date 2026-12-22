@@ -938,3 +938,19 @@ Hook 回报支持四种状态，按正文开头的状态词识别：`任务完�
 - 核心正文超过五行时折叠，可展开查看全部。
 - 附加信息默认折叠，收起状态下预览开头少量文字。
 - 卡片上的复制按钮始终复制**完整原始消息**（含前缀与全部标记）。
+
+## 繁星：按需复用已有输入区
+
+受信任的 Shadow 贡献可在自己的页面中调用 `mountComponent(name, target, provider)`。目前白名单仅含 `chat.composer`。组件通过命名 slot 投射到插件指定的 DOM 位置，使用宿主原有样式和编辑组件；插件自行布局、维护状态、决定请求发往哪里。不会接管普通会话，也不会自动注册 Git、工作区、普通会话附件或工具。iframe 不提供此入口。旧宿主应先检查 `typeof mountComponent === 'function'`。
+
+```js
+const state = {text: '', busy: false, disabled: false, models: ['本地'], model: '本地', effort: 'medium'};
+const update = patch => { Object.assign(state, patch); view.update({...state}); };
+const view = mountComponent('chat.composer', pluginRoot.querySelector('#input'), {
+  change: text => update({text}), model: model => update({model}), effort: effort => update({effort}),
+  send: text => sendToMyBackend(text), cancel: () => cancelMyRequest(),
+});
+view.update(state);
+```
+
+示例中的发送、取消由插件实现，发送成功后由插件确认是否清空草稿。可选回调 `addModel`、`attach`（配合 `attachTitle`）、`action`（配合 `action: {icon: 'audio' | 'hangup', title: string}`）。可选状态 `usage: {total, tps}`、`status`、`modelLocked`。`models` 兼容旧版字符串数组，也可传 `{ key, label, provider }[]`，组件按 `provider` 分组；`model` 和选中回调使用唯一的 `key`，不要用可能重名的 `label`。使用 `model.list` 时映射为 `{ key: item.id, label: item.label || item.name, provider: item.provider || "模型" }`，不传凭据。一个目标同时只能挂载一次，可主动 `view.dispose()`；所属视图卸载时自动释放，失效后的更新不再渲染。

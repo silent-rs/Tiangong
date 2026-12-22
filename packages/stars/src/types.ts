@@ -180,6 +180,11 @@ export type StarRenderSpec =
       };
       /** 采样当前挂载槽位对应的桌面原生窗口锚点几何。 */
       sampleTabAnchor?: () => Promise<unknown>;
+      /** Optional allowlisted host views. The host supplies UI only; the plugin owns the provider. */
+      mountComponent?: (name: string, target: HTMLElement, provider: unknown) => {
+        update: (state: unknown) => void;
+        dispose: () => void;
+      };
     }
   | {
       kind: 'element';

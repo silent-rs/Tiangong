@@ -1,16 +1,16 @@
-import { useState, useId, KeyboardEvent, ClipboardEvent, DragEvent, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
-import type { CSSProperties, ReactNode, SetStateAction } from 'react';
+import { useState, KeyboardEvent, ClipboardEvent, DragEvent, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
+import type { ReactNode, SetStateAction } from 'react';
 import { selectCurrentInputCacheKey, selectCurrentInputCache, useStore } from '@/store/useStore';
-import { MentionEditor, type MentionEditorHandle } from './MentionEditor';
-import { Button } from './ui/button';
-import { Send, Square, FolderOpen, Keyboard, MessageSquarePlus, ShieldCheck, ShieldOff, Circle, Paperclip, X, Brain, Clock, Unlock, AlertTriangle, Cpu, Zap } from 'lucide-react';
+import { type MentionEditorHandle } from './MentionEditor';
+import { ComposerStats, ComposerActions, ComposerToolbar, ComposerEditor, ComposerFrame, MODEL_DEFAULT_VALUE, MOD_KEY_LABEL } from './ComposerParts';
+import { Paperclip, FolderOpen, Keyboard, ShieldCheck, ShieldOff, X, Unlock, AlertTriangle } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type { DragDropEvent } from '@tauri-apps/api/webview';
 import { api, type MentionTarget, type RawAttachment } from '@/api/tauri';
 import { isRemoteHost } from '@/api/host';
 import { latestTpsOf } from '@/api/message';
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from './ui/select';
+
 import { useMentionGroups } from '@/hooks/useMentionGroups';
 import {
   type Attachment,
@@ -28,7 +28,6 @@ import { mentionReplaceEnd, replaceMentionCompletion } from '@/utils/mentionEdit
 import { mentionMarkFor, registerMentionMarks } from '@/utils/mentionMarks';
 import { selectDisplayGroups, selectableCandidates, isScanningPlaceholder, truncateMiddle } from '@/utils/mentionGroups';
 import { formatDuration } from './message/utils';
-import { formatTps, round1 } from '@/utils/tps';
 import { useLiveSessionId, useLiveTps } from '@/hooks/useLiveTps';
 import { SessionInputPluginHost } from './SessionInputPluginHost';
 import { InputQueueBar } from './InputQueueBar';
@@ -51,118 +50,7 @@ function TokenStatsBlock({ compact }: { compact?: boolean }) {
   const displayTokens = tokenStats?.current_tokens ?? 0;
   const totalTokens = tokenStats?.total_tokens ?? 0;
   const compressionThreshold = tokenStats?.compression_threshold_tokens ?? 0;
-  const compressionProgress =
-    compressionThreshold > 0 ? Math.min(100, (displayTokens / compressionThreshold) * 100) : 0;
-
-  const showTps = displayTps > 0;
-  const showTokens = displayTokens > 0 || totalTokens > 0;
-  if (!showTps && !showTokens) return null;
-  return (
-    <div
-      className="flex items-center gap-2 rounded-md bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground/70 tabular-nums"
-      title={`当前 ${displayTokens.toLocaleString()} tokens\n压缩阈值 ${compressionThreshold.toLocaleString()} tokens\n总计 ${totalTokens.toLocaleString()} tokens`}
-    >
-      {showTps && (
-        <span
-          className="flex shrink-0 items-center gap-1"
-          aria-label={`最近生成速度 ${formatTps(round1(displayTps))}`}
-          title="最近一次生成的输出速度（实时样本优先；无实时样本时取最近一条完成消息的持久化速度）"
-        >
-          <Zap className="h-3 w-3 text-foreground/70" aria-hidden="true" />
-          {formatTps(round1(displayTps))}
-        </span>
-      )}
-      {showTps && showTokens && <span className="h-3 w-px bg-border/60" aria-hidden="true" />}
-      {showTokens && (
-        <>
-          {compressionThreshold > 0 && <TokenRing progress={compressionProgress} />}
-          {!compact && <span>总计 {formatTokenCount(totalTokens)}</span>}
-        </>
-      )}
-    </div>
-  );
-}
-
-const MOD_KEY_LABEL = navigator.platform.toUpperCase().includes('MAC') ? 'Cmd+Enter' : 'Ctrl+Enter';
-
-/** token 数值紧凑显示（如 12345 -> 12.3k、1959320123 -> 1.9b），向下取整不进位；精确值由 title 提示展示。 */
-const TOKEN_UNITS: Array<[divisor: number, unit: string]> = [
-  [1_000_000_000, 'b'],
-  [1_000_000, 'm'],
-  [1_000, 'k'],
-];
-
-function formatTokenCount(value: number): string {
-  if (value < 1000) return String(value);
-  const [divisor, unit] = TOKEN_UNITS.find(([d]) => value >= d) ?? [1_000, 'k'];
-  return `${Math.floor(value / (divisor / 10)) / 10}${unit}`;
-}
-
-/** token 用量环形进度条（设计稿 deepseek_html_20261028_046501）：
- *  0–50% 纯绿，50–75% 绿→黄，75–100% 黄→红；临近满格（≥95%，与原线性条
- *  「≥95% 危险区」同口径）时渐变层画满整圈、末端盖过 12 点方向的绿色起点
- *  并以红色圆头封口，环完全闭合不再露出缺口；具体数值由外层容器的
- *  title（hover 提示）完整展示。 */
-function TokenRing({ progress }: { progress: number }) {
-  // useId 含「:」等字符，需清洗后才能安全用于 url(#id) 引用。
-  const maskId = `token-ring-${useId().replace(/[^a-zA-Z0-9-]/g, '')}`;
-  const p = Math.min(100, Math.max(0, progress));
-  // 临近满格时按闭合渲染：渐变层补满剩余缺口，环首尾盖住起点。
-  const closed = p >= 95;
-  // 纯绿层只画 0–50% 这一段；渐变层从 50% 起画到 p%（闭合时画满到 100%）。
-  const greenLen = Math.min(p, 50);
-  const gradLen = closed ? 50 : Math.max(0, p - 50);
-  const maskCircleStyle = (length: number, offset: number, visible: boolean): CSSProperties => ({
-    strokeDasharray: `${length} 100`,
-    strokeDashoffset: offset,
-    opacity: visible ? 1 : 0,
-    transform: 'rotate(-90deg)',
-    transformOrigin: '12.5px 12.5px',
-    transition: 'stroke-dasharray .5s cubic-bezier(.4, 0, .2, 1), opacity .2s ease',
-  });
-  return (
-    // 16px 与 text-xs 行高一致：环完全落在统计块行内，不撑高底栏；
-    // 内部 viewBox 仍为 25 设计坐标系，整体等比缩放渲染。
-    <span className="inline-block h-4 w-4 shrink-0" aria-hidden="true">
-      <svg viewBox="0 0 25 25" className="block h-full w-full overflow-visible">
-        <defs>
-          <mask id={`${maskId}-green`}>
-            <circle
-              cx="12.5" cy="12.5" r="9" pathLength={100}
-              fill="none" stroke="white" strokeWidth={5} strokeLinecap="round"
-              style={maskCircleStyle(greenLen, 0, p > 0)}
-            />
-          </mask>
-          <mask id={`${maskId}-grad`}>
-            <circle
-              cx="12.5" cy="12.5" r="9" pathLength={100}
-              fill="none" stroke="white" strokeWidth={5} strokeLinecap="round"
-              style={maskCircleStyle(gradLen, -50, p > 50)}
-            />
-          </mask>
-        </defs>
-        {/* 背景圈跟随主题（与原线性条轨道 bg-muted 同源），暗色下不发白。 */}
-        <circle cx="12.5" cy="12.5" r="9" fill="none" strokeWidth={5} className="stroke-muted" />
-        <foreignObject x="0" y="0" width="25" height="25" mask={`url(#${maskId}-green)`}>
-          <div style={{ width: 25, height: 25, background: '#22c55e' }} />
-        </foreignObject>
-        <foreignObject x="0" y="0" width="25" height="25" mask={`url(#${maskId}-grad)`}>
-          <div
-            style={{
-              width: 25,
-              height: 25,
-              background: 'conic-gradient(#22c55e 0deg, #22c55e 180deg, #eab308 270deg, #ef4444 360deg)',
-            }}
-          />
-        </foreignObject>
-        {/* 满格红盖：临近满格时盖住 12 点方向的绿色圆头，保证首尾闭合为红色。 */}
-        <circle
-          cx="12.5" cy="3.5" r="2.5" fill="#ef4444"
-          style={{ opacity: closed ? 1 : 0, transition: 'opacity .2s ease' }}
-        />
-      </svg>
-    </span>
-  );
+  return <ComposerStats {...{ displayTps, displayTokens, totalTokens, compressionThreshold, compact }} />;
 }
 
 interface MentionCandidate {
@@ -222,9 +110,6 @@ export interface MessageInputProps {
   inputOverlayHint?: string | null;
   onHeightChange?: (height: number) => void;
 }
-
-/** 「跟随路由默认」的哨兵值：Radix Select 不接受空字符串作为选项值。 */
-const MODEL_DEFAULT_VALUE = '__default__';
 
 export function MessageInput({
   interactionVisible = false,
@@ -405,21 +290,6 @@ export function MessageInput({
   const modelDisplay = modelUnavailable
     ? `${sessionModelRef}（不可用）`
     : (modelOptions.find((option) => option.key === sessionModelRef)?.label ?? defaultModelLabel);
-  // 按服务提供方分组：同名模型可能来自不同提供方（如各平台都有的开源
-  // 模型），只列模型名无从区分。后端已按 provider→key 排序，这里顺序
-  // 聚合即可保持稳定分组。
-  const modelGroups = useMemo(() => {
-    const groups: { provider: string; options: typeof modelOptions }[] = [];
-    for (const option of modelOptions) {
-      const last = groups[groups.length - 1];
-      if (last && last.provider === option.provider) {
-        last.options.push(option);
-      } else {
-        groups.push({ provider: option.provider, options: [option] });
-      }
-    }
-    return groups;
-  }, [modelOptions]);
   // 新对话也可选择（随首条消息作为初始引用写入会话）；已有会话立即写
   // 引用，执行端点在下一次发送时按引用校正——切走又切回时端点不变。
   const modelSelectorDisabled = currentRunStatus !== 'idle' || modelSwitching;
@@ -1164,89 +1034,19 @@ export function MessageInput({
   }, [onHeightChange]);
 
   return (
-    <div ref={containerRef} data-chat-composer className="relative isolate border-t bg-background px-4 py-2.5">
-      <div
-        ref={interactionContentRef}
-        aria-hidden={interactionVisible}
-        className="max-w-3xl mx-auto"
-      >
+    <ComposerFrame ref={containerRef} contentRef={interactionContentRef} hiddenFromAssistiveTech={interactionVisible}>
         <div>
             {/* 输入框上方：运行状态 + 思考强度 */}
-            <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground">
-              <div className="flex items-center gap-2 min-w-0">
-                {liveDurationLabel && (
-                  <span className="inline-flex items-center gap-0.5 shrink-0 text-blue-500 tabular-nums" title="本轮已用时长">
-                    <Clock className="w-3 h-3" />
-                    {liveDurationLabel}
-                  </span>
-                )}
-                {currentRunStatus !== 'idle' ? (
-                  <span className="flex items-center gap-1 text-yellow-500 truncate" title={runSummary || '执行中'}>
-                    <Circle className="w-1.5 h-1.5 animate-pulse shrink-0" />
-                    <span className="truncate">{runSummary && runSummary.length > 30 ? runSummary.slice(0, 30) + '...' : (runSummary || '执行中')}</span>
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-green-500">
-                    <Circle className="w-1.5 h-1.5 fill-current shrink-0" />
-                    <span>就绪</span>
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-0.5 shrink-0">
-                {/* 会话区过窄时隐藏插件拓展 UI，把空间让给左侧运行状态。 */}
-                {!compact && <SessionInputPluginHost slot="session.input-status" />}
-                <Select
-                  value={sessionModelRef ?? MODEL_DEFAULT_VALUE}
-                  onValueChange={(value) => { void handleSessionModelChange(value); }}
-                  onOpenChange={(open) => { if (open) void refreshModelOptions(); }}
-                  disabled={modelSelectorDisabled}
-                >
-                  <SelectTrigger
-                    title={modelSelectorTitle}
-                    className="h-6 w-auto gap-1 rounded-md border-none bg-transparent px-1.5 text-xs text-muted-foreground shadow-none transition-colors hover:bg-accent hover:text-foreground focus:outline-none focus:ring-0 focus:ring-offset-0"
-                  >
-                    <Cpu className="w-3 h-3 shrink-0" />
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent className="min-w-max">
-                    <SelectItem value={MODEL_DEFAULT_VALUE} className="text-xs">{defaultModelLabel}</SelectItem>
-                    {modelGroups.map((group) => (
-                      <SelectGroup key={group.provider}>
-                        <SelectLabel className="text-[11px] text-muted-foreground/70">
-                          {group.provider}
-                        </SelectLabel>
-                        {group.options.map((option) => (
-                          <SelectItem key={option.key} value={option.key} className="text-xs">
-                            {option.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    ))}
-                    {modelUnavailable && sessionModelRef != null && (
-                      <SelectItem value={sessionModelRef} className="text-xs">
-                        {modelDisplay}
-                      </SelectItem>
-                    )}
-                  </SelectContent>
-                </Select>
-                <Select value={reasoningEffort} onValueChange={setReasoningEffort}>
-                  <SelectTrigger
-                    title="思考强度"
-                    className="h-6 w-auto gap-1 rounded-md border-none bg-transparent px-1.5 text-xs text-muted-foreground shadow-none transition-colors hover:bg-accent hover:text-foreground focus:outline-none focus:ring-0 focus:ring-offset-0"
-                  >
-                    <Brain className="w-3 h-3 shrink-0" />
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent className="min-w-max">
-                    <SelectItem value="none" className="text-xs">不思考</SelectItem>
-                    <SelectItem value="low" className="text-xs">低强度</SelectItem>
-                    <SelectItem value="medium" className="text-xs">中强度</SelectItem>
-                    <SelectItem value="high" className="text-xs">高强度</SelectItem>
-                    <SelectItem value="max" className="text-xs">最大强度</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
+            <ComposerToolbar
+              liveDurationLabel={liveDurationLabel} busy={currentRunStatus !== 'idle'} runSummary={runSummary}
+              sessionModelRef={sessionModelRef} defaultModelLabel={defaultModelLabel} modelOptions={modelOptions}
+              modelSelectorDisabled={modelSelectorDisabled} modelSelectorTitle={modelSelectorTitle}
+              modelUnavailable={modelUnavailable} modelDisplay={modelDisplay}
+              onModelChange={handleSessionModelChange} onModelOpen={refreshModelOptions}
+              reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort}
+            >
+              {!compact && <SessionInputPluginHost slot="session.input-status" />}
+            </ComposerToolbar>
             <SessionInputPluginHost slot="session.before-input" />
             <InputQueueBar cacheKey={cacheKey} isIdle={isIdle} />
             <div
@@ -1459,7 +1259,7 @@ export function MessageInput({
                 </div>
               )}
 
-              <MentionEditor
+              <ComposerEditor
                 ref={editorRef}
                 value={inputContent}
                 onChange={handleInputChange}
@@ -1481,7 +1281,6 @@ export function MessageInput({
                     ? '输入消息... (Enter 发送，@ 引用 Skill/MCP)'
                     : `追加指示... (Enter 排队，${MOD_KEY_LABEL} 立即引导)`
                 }
-                className="min-h-[60px] max-h-[200px] resize-none pr-32 bg-muted/50 focus-visible:ring-ring"
               />
               {isDraggingFiles && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-md border border-dashed border-primary bg-background/80 text-sm text-primary">
@@ -1489,7 +1288,8 @@ export function MessageInput({
                 </div>
               )}
               {/* 按钮区域 */}
-              <div className="absolute right-2 bottom-2 flex items-center gap-1">
+              <ComposerActions isIdle={isIdle} canSend={canSend} disabled={!cacheKey}
+                handleSend={handleSend} handleCancel={handleCancel} handleAttachFiles={handleAttachFiles}>
                 <SessionInputPluginHost slot="session.input-action" />
                 {isRemoteHost() && (
                   <input
@@ -1501,47 +1301,7 @@ export function MessageInput({
                     onChange={(e) => { void handleRemoteFiles(e); }}
                   />
                 )}
-                <Button
-                  onClick={handleAttachFiles}
-                  disabled={!cacheKey}
-                  size="icon"
-                  variant="ghost"
-                  className="h-8 w-8 rounded-md text-muted-foreground hover:text-foreground"
-                  title="添加图片、音视频或文件"
-                >
-                  <Paperclip className="w-4 h-4" />
-                </Button>
-                {!isIdle && (
-                  <Button
-                    onClick={handleCancel}
-                    size="icon"
-                    variant="ghost"
-                    className="h-8 w-8 rounded-md text-destructive hover:bg-destructive/10"
-                    title="取消执行"
-                  >
-                    <Square className="w-4 h-4" />
-                  </Button>
-                )}
-                <Button
-                  onClick={handleSend}
-                  disabled={!canSend}
-                  size="icon"
-                  className={`h-8 w-8 rounded-md ${
-                    canSend
-                      ? isIdle
-                        ? 'bg-green-600 hover:bg-green-700 text-white'
-                        : 'bg-blue-600 hover:bg-blue-700 text-white'
-                      : 'bg-muted text-muted-foreground'
-                  }`}
-                  title={isIdle ? '发送消息' : `立即引导 (${MOD_KEY_LABEL})`}
-                >
-                  {isIdle ? (
-                    <Send className="w-4 h-4" />
-                  ) : (
-                    <MessageSquarePlus className="w-4 h-4" />
-                  )}
-                </Button>
-              </div>
+              </ComposerActions>
               </div>
               {inputOverlay}
             </div>
@@ -1611,7 +1371,6 @@ export function MessageInput({
               </div>
             </div>
           </div>
-      </div>
-    </div>
+    </ComposerFrame>
   );
 }

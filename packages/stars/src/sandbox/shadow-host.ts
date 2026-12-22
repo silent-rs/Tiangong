@@ -30,7 +30,7 @@ export interface ShadowHostOptions {
 
 /**
  * 受信任插件的 Shadow DOM 容器（仅 `trust: 'trusted'` 放行）：
- * - 向受控脚本注入 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose, registerTabPresentation, sampleTabAnchor)`；
+ * - 向受控脚本注入 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose, registerTabPresentation, sampleTabAnchor, mountComponent)`；
  * - Shadow 内可以直接写 `<star-anchor name="...">` 递归声明子锚点，由浏览器原生 CustomElement 接入同一引擎。
  */
 export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandle {
@@ -171,6 +171,38 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
           }
         : undefined;
 
+      // Project light DOM through a local slot: existing host styles and focus semantics
+      // apply to just this component, not to the plugin's Shadow DOM.
+      const targets = new Set<HTMLElement>();
+      let serial = 0;
+      const mountComponent = spec.mountComponent && ((name: string, target: HTMLElement, provider: unknown) => {
+        if (disposed || !(target instanceof HTMLElement) || target.getRootNode() !== shadow || targets.has(target)) {
+          throw new Error('Invalid or occupied component target');
+        }
+        const slot = document.createElement('slot');
+        slot.name = `stars-view-${++serial}`;
+        const node = document.createElement('div');
+        node.slot = slot.name;
+        node.dataset.starsComponent = name;
+        target.append(slot);
+        hostEl.append(node);
+        targets.add(target);
+        const release = () => { targets.delete(target); node.remove(); slot.remove(); };
+        let view;
+        try { view = spec.mountComponent!(name, node, provider); }
+        catch (error) { release(); throw error; }
+        let closed = false;
+        const dispose = () => {
+          if (closed) return;
+          closed = true;
+          try { view.dispose(); } finally { release(); }
+        };
+        registerCleanup(dispose);
+        return {
+          update(state: unknown) { if (!disposed && !closed) view.update(state); },
+          dispose,
+        };
+      });
       const combined = scripts.join('\n;\n');
       const runner = new Function(
         'bridge',
@@ -181,6 +213,7 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         'registerBeforeClose',
         'registerTabPresentation',
         'sampleTabAnchor',
+        'mountComponent',
         `"use strict";\n${combined}`,
       );
       const returned = runner.call(
@@ -195,6 +228,7 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         },
         registerTabPresentation,
         sampleTabAnchor,
+        mountComponent,
       );
       if (typeof returned === 'function') {
         registerCleanup(returned as () => void);
