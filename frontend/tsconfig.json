@@ -37,7 +37,6 @@
     "src"
   ],
   "exclude": [
-    "src/__tests__",
-    "src/features/central/__tests__"
+    "src/__tests__"
   ]
 }

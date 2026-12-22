@@ -82,7 +82,7 @@ function shortDir(path: string): string {
 export function MessageList({
   suppressWelcome = false,
 }: {
-  /** 抑制内置空态欢迎语（中枢模式由问候覆盖层承担——避免双份 DOM） */
+  /** 抑制内置空态欢迎语 */
   suppressWelcome?: boolean;
 } = {}) {
   const messages = useStore(s => s.messages);
@@ -603,7 +603,7 @@ export function MessageList({
           // 跟随滚动用瞬时定位：平滑动画期间内容持续增长会让滚动事件
           // 误判"离开底部"而中断跟随
           scrollToLast();
-          // 挂载即有批量消息的场景（如中枢模式进入）：虚拟化首帧测量可能
+          // 挂载即有批量消息的场景：虚拟化首帧测量可能
           // 晚于本帧，补一帧幂等定位兜底
           requestAnimationFrame(() => {
             if (!cancelled) scrollToLast();

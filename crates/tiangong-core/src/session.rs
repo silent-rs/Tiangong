@@ -277,25 +277,12 @@ impl Session {
     }
 
     /// 会话文件路径：`{storage_root}/sessions/{id}.json`。
-    ///
-    /// **中枢对话单独存储**（设计稿 §13.1）：中枢 Core 由 app 直接持有
-    /// （不经 CoreManager，见 src-tauri/src/central.rs），会话文件位于
-    /// `{storage_root}/central/sessions/`，不与普通
-    /// 会话混存——会话列表、按组删除、回收站等普通链路（只扫 `sessions/`）
-    /// 天然不触达。读取（load）、持久化（persist）与 CoreManager 侧的
-    /// 元数据 / 回收站操作共用本函数，路径规则单点维护。
     pub fn session_file_path(storage_root: &Path, session_id: &str) -> Result<PathBuf, String> {
         let mut components = Path::new(session_id).components();
         let valid_id = matches!(components.next(), Some(std::path::Component::Normal(_)))
             && components.next().is_none();
         if !valid_id {
             return Err("会话 ID 必须是单个安全路径片段".to_string());
-        }
-        if tiangong_types::central_session::is_central_session(session_id) {
-            return Ok(storage_root
-                .join("central")
-                .join("sessions")
-                .join(format!("{session_id}.json")));
         }
         Ok(storage_root
             .join("sessions")

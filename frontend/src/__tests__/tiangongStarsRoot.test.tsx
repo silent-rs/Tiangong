@@ -72,7 +72,7 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
     await act(async () => {
       root!.render(
         <TiangongStarsRoot>
-          <div data-central-body><main><textarea /></main></div>
+          <div data-workbench-body><main><textarea /></main></div>
         </TiangongStarsRoot>,
       );
     });
@@ -91,7 +91,7 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
           <header>
             <div className="ml-auto" />
           </header>
-          <div data-central-body>
+          <div data-workbench-body>
             <main>
               <textarea />
             </main>
@@ -137,7 +137,7 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
     await act(async () => {
       root!.render(
         <TiangongStarsRoot>
-          <div data-central-body>
+          <div data-workbench-body>
             <main>
               <textarea defaultValue="" />
             </main>

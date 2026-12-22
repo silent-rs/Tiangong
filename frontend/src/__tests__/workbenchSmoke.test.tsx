@@ -1,11 +1,6 @@
-/**
- * 普通模式冒烟测试：MainApp 以真实聊天组件（ChatPanel / MessageList /
- * MessageInput / 插件宿主，不经 LazyComponents mock）渲染，验证中枢模式
- * 改造没有破坏普通模式主区。宿主环境与中枢链路均以 api mock 提供。
- */
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => {
   const appWindow = {
@@ -85,16 +80,7 @@ vi.mock('@tauri-apps/api/webview', () => ({
 // MessageList 虚拟化依赖
 vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 
-const { useStore } = await import('@/store/useStore');
-const { CENTRAL_MODE_STORAGE_KEY } = await import('@/features/central/lib/centralModePreference');
-
 let cleanup: (() => void) | undefined;
-
-beforeEach(() => {
-  delete (window as { __TIANGONG_WEB__?: unknown }).__TIANGONG_WEB__;
-  delete (window as { __TIANGONG_REMOTE__?: unknown }).__TIANGONG_REMOTE__;
-  localStorage.removeItem(CENTRAL_MODE_STORAGE_KEY);
-});
 
 afterEach(() => {
   cleanup?.();
@@ -123,7 +109,7 @@ async function mountMainApp() {
 describe('普通模式主区冒烟（真实聊天组件）', () => {
   it('默认普通模式：消息列表与输入区渲染，无崩溃', async () => {
     await mountMainApp();
-    expect(useStore.getState().centralMode).toBe(false);
+    expect(document.querySelector("[data-workbench-body] > main")).not.toBeNull();
     // 侧栏在
     expect(document.querySelector('[data-testid="app-sidebar"]')).not.toBeNull();
     // 真实 MessageInput 的编辑器挂载（普通输入区存在）

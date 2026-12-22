@@ -600,7 +600,7 @@ runtime?.registerCleanup(() => app.unmount());
 
 | 频道 | 额外权限 | 首包与更新字段 |
 | --- | --- | --- |
-| `state.workbench` | 无 | `centralMode`、`theme`（`light` / `dark`） |
+| `state.workbench` | 无 | `theme`（`light` / `dark`） |
 | `state.session.runtime` | 无 | `isNewConversation`、`runPhase`、`isGenerating`（非空闲） |
 | `state.session.metrics` | 无 | `runPhase`、`active`、`tps`、`elapsedMs`；按 400ms 采样，空闲时分别为 `idle`、`false`、`0`、`null` |
 | `state.workspace.status` | 无 | `hasWorkspace`，不含路径、目录名或标识 |

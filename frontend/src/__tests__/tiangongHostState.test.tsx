@@ -45,7 +45,7 @@ describe('天工 Host 只读状态', () => {
     await engine.subscribeBridge(ctx, 'state.session.metrics', metrics.handle);
     changed();
     useStore.setState({ activeSessionId: 'b', sessionCwd: '/private', runSummary: 'private' });
-    expect(workbench.messages).toEqual([{ centralMode: useStore.getState().centralMode, theme: engine.getTheme() }]);
+    expect(workbench.messages).toEqual([{ theme: engine.getTheme() }]);
     expect(runtime.messages).toEqual([{ isNewConversation: false, runPhase: 'idle', isGenerating: false }]);
     expect(status.messages).toEqual([{ hasWorkspace: true }]);
     expect(metrics.messages).toEqual([{ active: false, elapsedMs: null, tps: 0, runPhase: 'idle' }]);
@@ -83,11 +83,16 @@ describe('天工 Host 只读状态', () => {
     const view = receive();
     const sub = await engine.subscribeBridge(eph, 'state.workbench', view.handle);
     expect(authorize).toHaveBeenCalledTimes(1);
-    const centralMode = !useStore.getState().centralMode;
-    useStore.setState({ centralMode });
-    expect(view.messages).toHaveLength(2);
-    expect(view.messages[1]).toEqual({ centralMode, theme: engine.getTheme() });
-    sub.stop();
+    const root = document.documentElement.classList;
+    const wasDark = root.contains("dark");
+    try {
+      root.toggle("dark", !wasDark);
+      engine.setTheme(wasDark ? "light" : "dark");
+      expect(view.messages).toHaveLength(2);
+      expect(view.messages[1]).toEqual({ theme: engine.getTheme() });
+    } finally {
+      root.toggle("dark", wasDark);
+    }
   });
 
   it('全局跟随会话及新草稿，绑定的视图不接收其他会话；元信息不包含路径、摘要或正文', async () => {

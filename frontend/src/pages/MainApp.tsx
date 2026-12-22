@@ -9,14 +9,6 @@ import {
   type TabKind,
 } from '@/api/tauri';
 import { AppSidebar } from '@/components/AppSidebar';
-import { CentralModeView } from '@/features/central/components/CentralModeView';
-import { CentralTransition } from '@/features/central/components/CentralTransition';
-import { useCentralMode, useCentralModeHotkey } from '@/features/central/hooks/useCentralMode';
-import {
-  ensureCentralConversation,
-  reconcileCentralModeWithHost,
-  restoreFromCentralConversation,
-} from '@/features/central/lib/centralConversation';
 import { BackgroundPluginHost, type BackgroundPluginInstance } from '@/components/BackgroundPluginHost';
 import { DefaultPluginOnboarding } from '@/components/DefaultPluginOnboarding';
 import { FirstRunModelSetup } from '@/components/FirstRunModelSetup';
@@ -33,7 +25,7 @@ import { InputOverlayPluginHost } from '@/components/InputOverlayPluginHost';
 import { useToast } from '@/components/Toast';
 import { ensureDesktopNotificationPermission } from '@/utils/desktopNotification';
 import { useUpdateCheck } from '@/hooks/useUpdateCheck';
-import { isRemoteHost, isDesktopHost, listen as hostListen } from '@/api/host';
+import { isRemoteHost, listen as hostListen } from '@/api/host';
 import { RemoteStatusBanner } from '@/components/RemoteStatusBanner';
 import { getRemoteStatus, onRemoteStatus } from '@/api/remote';
 import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -97,16 +89,8 @@ function browserPluginSessionId(sessionId?: string | null): string {
 }
 
 export function MainApp() {
-  // 启动模式对账（二十一轮 review P2）：宿主 mode-preference.json 为事实源，
-  // localStorage 仅兜底——桌面宿主下以 central_mode_state 对齐，幂等每进程一次。
-  useEffect(() => {
-    void reconcileCentralModeWithHost();
-  }, []);
 
   const remote = isRemoteHost();
-  // 中枢模式：注册 Cmd/Ctrl+Shift+J 快捷键（仅 desktop），centralActive 驱动布局分支
-  useCentralModeHotkey();
-  const { centralActive } = useCentralMode();
   const { applyStreamEvents, loadSessions, updateSessionMeta } = useStore();
   const { showWarning } = useToast();
   const activeSessionId = useStore((state) => state.activeSessionId);
@@ -114,19 +98,6 @@ export function MainApp() {
   const currentSessionId = activeSessionId ?? newConversationId;
   useUpdateCheck();
 
-  // 中枢模式对话绑定（POC 阶段 1）：进入/退出时切换中枢对话与普通模式上下文
-  // （逻辑独立于共用 store，见 lib/centralConversation）。mount 时按当前状态
-  // 初始化（重启直入中枢也会建立绑定）。
-  const prevCentralActiveRef = useRef(false);
-  useEffect(() => {
-    if (centralActive === prevCentralActiveRef.current) return;
-    prevCentralActiveRef.current = centralActive;
-    if (centralActive) {
-      void ensureCentralConversation();
-    } else {
-      void restoreFromCentralConversation();
-    }
-  }, [centralActive]);
   const [workspacePanelMounted, setWorkspacePanelMounted] = useState(false);
   const [interactionVisible, setInteractionVisible] = useState(false);
   const starsComposerBlocked = useSyncExternalStore(
@@ -719,14 +690,6 @@ export function MainApp() {
         window.open(url, '_blank', 'noopener,noreferrer');
         return;
       }
-      // 中枢模式没有拓展区面板（POC）：外链交给系统浏览器打开，避免打开
-      // 一个不可见面板；后续片接入中枢模式自己的内嵌浏览入口。
-      if (useStore.getState().centralMode && isDesktopHost()) {
-        import('@tauri-apps/plugin-shell')
-          .then(({ open }) => open(url))
-          .catch((error) => console.error('打开链接失败:', error));
-        return;
-      }
       const store = useStore.getState();
       const sessionId = store.activeSessionId || store.newConversationId;
       if (!sessionId) {
@@ -815,16 +778,8 @@ export function MainApp() {
           onToggleExtension={remote ? undefined : handleToggleExtension}
         />
 
-        <div className="flex flex-1 min-h-0" data-central-body>
-          {/* centralActive 已含 desktop 宿主判定，非 desktop 即使 store 被置位也不切换。
-              切换转场见 CentralTransition：仅叠加视觉层，布局仍由 React 立即切换，
-              参数来自 docs/central/demo-poc.html 调参台定型的 orbit 预设。 */}
-          {centralActive ? (
-            <CentralModeView />
-          ) : (
-          <>
+        <div className="flex flex-1 min-h-0" data-workbench-body>
           <AppSidebar />
-
           <main className="flex flex-1 flex-col min-w-0 bg-background">
             <div className="flex min-w-0 flex-1 min-h-0">
               <div
@@ -906,10 +861,7 @@ export function MainApp() {
               )}
             </div>
           </main>
-          </>
-          )}
         </div>
-        <CentralTransition />
       </div>
 
       {!remote && (

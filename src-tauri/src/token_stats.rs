@@ -1,6 +1,6 @@
 //! 全局模型 Token 用量扫描与多维过滤聚合。
 //!
-//! 从 `{storage_root}/sessions/` 与 `{storage_root}/central/sessions/` 轻量扫描
+//! 从 `{storage_root}/sessions/` 轻量扫描
 //! 会话 JSON（跳过正文、推理、工具参数、上下文摘要等大字段），并按文件
 //! `(modified_time, file_size)` 缓存单文件解析结果，避免重复全量解析历史会话。
 
@@ -375,11 +375,8 @@ fn parse_session_records(
     Ok(records)
 }
 
-fn scan_dirs(storage_root: &Path) -> [PathBuf; 2] {
-    [
-        storage_root.join("sessions"),
-        storage_root.join("central").join("sessions"),
-    ]
+fn scan_dirs(storage_root: &Path) -> [PathBuf; 1] {
+    [storage_root.join("sessions")]
 }
 
 fn load_all_usage_records(storage_root: &Path) -> Vec<UsageRecord> {
@@ -816,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_across_regular_and_central_sessions_with_filters_and_granularities() {
+    fn aggregates_across_sessions_with_filters_and_granularities() {
         let root = tempfile::tempdir().unwrap();
         write_session(
             root.path(),
@@ -871,13 +868,12 @@ mod tests {
                 ]
             }),
         );
-        // 中枢会话独立目录也应计入全局统计
         write_session(
             root.path(),
-            "central/sessions",
-            "central-hub",
+            "sessions",
+            "other-session",
             json!({
-                "id": "central-hub",
+                "id": "other-session",
                 "created_at": "2026-12-15 14:00:00",
                 "updated_at": "2026-12-15 14:05:00",
                 "messages": [
@@ -894,7 +890,7 @@ mod tests {
                             "prompt_cache_hit_tokens": 250,
                             "prompt_cache_miss_tokens": 250,
                             "model": "deepseek-chat",
-                            "agent_id": "central-hub",
+                            "agent_id": "other-session",
                             "source": "react",
                             "status": "failed"
                         }

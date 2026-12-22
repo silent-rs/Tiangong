@@ -32,8 +32,8 @@ export const StarsRuntimeContext = createContext<TiangongRuntime | null | undefi
 export const TIANGONG_TARGET_ALIASES: Record<string, string> = {
   'app.titlebar': 'header',
   'app.titlebar.right': 'header > div.ml-auto',
-  'workbench.body': '[data-central-body]',
-  'workbench.main': '[data-central-body] > main',
+  'workbench.body': '[data-workbench-body]',
+  'workbench.main': '[data-workbench-body] > main',
   'workbench.sidebar': '[data-sidebar="sidebar"]',
   'chat.composer': 'main textarea',
   'chat.composer.container': '[data-chat-composer]',
