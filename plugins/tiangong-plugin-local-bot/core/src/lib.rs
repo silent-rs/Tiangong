@@ -10,7 +10,7 @@ use tiangong_core::{
     tools::extension::{PromptSectionProvider, ToolOverrideHandler, ToolSpecProvider},
 };
 use tiangong_core_manager::plugin::{CoreManagerPlugin, WorkerPort};
-use tiangong_llm::ModelEndpoint;
+use tiangong_llm::SingleProviderClient;
 use tiangong_types::StreamEvent;
 
 pub const BOT_SESSION_ID: &str = "primary";
@@ -36,7 +36,7 @@ impl BotRuntime {
     pub fn new(
         data_dir: PathBuf,
         config: CoreConfig,
-        endpoint: ModelEndpoint,
+        model: impl Into<SingleProviderClient>,
         stream: Sender<StreamEvent>,
         workers: Option<Arc<dyn WorkerPort>>,
     ) -> Self {
@@ -52,7 +52,7 @@ impl BotRuntime {
             .storage_root(data_dir)
             .stream_tx(stream)
             .plugins(plugins)
-            .model_endpoint(endpoint)
+            .model_provider(model)
             .build();
         Self { core }
     }

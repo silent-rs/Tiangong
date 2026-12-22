@@ -31,26 +31,42 @@ impl Asr {
             so::OnlineRecognizer::create(&cfg).context("Zipformer 初始化失败")?,
         ))
     }
-    pub fn text(&self, x: &[f32]) -> String {
-        let s = self.0.create_stream();
-        for block in x.chunks(1600) {
-            s.accept_waveform(16000, block);
-            while self.0.is_ready(&s) {
-                self.0.decode(&s)
-            }
+    pub fn stream(&self) -> so::OnlineStream {
+        self.0.create_stream()
+    }
+    // Accept each capture block once. Only copy the hypothesis after a decoder step.
+    pub fn push(&self, stream: &so::OnlineStream, x: &[f32]) -> Option<String> {
+        stream.accept_waveform(16000, x);
+        if !self.0.is_ready(stream) {
+            return None;
         }
-        s.accept_waveform(16000, &[0.; 9600]);
-        s.input_finished();
-        while self.0.is_ready(&s) {
-            self.0.decode(&s)
+        Some(self.decode_ready(stream))
+    }
+    fn decode_ready(&self, stream: &so::OnlineStream) -> String {
+        while self.0.is_ready(stream) {
+            self.0.decode(stream);
         }
         self.0
-            .get_result(&s)
+            .get_result(stream)
             .map(|r| r.text.trim().to_owned())
             .unwrap_or_default()
     }
+    pub fn finish(&self, stream: so::OnlineStream, silence_ms: usize) -> String {
+        // The endpoint detector normally already supplied the right context.
+        let padding = 9600usize.saturating_sub(silence_ms * 16);
+        if padding > 0 {
+            stream.accept_waveform(16000, &[0.; 9600][..padding]);
+        }
+        stream.input_finished();
+        self.decode_ready(&stream)
+    }
+    // Only split speaker regions require independent decoding after segmentation.
+    pub fn text(&self, x: &[f32]) -> String {
+        let stream = self.stream();
+        stream.accept_waveform(16000, x);
+        self.finish(stream, 0)
+    }
 }
-
 // Whisper 80-bin Slaney log-mel, normalized last 8 seconds, left padded.
 fn mel(x: &[f32]) -> Vec<f32> {
     let mut audio = vec![0f32; 128000];
@@ -151,6 +167,10 @@ impl Listener {
             run: 0,
             confirmed: false,
         })
+    }
+    // Includes the bounded pre-roll and the frame that activated VAD.
+    pub fn onset_audio(&self) -> &[f32] {
+        &self.buf
     }
     pub fn active(&self) -> bool {
         self.active

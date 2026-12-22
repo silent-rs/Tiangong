@@ -77,10 +77,16 @@ struct Control {
     lost: AtomicBool,
     reset: AtomicBool,
     mic_muted: AtomicBool,
+    // 空名称跟随系统默认；代次隔离已排队的旧设备音频。
+    input_device: Lock<String>,
+    input_revision: AtomicU32,
+    input_online: AtomicBool,
     speaker_muted: AtomicBool,
     input_level: AtomicU32,
     output_level: AtomicU32,
     activity: AtomicU32,
+    // Latest hypothesis only; slow UI consumers cannot fill the final event queue.
+    partial: Lock<Option<String>>,
     listen_only: AtomicBool,
 }
 impl Control {
@@ -93,17 +99,49 @@ impl Control {
             lost: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             mic_muted: AtomicBool::new(false),
+            input_device: Lock::new(String::new()),
+            input_revision: AtomicU32::new(0),
+            input_online: AtomicBool::new(false),
             speaker_muted: AtomicBool::new(false),
             input_level: AtomicU32::new(0),
             output_level: AtomicU32::new(0),
             activity: AtomicU32::new(0),
+            partial: Lock::new(None),
             listen_only: AtomicBool::new(false),
+        }
+    }
+    fn invalidate_input(&self) {
+        self.input_online.store(false, Ordering::Release);
+        self.input_revision.fetch_add(1, Ordering::AcqRel);
+        self.reset.store(true, Ordering::Release);
+        self.input_level.store(0, Ordering::Release);
+        self.activity.store(0, Ordering::Release);
+        self.preview(String::new());
+        // 打断判定可能正在等待更多麦克风样本；不能让正在播放的回复永久暂停。
+        self.player.lock().unwrap().paused = false;
+    }
+    fn accepts_input(&self, revision: u32) -> bool {
+        self.input_online.load(Ordering::Acquire)
+            && revision == self.input_revision.load(Ordering::Acquire)
+    }
+    fn preview(&self, text: String) {
+        let mut slot = self.partial.lock().unwrap();
+        if self.mic_muted.load(Ordering::Acquire) || self.reset.load(Ordering::Acquire) {
+            *slot = Some(String::new());
+        } else {
+            *slot = Some(text);
         }
     }
     fn running(&self) -> bool {
         !self.stop.load(Ordering::Acquire)
     }
-    fn emit(&self, event: Value) {
+    fn emit(&self, mut event: Value) {
+        if matches!(
+            event["kind"].as_str(),
+            Some("transcript" | "input" | "people")
+        ) {
+            event["capture_revision"] = json!(self.input_revision.load(Ordering::Acquire));
+        }
         if self.events.try_send(event).is_err() {
             self.stop.store(true, Ordering::Release)
         }
@@ -196,6 +234,7 @@ fn route_discussion(
 
 struct Pipeline {
     vad: speech::Listener,
+    stream: Option<sherpa_onnx::OnlineStream>,
     asr: speech::Asr,
     discussion: Option<(discussion::Meeting, discussion::Diarizer)>,
     invitation: Vec<f32>,
@@ -206,13 +245,15 @@ struct Pipeline {
     was_busy: bool,
 }
 impl Pipeline {
-    fn new(root: &Path, args: &Value, voice: &tts::Voice) -> Result<Self> {
+    fn new(root: &Path, args: &Value, voice: Option<&tts::Voice>) -> Result<Self> {
         let mut invitation = vec![];
         let discussion = if args["discussion"] == true {
-            voice.stream("我可以补充一句吗？", |v| {
-                invitation.extend(v);
-                true
-            })?;
+            if let Some(voice) = voice {
+                voice.stream("我可以补充一句吗？", |v| {
+                    invitation.extend(v);
+                    true
+                })?;
+            }
             let mut m = discussion::Meeting::default();
             m.share = args["share"] == true;
             Some((m, discussion::Diarizer::new(root)?))
@@ -221,6 +262,7 @@ impl Pipeline {
         };
         Ok(Self {
             vad: speech::Listener::new(root)?,
+            stream: None,
             asr: speech::Asr::new(root)?,
             discussion,
             invitation,
@@ -231,10 +273,21 @@ impl Pipeline {
             was_busy: false,
         })
     }
-    fn feed(&mut self, ctrl: &Control, x: &[f32], at: Instant) -> Result<()> {
+    fn discard_stream(&mut self, ctrl: &Control) {
+        if self.stream.take().is_some() {
+            ctrl.preview(String::new());
+        }
+    }
+    fn feed(&mut self, ctrl: &Control, x: &[f32], at: Instant, revision: u32) -> Result<()> {
         let now = at.saturating_duration_since(self.origin).as_millis() as u64;
+        // 切换与 reset 的消费互斥，防止上一代帧清掉新设备的重置标记。
+        let selection = ctrl.input_device.lock().unwrap();
+        if revision != ctrl.input_revision.load(Ordering::Acquire) {
+            return Ok(());
+        }
         ctrl.activity.store(0, Ordering::Release);
         if ctrl.mic_muted.load(Ordering::Acquire) {
+            self.discard_stream(ctrl);
             self.muted = true;
             self.last_human = at;
             return Ok(());
@@ -247,22 +300,30 @@ impl Pipeline {
             }
             if ctrl.reset.swap(false, Ordering::AcqRel) {
                 p.paused = false;
+                self.last_human = at;
                 self.muted = true;
             }
             (p.busy(), p.tail, p.recent.clone())
         };
+        drop(selection);
         let aec = ctrl.aec.load(Ordering::Acquire);
         if !aec && (busy || at < tail) {
+            self.discard_stream(ctrl);
             self.was_busy |= busy;
             self.muted = true;
             return Ok(());
         }
         if self.muted {
+            self.discard_stream(ctrl);
             self.vad.reset();
             self.muted = false;
         }
         let asking = self.discussion.as_ref().is_some_and(|(m, _)| m.asking);
         let d = self.vad.feed(x, busy && !asking)?;
+        let selection = ctrl.input_device.lock().unwrap();
+        if revision != ctrl.input_revision.load(Ordering::Acquire) {
+            return Ok(());
+        }
         ctrl.activity
             .store(u32::from(self.vad.active()), Ordering::Release);
         if d.start || self.vad.active() {
@@ -273,11 +334,30 @@ impl Pipeline {
             if asking { p.cancel() } else { p.paused = true }
         }
         if d.resume {
+            self.discard_stream(ctrl);
             ctrl.player.lock().unwrap().paused = false;
         }
         if d.interrupt {
             ctrl.player.lock().unwrap().cancel();
             ctrl.notice("已打断播放");
+        }
+        drop(selection);
+        let echo = |s: &str| {
+            aec && at.saturating_duration_since(tail) < Duration::from_secs(4)
+                && resembles(s, &recent)
+        };
+        if d.start && self.vad.active() {
+            self.stream = Some(self.asr.stream());
+        }
+        if let Some(stream) = self.stream.as_ref() {
+            let samples = if d.start { self.vad.onset_audio() } else { x };
+            if let Some(text) = self.asr.push(stream, samples)
+                && d.audio.is_none()
+                && !busy
+                && !echo(&text)
+            {
+                ctrl.preview(text);
+            }
         }
         if let Some((m, diarizer)) = &mut self.discussion {
             if self.was_busy && !busy && !asking {
@@ -318,15 +398,21 @@ impl Pipeline {
         }
         let Some(audio) = d.audio else { return Ok(()) };
         ctrl.activity.store(2, Ordering::Release);
-        let echo = |s: &str| {
-            aec && at.saturating_duration_since(tail) < Duration::from_secs(4)
-                && resembles(s, &recent)
+        ctrl.preview(String::new());
+        let Some(stream) = self.stream.take() else {
+            return Ok(());
         };
+        let full_text = self.asr.finish(stream, d.gap);
+        if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let text = if let Some((m, diarizer)) = &mut self.discussion {
             let end = now.saturating_sub(d.gap as u64);
-            match diarizer.decode(&self.asr, &audio, end, echo)? {
+            match diarizer.decode(&self.asr, &full_text, &audio, end, echo)? {
                 Some(rows) => {
-                    if ctrl.mic_muted.load(Ordering::Acquire) {
+                    let _selection = ctrl.input_device.lock().unwrap();
+                    if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire)
+                    {
                         return Ok(());
                     }
                     route_discussion(ctrl, m, rows, end)
@@ -339,7 +425,7 @@ impl Pipeline {
                 }
             }
         } else {
-            let text = self.asr.text(&audio);
+            let text = full_text;
             if echo(&text) {
                 ctrl.aec.store(false, Ordering::Release);
                 ctrl.notice("疑似回声，已退回半双工");
@@ -349,7 +435,8 @@ impl Pipeline {
             }
         };
         if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
-            if ctrl.mic_muted.load(Ordering::Acquire) {
+            let _selection = ctrl.input_device.lock().unwrap();
+            if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire) {
                 return Ok(());
             }
             if self.discussion.is_none() {
@@ -420,15 +507,20 @@ impl Worker {
     }
 }
 fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply>) -> Result<()> {
-    let voice = tts::Voice::new(root, args["tts"] == "tensa")?;
-    let mut pipeline = Pipeline::new(root, args, &voice)?;
+    // 仅转写时不需要合成器，也不应访问外部语音服务。
+    let voice = (!c.listen_only.load(Ordering::Acquire))
+        .then(|| tts::Voice::new(root, args["tts"] == "tensa"))
+        .transpose()?;
+    let mut pipeline = Pipeline::new(root, args, voice.as_ref())?;
     if !c.running() {
         return Ok(());
     }
     let (tx, rx) = mpsc::sync_channel(64);
     thread::scope(|scope| {
-        let ctrl = c.clone();
-        scope.spawn(move || synth(ctrl, voice, replies));
+        if let Some(voice) = voice {
+            let ctrl = c.clone();
+            scope.spawn(move || synth(ctrl, voice, replies));
+        }
         let ctrl = c.clone();
         scope.spawn(move || {
             if let Err(e) = audio::run(ctrl.clone(), tx) {
@@ -437,8 +529,11 @@ fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply
         });
         while c.running() {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((x, t)) => {
-                    if let Err(e) = pipeline.feed(&c, &x, t) {
+                Ok((x, t, revision)) => {
+                    if !c.accepts_input(revision) {
+                        continue;
+                    }
+                    if let Err(e) = pipeline.feed(&c, &x, t, revision) {
                         c.fail(&format!("语音推理：{e}"));
                     }
                 }
@@ -480,7 +575,7 @@ impl Bot {
             }));
         }
         if op.starts_with("chat_") {
-            return self.1.lock().await.handle(op, &args);
+            return self.1.lock().await.handle(op, &args).await;
         }
         let owner = args["owner"]
             .as_str()
@@ -504,6 +599,20 @@ impl Bot {
                     worker.stop().await;
                 }
             }
+            "input_devices" => {
+                let selected = w.ctrl.input_device.lock().unwrap().clone();
+                drop(slot);
+                let devices = tokio::task::spawn_blocking(audio::input_devices).await??;
+                return Ok(json!({"devices":devices,"selected":selected}));
+            }
+            "select_input" => {
+                let name = args["device"].as_str().context("缺少输入设备")?;
+                ensure!(name.len() <= 1024 && !name.contains('\0'), "无效输入设备");
+                let mut selected = w.ctrl.input_device.lock().unwrap();
+                *selected = name.to_owned();
+                w.ctrl.invalidate_input();
+                return Ok(json!({"revision":w.ctrl.input_revision.load(Ordering::Acquire)}));
+            }
             "poll" => {
                 w.last = Instant::now();
                 let mut event = match timeout(Duration::from_millis(80), w.events.recv()).await {
@@ -514,8 +623,27 @@ impl Bot {
                     _ => json!({}),
                 };
                 let c = &w.ctrl;
+                let revision = c.input_revision.load(Ordering::Acquire);
+                if event["capture_revision"]
+                    .as_u64()
+                    .is_some_and(|r| r != u64::from(revision))
+                {
+                    // 过期的语音输入未送到界面，不应留下一直等待回复的半双工播放轮次。
+                    if event["kind"] == "input" {
+                        let mut player = c.player.lock().unwrap();
+                        if event["turn"] == player.turn {
+                            player.cancel();
+                        }
+                    }
+                    event = json!({});
+                }
+                if let Some(text) = c.partial.lock().unwrap().take() {
+                    event["partial"] = Value::String(text);
+                }
                 // 电平只随心跳读取，绝不挤占转写与控制事件队列。
                 event["audio"] = json!({
+                    "mic_online": c.input_online.load(Ordering::Acquire),
+                    "mic_revision": revision,
                     "input": c.input_level.swap(0, Ordering::Relaxed),
                     "output": c.output_level.swap(0, Ordering::Relaxed),
                     "phase": c.activity.load(Ordering::Acquire),
@@ -528,6 +656,7 @@ impl Bot {
                 if let Some(mute) = args["mic_muted"].as_bool() {
                     c.mic_muted.store(mute, Ordering::Release);
                     c.reset.store(true, Ordering::Release);
+                    c.preview(String::new());
                 }
                 if let Some(mute) = args["speaker_muted"].as_bool() {
                     c.speaker_muted.store(mute, Ordering::Release);

@@ -55,7 +55,31 @@ async fn protocol_and_lease() {
     });
     assert!(bot.handle("stop", json!({"owner":"other"})).await.is_err());
     let owner = json!({"owner":"demo"});
+    assert!(
+        bot.handle("select_input", json!({"owner":"other","device":"USB"}))
+            .await
+            .is_err()
+    );
+    ctrl.emit(json!({"kind":"transcript","rows":[["me","旧设备"]]}));
+    ctrl.mic_muted.store(true, Ordering::Release);
+    let switched = bot
+        .handle("select_input", json!({"owner":"demo","device":"USB"}))
+        .await
+        .unwrap();
+    assert_eq!(switched["revision"], 1);
+    assert!(ctrl.mic_muted.load(Ordering::Acquire));
+    let stale = bot.handle("poll", owner.clone()).await.unwrap();
+    assert!(stale["rows"].is_null());
+    assert_eq!(stale["audio"]["mic_online"], false);
+    // 无麦克风时文字回答仍能进入播报队列。
     let reply = bot.handle("begin_reply", owner.clone()).await.unwrap();
+    bot.handle(
+        "reply",
+        json!({"owner":"demo","turn":reply["turn"],"text":"文字回复"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(_rx.try_recv().unwrap().text, "文字回复");
     let turn = reply["turn"].as_u64().unwrap();
     assert!(ctrl.enqueue(turn, &[0.1; 480]));
     bot.handle(
@@ -74,10 +98,16 @@ async fn protocol_and_lease() {
     .await
     .unwrap();
     assert!(!ctrl.mic_muted.load(Ordering::Acquire));
+    ctrl.reset.store(false, Ordering::Release);
+    for i in 0..100 {
+        ctrl.preview(i.to_string());
+    }
     ctrl.input_level.store(42, Ordering::Release);
     ctrl.output_level.store(55, Ordering::Release);
     ctrl.emit(json!({"kind":"ready"}));
     let event = bot.handle("poll", owner).await.unwrap();
+    assert_eq!(event["partial"], "99");
+    assert_eq!(event["kind"], "ready");
     assert_eq!(event["audio"]["input"], 42);
     assert_eq!(event["audio"]["output"], 55);
     assert_eq!(ctrl.output_level.load(Ordering::Relaxed), 0);
@@ -91,19 +121,42 @@ async fn protocol_and_lease() {
 fn native_roundtrip() -> Result<()> {
     let root = root();
     let voice = tts::Voice::new(&root, false)?;
-    let mut pipeline = Pipeline::new(&root, &json!({}), &voice)?;
+    let mut pipeline = Pipeline::new(&root, &json!({}), Some(&voice))?;
     let (ctrl, mut rx) = control();
     let mut audio = wav("dialog_single");
     audio.extend([0.; 16000]);
     let mut count = 0;
+    let mut transcripts = 0;
+    let mut previews = Vec::new();
+    let mut first_ms = None;
     for (i, block) in audio.as_chunks::<512>().0.iter().enumerate() {
         pipeline.feed(
             &ctrl,
             block,
             pipeline.origin + Duration::from_millis(i as u64 * 32),
+            0,
         )?;
+        if let Some(text) = ctrl.partial.lock().unwrap().take()
+            && !text.is_empty()
+            && previews.last() != Some(&text)
+        {
+            assert!(pipeline.vad.active());
+            first_ms.get_or_insert(i * 32);
+            previews.push(text);
+        }
         while let Ok(e) = rx.try_recv() {
-            println!("{e}");
+            if e["kind"] == "transcript" {
+                let first = first_ms.take().expect("发言中应有临时转写");
+                println!(
+                    "first={first}ms final={}ms updates={}",
+                    i * 32,
+                    previews.len()
+                );
+                assert!(first < i * 32 && previews.len() >= 2);
+                assert!(pipeline.stream.is_none());
+                transcripts += 1;
+                previews.clear();
+            }
             if e["kind"] == "input" {
                 count += 1;
                 ctrl.player.lock().unwrap().cancel();
@@ -111,6 +164,7 @@ fn native_roundtrip() -> Result<()> {
         }
     }
     assert_eq!(count, 4);
+    assert_eq!(transcripts, count);
     let text = pipeline.asr.text(&wav("s1_b"));
     assert!(text.contains("北京"));
     let mut pcm = vec![];
@@ -165,7 +219,7 @@ fn native_speakers() -> Result<()> {
             .flat_map(|n| wav(&format!("s{n}_{letter}")))
             .collect();
         let end = (i + 1) as u64 * 10000;
-        let rows = d.decode(&asr, &x, end, |_| false)?.unwrap();
+        let rows = d.decode(&asr, &asr.text(&x), &x, end, |_| false)?.unwrap();
         println!("{rows:?} {:?}", d.people.counts(end));
         if i > 0 {
             assert_eq!(
@@ -303,4 +357,54 @@ fn discussion_timeline_is_separate_from_inference() {
     .unwrap();
     assert!(prompt.contains("天工你好") && !prompt.contains("仅本地内容"));
     assert_eq!(rx.try_recv().unwrap()["addressed"], true);
+}
+
+#[test]
+#[ignore = "requires local models and fixtures"]
+fn native_live_preview_mute_and_discussion() -> Result<()> {
+    let root = root();
+    let mut pipeline = Pipeline::new(&root, &json!({"discussion": true}), None)?;
+    let (ctrl, mut rx) = control();
+    ctrl.listen_only.store(true, Ordering::Release);
+    let mut now = pipeline.origin;
+    let mut utterance = wav("s1_b");
+    let spoken_len = utterance.len();
+    utterance.extend([0.; 22400]);
+    for muted in [true, false] {
+        let mut seen = false;
+        for (i, block) in utterance.as_chunks::<512>().0.iter().enumerate() {
+            now += Duration::from_millis(32);
+            pipeline.feed(&ctrl, block, now, 0)?;
+            if !seen
+                && ctrl
+                    .partial
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                assert!((i + 1) * 512 < spoken_len);
+                seen = true;
+                if muted {
+                    ctrl.mic_muted.store(true, Ordering::Release);
+                    pipeline.feed(&ctrl, &[0.; 512], now, 0)?;
+                    ctrl.mic_muted.store(false, Ordering::Release);
+                    assert!(pipeline.stream.is_none());
+                    break;
+                }
+            }
+        }
+        assert!(seen);
+        assert_eq!(ctrl.partial.lock().unwrap().as_deref(), Some(""));
+        let mut finals = 0;
+        while let Ok(event) = rx.try_recv() {
+            assert_ne!(event["kind"], "input");
+            if event["kind"] == "transcript" {
+                assert!(event["rows"].to_string().contains("北京"));
+                finals += 1;
+            }
+        }
+        assert_eq!(finals, usize::from(!muted));
+    }
+    Ok(())
 }

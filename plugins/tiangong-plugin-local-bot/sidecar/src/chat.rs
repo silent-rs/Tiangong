@@ -1,8 +1,7 @@
-//! One private conversation per Sidecar. Never consult the host's model registry.
+//! 独立会话；只保存宿主模型引用，凭据与供应商请求均留在宿主。
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     path::PathBuf,
     sync::mpsc,
@@ -11,8 +10,9 @@ use tiangong_core::{
     agent_input::{AgentInput, AgentInputKind},
     session::Session,
 };
-use tiangong_llm::{ModelEndpoint, ProviderProtocol, ReasoningEffort};
+use tiangong_llm::ReasoningEffort;
 use tiangong_plugin_local_bot_core::{BOT_SESSION_ID, BotRuntime};
+use tiangong_plugin_sidecar::host_model::{self, HostModel};
 use tiangong_types::{ContentBlock, StreamEvent};
 
 struct Running {
@@ -25,7 +25,7 @@ pub(super) struct Chat {
     root: Option<PathBuf>,
     lease: Option<File>,
     running: Option<Running>,
-    models: BTreeMap<String, ModelEndpoint>,
+    models: Vec<HostModel>,
     turn: u64,
     usage: Value,
     preview_id: String,
@@ -107,7 +107,7 @@ impl Chat {
         }
         json!({"usage":self.usage,"turn":self.turn,"busy":busy,"text":self.text,"failed":self.failed,"cancelled":self.cancelled})
     }
-    fn open(&mut self) -> Result<Value> {
+    async fn open(&mut self) -> Result<Value> {
         let root = self
             .root
             .clone()
@@ -125,18 +125,30 @@ impl Chat {
             self.root = Some(root.clone());
         }
         let mut view = self.snapshot();
-        if view["busy"] == false {
-            self.models = fs::read(root.join("bot-models.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default();
-            self.models.retain(|name, e| {
-                !name.trim().is_empty()
-                    && e.is_usable()
-                    && e.protocol != ProviderProtocol::ChatGptOAuth
-            });
-        }
-        view["models"] = json!(self.models.keys().collect::<Vec<_>>());
+        let entries = host_model::list().await;
+        view["model_unavailable"] = json!(entries.is_err());
+        // 保留宿主目录的供应商与组内顺序。跨供应商可重名，选择和持久化只使用 id。
+        self.models = entries.unwrap_or_default();
+        view["models"] = Value::Array(
+            self.models
+                .iter()
+                .map(|m| {
+                    let label = if m.label.is_empty() {
+                        &m.name
+                    } else {
+                        &m.label
+                    };
+                    json!({"key": m.id, "label": label, "provider": m.provider})
+                })
+                .collect(),
+        );
+        view["default_model"] = json!(self.models.iter().find(|m| m.is_default).map(|m| &m.id));
+        let saved = fs::read_to_string(root.join("model-ref")).ok();
+        let selected = saved
+            .as_ref()
+            .filter(|id| self.models.iter().any(|m| &m.id == *id));
+        view["missing_model"] = json!(saved.is_some() && selected.is_none());
+        view["selected_model"] = json!(selected);
         let mut rows = Vec::new();
         if root.join("sessions/primary.json").exists() {
             let s = Session::load_from_storage(&root, BOT_SESSION_ID)
@@ -161,59 +173,9 @@ impl Chat {
         view["history"] = Value::Array(rows);
         Ok(view)
     }
-    // Append only: never expose existing credentials or reassign them to a new URL.
-    fn add_model(&mut self, args: &Value) -> Result<Value> {
-        ensure!(
-            self.lease.is_some() && self.snapshot()["busy"] == false,
-            "请在空闲时配置模型"
-        );
-        let path = self
-            .root
-            .as_ref()
-            .context("缺少插件目录")?
-            .join("bot-models.json");
-        let field = |name: &str| args[name].as_str().unwrap_or_default().trim();
-        let name = field("name");
-        let model = field("model");
-        ensure!(
-            !name.is_empty() && name.len() <= 128 && !model.is_empty() && model.len() <= 256,
-            "请检查模型名称"
-        );
-        let Ok(url) = reqwest::Url::parse(field("url")) else {
-            return Ok(json!({"error":"请填写完整的 API 地址"}));
-        };
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if !(url.scheme() == "https" || (url.scheme() == "http" && local))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Ok(json!({"error":"请使用 HTTPS 或本机 HTTP 地址，不要包含凭据和查询参数"}));
-        }
-        let mut entries: serde_json::Map<String, Value> = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| anyhow::anyhow!("原模型配置无效，未修改"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(_) => anyhow::bail!("无法读取模型配置"),
-        };
-        if entries.contains_key(name) {
-            return Ok(json!({"error":"名称已存在，请换一个显示名称"}));
-        }
-        entries.insert(name.into(), json!({"base_url":url.as_str().trim_end_matches('/'),"model":model,"api_key":field("key")}));
-        let bytes = serde_json::to_vec_pretty(&entries)?;
-        let models: BTreeMap<String, ModelEndpoint> = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("原模型配置无效，未修改"))?;
-        tiangong_core::session::atomic_replace_file(&path, &bytes).context("保存失败")?;
-        self.models.insert(name.into(), models[name].clone());
-        Ok(json!({"name":name}))
-    }
-    pub(super) fn handle(&mut self, op: &str, args: &Value) -> Result<Value> {
-        if op == "chat_add_model" {
-            return self.add_model(args);
-        }
+    pub(super) async fn handle(&mut self, op: &str, args: &Value) -> Result<Value> {
         if op == "chat_open" {
-            return self.open();
+            return self.open().await;
         }
         let root = self.root.as_ref().context("请重新打开 Bot")?.clone();
         if op == "chat_send" {
@@ -224,26 +186,41 @@ impl Chat {
                 .filter(|t| !t.is_empty() && t.len() <= 65536)
                 .context("消息为空或过长")?;
             let model = args["model"].as_str().context("请选择模型")?;
-            let endpoint = self.models.get(model).context("未配置 Bot 模型")?.clone();
+            ensure!(
+                self.models.iter().any(|m| m.id == model),
+                "请重新选择天工模型"
+            );
+            let provider = host_model::resolve(Some(model)).await?;
+            let model_id = provider.id.clone();
             let effort: ReasoningEffort = serde_json::from_value(args["effort"].clone())
                 .map_err(|_| anyhow::anyhow!("无效思考强度"))?;
             let r = self.running.get_or_insert_with(|| {
                 let (tx, events) = mpsc::channel();
                 Running {
-                    bot: BotRuntime::new(root, Default::default(), endpoint.clone(), tx, None),
+                    bot: BotRuntime::new(
+                        root.clone(),
+                        Default::default(),
+                        provider.clone(),
+                        tx,
+                        None,
+                    ),
                     events,
-                    model: model.into(),
+                    model: model_id.clone(),
                 }
             });
             let core = r.bot.core();
-            if r.model != model
-                || serde_json::to_value(core.current_endpoint()).ok()
-                    != serde_json::to_value(&endpoint).ok()
+            if r.model != model_id
+                || core.current_endpoint().context_window != provider.context_window
             {
-                core.switch_model(endpoint)
+                core.switch_model(provider)
                     .map_err(|_| anyhow::anyhow!("切换模型失败"))?;
-                r.model = model.into();
+                r.model = model_id.clone();
             }
+            tiangong_core::session::atomic_replace_file(
+                &root.join("model-ref"),
+                model_id.as_bytes(),
+            )
+            .context("保存模型偏好失败")?;
             core.set_reasoning_effort(effort);
             core.deliver(AgentInputKind::prepared(vec![ContentBlock::text(text)]))
                 .map_err(|_| anyhow::anyhow!("Bot 无法开始对话"))?;

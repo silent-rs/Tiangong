@@ -169,6 +169,7 @@ impl Diarizer {
     pub fn decode(
         &mut self,
         asr: &Asr,
+        full_text: &str,
         x: &[f32],
         end: u64,
         echo: impl Fn(&str) -> bool,
@@ -177,7 +178,7 @@ impl Diarizer {
         let mut parts = vec![];
         for &(a, b, overlap) in &spans {
             let text = if spans.len() == 1 {
-                asr.text(x)
+                full_text.to_owned()
             } else {
                 asr.text(&[&[0.; 3200], &x[a..b]].concat())
             };

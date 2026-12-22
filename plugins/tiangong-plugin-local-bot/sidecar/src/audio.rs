@@ -10,7 +10,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
@@ -25,6 +25,7 @@ struct Framer {
     pcm: Block,
     filled: usize,
     tx: SyncSender<Packet>,
+    failed: Arc<AtomicBool>,
     ctrl: Arc<Control>,
 }
 impl Framer {
@@ -55,7 +56,7 @@ where
     f32: FromSample<T>,
 {
     let channels = cfg.channels as usize;
-    let ctrl = frames.ctrl.clone();
+    let failed = frames.failed.clone();
     Ok(device.build_input_stream(
         cfg,
         move |samples: &[T], info| {
@@ -75,7 +76,7 @@ where
                 frames.push(v, delay);
             }
         },
-        move |_| ctrl.fail("麦克风设备断开"),
+        move |_| failed.store(true, Ordering::Release),
         None,
     )?)
 }
@@ -205,26 +206,149 @@ impl Echo {
     }
 }
 
-pub fn run(ctrl: Arc<Control>, output: SyncSender<([f32; 512], Instant)>) -> Result<()> {
+/// 仅展示能唯一定位的名称；同名设备可通过系统默认路由选中，避免误开其他麦克风。
+pub fn input_devices() -> Result<Vec<String>> {
+    let mut names: Vec<_> = cpal::default_host()
+        .input_devices()?
+        .filter_map(|device| device.name().ok())
+        .filter(|s| !s.is_empty())
+        .collect();
+    names.sort();
+    Ok(names
+        .chunk_by(|a, b| a == b)
+        .filter(|group| group.len() == 1)
+        .map(|group| group[0].clone())
+        .collect())
+}
+
+fn selected_input(host: &cpal::Host, name: &str) -> Result<Device> {
+    if name.is_empty() {
+        return host.default_input_device().context("没有默认麦克风");
+    }
+    let mut matches = host
+        .input_devices()?
+        .filter(|device| device.name().is_ok_and(|label| label == name));
+    let device = matches.next().context("所选麦克风不可用")?;
+    if matches.next().is_some() {
+        bail!("存在同名麦克风，请使用系统默认输入");
+    }
+    Ok(device)
+}
+
+type InputFrame = ([f32; 512], Instant, u32);
+
+impl Framer {
+    fn new(ctrl: &Arc<Control>, tx: SyncSender<Packet>) -> Self {
+        Self {
+            tx,
+            pcm: [0.; 480],
+            filled: 0,
+            ctrl: ctrl.clone(),
+            failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+pub fn run(ctrl: Arc<Control>, output: SyncSender<InputFrame>) -> Result<()> {
     let host = cpal::default_host();
-    let (tx, mic) = mpsc::sync_channel(60);
     let (far, reference) = mpsc::sync_channel(60);
-    let frames = |tx| Framer {
-        tx,
-        pcm: [0.; 480],
-        filled: 0,
-        ctrl: ctrl.clone(),
-    };
+    // 播报流归通话持有，而不是归某次麦克风连接持有。
     let speaker = stream(
         host.default_output_device().context("没有扬声器")?,
         false,
-        frames(far),
+        Framer::new(&ctrl, far),
     )?;
-    let input = stream(
-        host.default_input_device().context("没有麦克风")?,
-        true,
-        frames(tx),
-    )?;
+    speaker.play()?;
+    ctrl.emit(serde_json::json!({"kind":"ready"}));
+    monitor_input(
+        &ctrl,
+        &reference,
+        &output,
+        |name, frames| {
+            let device = selected_input(&host, name)?;
+            let label = device.name().ok();
+            let input = stream(device, true, frames)?;
+            input.play()?;
+            Ok((input, label))
+        },
+        || {
+            host.default_input_device()
+                .and_then(|device| device.name().ok())
+        },
+    );
+    Ok(())
+}
+
+// 采集失败只销毁该代输入流。等待期间继续排空扬声器参考帧，避免恢复时混用旧音频。
+fn monitor_input<S>(
+    ctrl: &Arc<Control>,
+    reference: &mpsc::Receiver<Packet>,
+    output: &SyncSender<InputFrame>,
+    mut open: impl FnMut(&str, Framer) -> Result<(S, Option<String>)>,
+    mut default_name: impl FnMut() -> Option<String>,
+) {
+    while ctrl.running() {
+        let (selected, revision) = {
+            let name = ctrl.input_device.lock().unwrap();
+            (name.clone(), ctrl.input_revision.load(Ordering::Acquire))
+        };
+        let (tx, mic) = mpsc::sync_channel(60);
+        let frames = Framer::new(ctrl, tx);
+        let failed = frames.failed.clone();
+        if let Ok((_stream, name)) = open(&selected, frames) {
+            while reference.try_recv().is_ok() {}
+            ctrl.lost.store(false, Ordering::Release);
+            let mut check_at = Instant::now() + Duration::from_secs(2);
+            let result = capture_session(ctrl, reference, output, &mic, revision, || {
+                if failed.load(Ordering::Acquire) {
+                    return true;
+                }
+                if selected.is_empty() && Instant::now() >= check_at {
+                    check_at = Instant::now() + Duration::from_secs(2);
+                    if let Some(next) = default_name()
+                        && name.as_ref() != Some(&next)
+                    {
+                        return true;
+                    }
+                }
+                false
+            });
+            if result.is_err() {
+                ctrl.aec.store(false, Ordering::Release);
+            }
+        }
+        if !ctrl.running() {
+            break;
+        }
+        if revision != ctrl.input_revision.load(Ordering::Acquire) {
+            continue;
+        }
+        if ctrl.input_online.load(Ordering::Acquire) {
+            let _selection = ctrl.input_device.lock().unwrap();
+            if revision == ctrl.input_revision.load(Ordering::Acquire) {
+                ctrl.invalidate_input();
+            }
+            continue;
+        }
+        // 无设备、拒绝授权或格式不支持：限频重试，手动切换/挂断无需等待整个退避期。
+        for _ in 0..20 {
+            if !ctrl.running() || revision != ctrl.input_revision.load(Ordering::Acquire) {
+                break;
+            }
+            while reference.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn capture_session(
+    ctrl: &Control,
+    reference: &mpsc::Receiver<Packet>,
+    output: &SyncSender<InputFrame>,
+    mic: &mpsc::Receiver<Packet>,
+    revision: u32,
+    mut disconnected: impl FnMut() -> bool,
+) -> Result<()> {
     let mut echo = if ctrl.aec.load(Ordering::Acquire) {
         Some(Echo::new()?)
     } else {
@@ -233,15 +357,31 @@ pub fn run(ctrl: Arc<Control>, output: SyncSender<([f32; 512], Instant)>) -> Res
     let resample =
         sherpa_onnx::LinearResampler::create(48000, 16000).context("音频重采样初始化失败")?;
     let mut pending = VecDeque::new();
-    speaker.play()?;
-    input.play()?;
-    ctrl.emit(serde_json::json!({"kind":"ready"}));
-    while ctrl.running() {
-        let m = match mic.recv_timeout(Duration::from_millis(200)) {
+    let mut last_packet = Instant::now();
+    let mut first = true;
+    while ctrl.running()
+        && revision == ctrl.input_revision.load(Ordering::Acquire)
+        && !disconnected()
+    {
+        let m = match mic.recv_timeout(Duration::from_millis(100)) {
             Ok(m) => m,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if last_packet.elapsed() < Duration::from_secs(2) =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
+        last_packet = Instant::now();
+        // play() 成功不等于设备有回调；只有收到真实帧才报告上线。静音帧也是有效心跳。
+        if first {
+            let _selection = ctrl.input_device.lock().unwrap();
+            if !ctrl.running() || revision != ctrl.input_revision.load(Ordering::Acquire) {
+                break;
+            }
+            ctrl.input_online.store(true, Ordering::Release);
+            first = false;
+        }
         let at = Instant::now() - Duration::from_millis(m.delay.max(10) as u64);
         if !ctrl.aec.load(Ordering::Acquire) {
             echo = None;
@@ -277,7 +417,7 @@ pub fn run(ctrl: Arc<Control>, output: SyncSender<([f32; 512], Instant)>) -> Res
             for v in &mut frame {
                 *v = pending.pop_front().unwrap();
             }
-            match output.try_send((frame, at)) {
+            match output.try_send((frame, at, revision)) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => ctrl.lost.store(true, Ordering::Release),
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
@@ -285,4 +425,75 @@ pub fn run(ctrl: Arc<Control>, output: SyncSender<([f32; 512], Instant)>) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn missing_input_then_switch_disconnect_and_recover_without_stopping_playback() {
+        let (events, mut ui) = tokio::sync::mpsc::channel(16);
+        let ctrl = Arc::new(Control::new(events, false));
+        let (_far, reference) = mpsc::sync_channel(60);
+        let (output, audio) = mpsc::sync_channel(64);
+        let (opened, attempts) = mpsc::channel();
+        let worker = ctrl.clone();
+        let handle = thread::spawn(move || {
+            monitor_input(
+                &worker,
+                &reference,
+                &output,
+                |name, frames| {
+                    opened
+                        .send((name.to_owned(), frames.failed.clone()))
+                        .unwrap();
+                    if name.is_empty() {
+                        bail!("模拟无默认输入设备");
+                    }
+                    for _ in 0..6 {
+                        frames
+                            .tx
+                            .try_send(Packet {
+                                pcm: [0.1; 480],
+                                delay: 0,
+                            })
+                            .unwrap();
+                    }
+                    Ok((frames, Some(name.to_owned())))
+                },
+                || None,
+            );
+        });
+        let wait = Duration::from_secs(3);
+        assert_eq!(attempts.recv_timeout(wait).unwrap().0, "");
+        assert!(ctrl.running() && !ctrl.input_online.load(Ordering::Acquire));
+        let turn = ctrl.player.lock().unwrap().begin();
+        assert!(ctrl.enqueue(turn, &[0.1, 0.2, 0.3]));
+        assert_eq!(ctrl.player.lock().unwrap().next(), Some(0.1));
+        {
+            let mut device = ctrl.input_device.lock().unwrap();
+            *device = "USB".into();
+            ctrl.invalidate_input();
+        }
+        let (name, failed) = attempts.recv_timeout(wait).unwrap();
+        assert_eq!(name, "USB");
+        let (_, _, first) = audio.recv_timeout(wait).unwrap();
+        assert!(ctrl.accepts_input(first));
+        ctrl.player.lock().unwrap().paused = true;
+        failed.store(true, Ordering::Release);
+        let (name, _) = attempts.recv_timeout(wait).unwrap();
+        assert_eq!(name, "USB");
+        let mut revision = first;
+        while revision == first {
+            revision = audio.recv_timeout(wait).unwrap().2;
+        }
+        assert!(!ctrl.accepts_input(first));
+        assert!(ctrl.accepts_input(revision));
+        assert_eq!(ctrl.player.lock().unwrap().next(), Some(0.2));
+        assert!(ctrl.running() && ui.try_recv().is_err());
+        ctrl.stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
 }

@@ -1,6 +1,7 @@
 // Bot owns the draft, file handling, voice action and all backend callbacks.
 // This adapter contains no React runtime, host store or host session API.
 type Marker = { draft?: string; model?: string; effort?: string };
+type ModelOption = { key: string; label: string; provider: string };
 type Binding = { update(state: object): void; dispose(): void };
 type Mount = (name: string, node: HTMLElement, provider: object) => Binding;
 type Options = {
@@ -8,7 +9,7 @@ type Options = {
   send(text: string): Promise<boolean>;
   stop(): void;
   voice(): void;
-  configure(): void;
+  selectModel(id: string): void;
   notify(text: string): void;
   refresh(): void;
 };
@@ -36,7 +37,7 @@ export function mount(bind: Mount, node: HTMLElement, options: Options) {
   const binding = bind('chat.composer', node, {
     change(text: string) { marker.draft = text; refresh(); },
     async send(text: string) {
-      if (!marker.model) return options.configure();
+      if (!marker.model) return notify("请先选择天工对话模型，或在设置中添加模型");
       if (tooLong(text)) return notify('消息过长，请缩短至 64 KB 以内');
       if (await options.send(text) && marker.draft === text) {
         marker.draft = '';
@@ -44,17 +45,16 @@ export function mount(bind: Mount, node: HTMLElement, options: Options) {
       }
     },
     cancel: options.stop,
-    model(name: string) { marker.model = name; refresh(); },
+    model: options.selectModel,
     effort(value: string) { marker.effort = value; refresh(); },
-    addModel: options.configure,
     attach: () => file.click(), attachTitle: '插入文本文件内容',
     action: options.voice,
   });
   return {
-    update(state: { connected: boolean; busy: boolean; talking: boolean; models: string[]; status?: string; usage?: { tps?: number; total?: number } }) {
+    update(state: { connected: boolean; busy: boolean; talking: boolean; lockModel: boolean; models: ModelOption[]; status?: string; usage?: { tps?: number; total?: number } }) {
       binding.update({
         text: marker.draft || '', busy: state.busy, disabled: !state.connected,
-        models: state.models, model: marker.model || '', modelLocked: state.talking,
+        models: state.models, model: marker.model || '', modelLocked: state.lockModel,
         effort: marker.effort || 'medium', status: state.status, usage: state.usage,
         action: { icon: state.talking ? 'hangup' : 'audio', title: state.talking ? '挂断' : marker.model ? '语音通话' : '本地语音转写' },
       });
