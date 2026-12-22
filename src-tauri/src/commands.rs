@@ -195,25 +195,12 @@ pub async fn get_sessions(state: State<'_, TiangongApp>) -> Result<Vec<SessionLi
     .map_err(|error| format!("等待会话列表加载失败：{error}"))
 }
 
-/// 中枢后台工作状态（前端「后台工作」状态条数据源）。
-#[tauri::command]
-pub async fn get_central_work_status(
-    state: State<'_, TiangongApp>,
-) -> Result<Vec<crate::central::CentralWorkStatus>, String> {
-    Ok(state.inner().central_work_status())
-}
-
 /// 获取单个会话的元数据（精确更新列表时使用，避免全量刷新）。
 #[tauri::command]
 pub async fn get_session_meta(
     session_id: String,
     state: State<'_, TiangongApp>,
 ) -> Result<Option<SessionListItem>, String> {
-    // 中枢对话不属于普通会话列表（单独存储）：无列表元数据可更新，
-    // 返回 None 防止前端把中枢条目追加进普通列表。
-    if crate::central::is_central_session(&session_id) {
-        return Ok(None);
-    }
     let manager = state.core_manager.clone();
     tokio::task::spawn_blocking(move || {
         let meta = tiangong_core_manager::SessionMetadata::load_from_storage(
@@ -484,24 +471,13 @@ pub async fn delete_sessions_by_cwd(
 /// 失败回滚只能关闭本次 ensure 绑定的实例，并且必须等待 worker 最终写盘结束，
 /// 才能恢复宿主快照，避免旧 Core 的迟到持久化覆盖回滚结果。
 pub(crate) async fn shutdown_join_core_if_current(state: &TiangongApp, session_id: &str) {
-    // 中枢 Core 由 app 直接持有，回滚走中枢关闭路径
-    if crate::central::is_central_session(session_id) {
-        state.shutdown_join_central_core().await;
-        return;
-    }
     if let Err(error) = state.core_manager.retire_core(session_id, false).await {
         tracing::warn!(%session_id, %error, "失败回滚时关闭 Core 失败");
     }
 }
 
-/// 会话 Core 存活判定：中枢对话由 app 直接持有的中枢 Core 回答，其余走
-/// CoreManager registry。
 fn session_core_alive(state: &TiangongApp, session_id: &str) -> bool {
-    if crate::central::is_central_session(session_id) {
-        state.central.central_core_alive()
-    } else {
-        state.core_manager.has_live_core(session_id)
-    }
+    state.core_manager.has_live_core(session_id)
 }
 
 /// 更新会话标题
@@ -670,12 +646,6 @@ async fn send_message_inner(
     }
 
     if let Some(command) = parse_context_slash_command(&content) {
-        // 中枢对话不支持上下文管理命令（review i 项）：经 run_context_slash_command
-        // 会无条件走普通 ensure_core，为 central-hub 创建带全插件的第二个 Core，
-        // 绕过 §5 权限边界并与中枢自身事件消费者双写。
-        if crate::central::is_central_session(&session_id) {
-            return Err("中枢对话不支持上下文管理命令".to_string());
-        }
         let active_id = state
             .with_state_read(|core_state| Ok(core_state.active_session_id.as_str().to_string()))
             .await?;
@@ -786,81 +756,6 @@ async fn send_message_inner(
     // 获取或创建 TiangongCore(Core 的 deliver 负责 load session + 追加消息 +
     // persist,host 不再预写——issue #245 整改方案)。
     let (stream_tx, stream_rx) = mpsc::channel::<StreamEvent>();
-
-    // 中枢对话（crate::central）不经 CoreManager：中枢 Core 由 app 直接构造
-    // 与投递（内置且唯一的中枢插件），模型 = 设置的主对话模型（§15.12）。
-    if crate::central::is_central_session(&session_id) {
-        let is_new = match state.ensure_central_core(&app, stream_tx).await {
-            Ok(is_new) => is_new,
-            Err(error) => {
-                let _ =
-                    restore_failed_user_message_state(state, &session_id, &user_message_id).await;
-                cleanup_unreferenced_input_attachments(
-                    state,
-                    raw_attachments_for_paths(created_paths),
-                )
-                .await;
-                abort_session_send(state, &session_id, revision, true).await;
-                return Err(error);
-            }
-        };
-        if is_new {
-            start_stream_consumer(app.clone(), session_id.clone(), stream_rx);
-        }
-        // 暂存的后台工作回报随用户消息一并进入对话（批量汇报模式）：
-        // 先逐条注入回报，再投用户消息——中枢空闲时回报开启汇报 turn、
-        // 用户消息按 Core 原生引导语义并入同一轮；执行中则按序排队。
-        // 与 deliver_pending_work_reports 同语义（review k 残余）：
-        // 投递失败的放回队列并保留待汇报登记；全部成功才清状态。
-        let flushed = state.take_central_work_reports();
-        let mut flush_failed: Vec<String> = Vec::new();
-        for notice in flushed {
-            let notice_prepared = vec![tiangong_types::ContentBlock::text(notice.clone())];
-            // G3：flush 路径 kind 与即时注入同源（system_note_kind_for）
-            // ——征询回报在用户消息汇入时同样以 decision 展开，双路径
-            // 不再分叉。
-            let kind = crate::central_host::events::system_note_kind_for(&notice);
-            if let Err(error) = state.deliver_central_message(
-                scru128::new().to_string(),
-                notice_prepared,
-                Some(crate::central_host::events::system_note_render(kind)),
-            ) {
-                tracing::warn!(%error, "后台工作回报注入中枢失败（放回队列，继续投递用户消息）");
-                flush_failed.push(notice);
-            }
-        }
-        if flush_failed.is_empty() {
-            state.clear_queued_work_reports();
-            crate::central_host::events::emit_central_work_updated(&app);
-        } else {
-            state.push_central_work_reports(flush_failed);
-        }
-        if let Err(error) =
-            state.deliver_central_message(user_message_id.clone(), prepared.clone(), render)
-        {
-            if matches!(delivery_kind, UserMessageDeliveryKind::NewTurn) {
-                state.shutdown_join_central_core().await;
-            }
-            let _ = restore_failed_user_message_state(state, &session_id, &user_message_id).await;
-            cleanup_unreferenced_input_attachments(state, raw_attachments_for_paths(created_paths))
-                .await;
-            abort_session_send(state, &session_id, revision, true).await;
-            return Err(error);
-        }
-        state.mark_input_revision_delivered(&session_id, revision);
-        // 与普通路径同口径的发送态收尾（review a 项）：缺它则 begin_input_send
-        // 里的 is_sending 永真，中枢第二条消息会被「已有消息正在准备发送」拒绝。
-        let finish_result = state
-            .with_state(|core_state| {
-                crate::state_ops::finish_input_send(core_state, &session_id, revision, true)
-            })
-            .await;
-        if let Err(error) = finish_result {
-            tracing::error!(session_id, revision, error = %error, "中枢消息已发送，但输入缓存终态更新失败");
-        }
-        release_input_send_claim_and_cleanup(state, &session_id, revision).await;
-        return Ok(());
-    }
 
     let workspace_dir = if state.core_manager.session_exists(&session_id) {
         None
@@ -1003,28 +898,6 @@ pub(crate) async fn restore_failed_user_message_state(
         .await
 }
 
-/// 进入中枢模式的激活问候（§4.2）：ensure 中枢 Core 后注入状态摘要，
-/// 驱动模型主动问候。幂等（每进程首次）。前端切换流程尾部调用，失败静默
-/// （问候是增强体验，不阻塞模式切换）。
-#[tauri::command]
-pub async fn central_activation_greeting(app: AppHandle) -> Result<(), String> {
-    use tauri::Manager;
-    let state = app.state::<TiangongApp>();
-    let (stream_tx, stream_rx) = std::sync::mpsc::channel::<tiangong_types::StreamEvent>();
-    let is_new = state
-        .ensure_central_core(&app, stream_tx)
-        .await
-        .map_err(|error| format!("中枢 Core 不可用：{error}"))?;
-    if is_new {
-        start_stream_consumer(
-            app.clone(),
-            crate::central::CENTRAL_SESSION_ID.to_string(),
-            stream_rx,
-        );
-    }
-    crate::central_host::inject_central_activation_summary(&state.inner().central)
-}
-
 fn emit_session_stream_event<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     session_id: &str,
@@ -1077,75 +950,17 @@ fn forward_session_event_to_plugins(session_id: &str, event: &tiangong_types::St
     tiangong_plugin_runtime::bridge::bridge_emit(channel, &payload.to_string());
 }
 
-/// 消费 StreamEvent：按会话转发给前端，并维护消息投递边界。
-/// 流终态回调（一次性）：首个 Done/Error/流关闭时触发，done 表示是否
-/// 正常完成、reason 携带失败原因。中枢派发用它接收 Worker 终态（替代
-/// 此前的专用 watcher——其会 break 丢弃 receiver，令会话事件流无人消费）。
-pub type StreamFinishedHandler = Box<dyn Fn(bool, String) + Send>;
-/// 终态回调槽（每会话一个，可多挂载）：每次 turn 终态触发并清空全部
-/// 已挂回调——派发与引导共用同一消费者流，逐 work 挂载各自的回报回调。
-pub type StreamFinishedSlot = std::sync::Arc<std::sync::Mutex<Vec<StreamFinishedHandler>>>;
-// T6 实现口径（第十四轮 W8 说明）：未采用 FinishedCtx 类型改造——流
-// 终态事件不携带 work_id，fire 侧无法精确归属；改为回调侧归属过滤
-// （attach 时闭包携带 work，fire 时查 registry 当前条目判定），与 S6
-// 状态幂等守卫构成双重防线（见 app.rs handle_work_terminal）。
-
 pub(crate) fn start_stream_consumer<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     session_id: String,
     stream_rx: std::sync::mpsc::Receiver<tiangong_types::StreamEvent>,
 ) {
-    // 回调统一走执行路由器（R1）：终态按 session 的活跃 execution 路由，
-    // 回调未挂时暂存（投递后瞬间完成的 turn 不丢终态）。路由器挂载于
-    // app 全局状态（同 review N1 语义：不依赖消费者创建时闭包携带槽，
-    // 会话被普通模式激活后挂载的回调同样可被触发）。
-    let fire_session_finished =
-        |app: &tauri::AppHandle<R>, session_id: &str, done: bool, reason: String| {
-            use tauri::Manager;
-            let state = app.state::<TiangongApp>();
-            state
-                .inner()
-                .central
-                .execution_router
-                .fire(session_id, done, reason);
-        };
-    // 中枢工作活动可见（§9.1 / Issue #778 保留部分）：Worker 与 workspace 一一对应，
-    // 当前活跃 session 的流事件映射为活动状态值（回复中 / 思考中 / 工具执行 /
-    // 压缩上下文 / 切换模型 / 重试 …），刷新 registry 的活动状态与最近动作。
-    // 采集置于循环体最前、任何 continue 之前——压缩 / 切换事件走免锁快速通道，
-    // 也要被采集。普通会话先按 session 做一次 registry 短锁排除，不分类、不分配
-    // 文案、不访问 Core；`execution_id` 只用于终态路由/审计，不参与活动投影。
-    let update_central_activity =
-        |app: &tauri::AppHandle<R>, session_id: &str, event: &tiangong_types::StreamEvent| {
-            use tauri::Manager;
-            let state = app.state::<crate::app::TiangongApp>();
-            if !state.inner().central.has_running_work_session(session_id) {
-                return;
-            }
-            // 已退役 Core 的缓冲事件不得改写同会话新实例的登记
-            if !session_core_alive(state.inner(), session_id) {
-                return;
-            }
-            // 仅实际变化时广播；重复 Delta/Reasoning 不会刷新前端，也无需
-            // 额外节流，避免窗口内最后一次变化被丢弃。
-            if crate::central_host::activity::note_stream_signal(
-                &state.inner().central,
-                session_id,
-                event,
-            ) == crate::central_host::activity::Emit::Now
-            {
-                crate::central_host::emit_central_work_updated(app);
-            }
-        };
-
     use tiangong_types::StreamEvent;
 
     let rt = tokio::runtime::Handle::current();
     thread::spawn(move || {
         for session_event in stream_rx.iter() {
             let app_state = app.state::<TiangongApp>();
-            // 活动状态采集先于一切分支（含免锁快速通道）
-            update_central_activity(&app, &session_id, &session_event);
             if matches!(&session_event, StreamEvent::TurnElapsed { .. }) {
                 if session_core_alive(app_state.inner(), &session_id) {
                     emit_session_stream_event(&app, &session_id, &session_event);
@@ -1218,12 +1033,6 @@ pub(crate) fn start_stream_consumer<R: tauri::Runtime>(
             }
 
             if is_done || is_error {
-                // 一次性终态回调（中枢派发监听 Worker 完成；普通会话为 None）
-                let callback_reason = match &event {
-                    StreamEvent::Error { message } => message.clone(),
-                    _ => String::new(),
-                };
-                fire_session_finished(&app, &session_id, is_done, callback_reason);
                 let final_sid = sid.clone();
                 let completed_remote_message_id = app_state.remote_turn_owner(&final_sid);
 
@@ -1256,7 +1065,6 @@ pub(crate) fn start_stream_consumer<R: tauri::Runtime>(
                 Ok(())
             }));
             app_state.fail_remote_session_waiters(&session_id, "执行已中断：Core 事件流已关闭");
-            fire_session_finished(&app, &session_id, false, "Core 事件流已关闭".to_string());
             emit_session_stream_event(
                 &app,
                 &session_id,
@@ -1392,42 +1200,6 @@ pub async fn edit_and_resend(
         .load_session(&session_id)
         .ok()
         .and_then(|session| session.model_ref);
-    // 中枢对话（crate::central）：编辑重发走中枢 Core 直接投递，不经 CoreManager。
-    if crate::central::is_central_session(&session_id) {
-        let is_new = match state.ensure_central_core(&app, stream_tx).await {
-            Ok(is_new) => is_new,
-            Err(error) => {
-                restore_edited_session(state.inner(), &session_id, original_session).await;
-                cleanup_unreferenced_input_attachments(
-                    state.inner(),
-                    raw_attachments_for_paths(created_paths.clone()),
-                )
-                .await;
-                return Err(error);
-            }
-        };
-        if is_new {
-            start_stream_consumer(app.clone(), session_id.clone(), stream_rx);
-        }
-        if let Err(error) =
-            state.deliver_central_message(message_id.clone(), prepared.clone(), None)
-        {
-            restore_edited_session(state.inner(), &session_id, original_session).await;
-            cleanup_unreferenced_input_attachments(
-                state.inner(),
-                raw_attachments_for_paths(created_paths.clone()),
-            )
-            .await;
-            return Err(error);
-        }
-        let _ = session_model_ref;
-        cleanup_unreferenced_input_attachments(
-            state.inner(),
-            raw_attachments_for_paths(created_paths),
-        )
-        .await;
-        return Ok(());
-    }
     let ensured = state
         .ensure_core(&session_id, None, None, None, None, stream_tx)
         .await;
@@ -1538,14 +1310,6 @@ pub async fn cancel_turn(
     if session_id.trim().is_empty() {
         return Err("取消目标会话 ID 不能为空".to_string());
     }
-    // 中枢对话：直接向 app 持有的中枢 Core 发送取消
-    if crate::central::is_central_session(&session_id) {
-        if state.cancel_central_turn() {
-            return Ok(true);
-        }
-        // Core 尚未创建（从未发送）：无可取消的执行
-        return Ok(false);
-    }
     if state.inner().core_manager.cancel_core(&session_id) {
         return Ok(true);
     }
@@ -1595,9 +1359,6 @@ pub async fn resume_failed_turn(
         || state.core_manager.is_core_busy(&session_id)
     {
         return Err("目标会话正在执行，请等待本轮结束".to_string());
-    }
-    if crate::central::is_central_session(&session_id) {
-        return state.resume_central_failed_turn();
     }
     if !state.core_manager.session_exists(&session_id) {
         return Err("会话不存在，无法继续本轮".to_string());

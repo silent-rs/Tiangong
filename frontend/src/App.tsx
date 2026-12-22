@@ -1,6 +1,5 @@
 import { MainApp } from './pages/MainApp'
 import { ToastProvider } from './components/Toast'
-import { CentralNotificationBridge } from './features/central'
 import { StartupPrepareGate } from './components/StartupPrepareGate'
 import { useTheme } from './hooks/useTheme'
 import { TiangongStarsRoot } from './plugin-host/TiangongStarsRoot'
@@ -12,7 +11,6 @@ function App() {
   return (
     <ToastProvider>
       <TiangongStarsRoot>
-        <CentralNotificationBridge />
         <StartupPrepareGate>
           <MainApp />
         </StartupPrepareGate>

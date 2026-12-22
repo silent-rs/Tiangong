@@ -29,16 +29,15 @@ function registerDomains(engine: StarsEngine) {
   const changedPhase = (s: AppState, prev: AppState) => changedSession(s, prev) || phase(s) !== phase(prev);
 
   hub.registerDomain('state.workbench', {
-    getSnapshot: () => ({ centralMode: useStore.getState().centralMode, theme: engine.getTheme() }),
+    getSnapshot: () => ({ theme: engine.getTheme() }),
     subscribe(notify) {
-      const stopStore = watch((s, prev) => s.centralMode !== prev.centralMode)(notify);
       let theme = engine.getTheme();
       const stopTheme = engine.subscribe(() => {
         if (theme === engine.getTheme()) return;
         theme = engine.getTheme();
         notify();
       });
-      return () => { stopStore(); stopTheme(); };
+      return stopTheme;
     },
   });
   hub.registerDomain('state.session.runtime', {

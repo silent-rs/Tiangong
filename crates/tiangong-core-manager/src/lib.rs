@@ -32,8 +32,7 @@ pub use workspace::resolve_effective_cwd;
 use std::path::{Path, PathBuf};
 
 /// 会话文件路径：委托 [`tiangong_core::session::Session::session_file_path`]，
-/// 读取、持久化、元数据与回收站共用同一规则（含中枢对话的单独存储规则，
-/// 见 `tiangong_types::central_session`）。
+/// 读取、持久化、元数据与回收站共用同一规则。
 fn session_file_path(storage_root: &Path, session_id: &str) -> Result<PathBuf, String> {
     tiangong_core::session::Session::session_file_path(storage_root, session_id)
 }

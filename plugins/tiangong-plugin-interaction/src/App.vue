@@ -24,7 +24,6 @@ interface StarsHostBridge extends HostBridge {
   execute?: (commandId: string, args?: unknown) => Promise<unknown>;
 }
 
-const CENTRAL_SESSION_ID = 'central-hub';
 
 interface Props {
   initialHostContext?: HostContext;
@@ -40,7 +39,6 @@ const props = withDefaults(defineProps<Props>(), {
 
 const requests = ref<InteractionRequest[]>([]);
 const currentSessionId = ref<string | null>(null);
-const centralMode = ref(false);
 const nowMs = ref(Date.now());
 const connectionError = ref('');
 const rootElement = ref<HTMLElement | null>(null);
@@ -51,7 +49,6 @@ let provider: ReturnType<typeof createToolProvider> | null = null;
 let stopRequested: (() => void) | null = null;
 let stopClosed: (() => void) | null = null;
 let stopSessionMeta: (() => void) | null = null;
-let stopWorkbench: (() => void) | null = null;
 let stopHostContext: (() => void) | null = null;
 let countdownTimer: ReturnType<typeof setInterval> | null = null;
 let composerResizeObserver: ResizeObserver | null = null;
@@ -63,14 +60,8 @@ let disposed = false;
 const settlement = createSettlementGuard();
 const closeRemovalTimers = new Map<string, number>();
 
-const isCentral = computed(
-  () => centralMode.value || currentSessionId.value === CENTRAL_SESSION_ID,
-);
-
 const request = computed(() => {
-  const candidates = isCentral.value
-    ? requests.value
-    : requests.value.filter((item) => item.sessionId === currentSessionId.value);
+  const candidates = requests.value.filter((item) => item.sessionId === currentSessionId.value);
   return candidates.find((item) => item.status === 'pending' || item.status === 'submitting')
     ?? candidates[0]
     ?? null;
@@ -352,7 +343,7 @@ function startDockTracking() {
   dockTrackingActive = true;
   measureComposerDock();
   window.addEventListener('resize', measureComposerDock, { passive: true });
-  const body = document.querySelector('[data-central-body]') ?? document.body;
+  const body = document.querySelector('[data-workbench-body]') ?? document.body;
   if (body && typeof MutationObserver === 'function') {
     bodyMutationObserver = new MutationObserver(measureComposerDock);
     bodyMutationObserver.observe(body, { childList: true, subtree: true });
@@ -433,15 +424,6 @@ onMounted(async () => {
         // ignore malformed state snapshot
       }
     });
-    stopWorkbench = bridge.on('state.workbench', (raw) => {
-      if (disposed) return;
-      try {
-        const parsed = JSON.parse(raw) as { centralMode?: boolean };
-        centralMode.value = Boolean(parsed.centralMode);
-      } catch {
-        // ignore malformed workbench snapshot
-      }
-    });
     if (visible.value) {
       lastBlockedState = false;
       syncComposerBlocked(true);
@@ -463,8 +445,6 @@ onUnmounted(() => {
   stopClosed = null;
   stopSessionMeta?.();
   stopSessionMeta = null;
-  stopWorkbench?.();
-  stopWorkbench = null;
   stopHostContext?.();
   stopHostContext = null;
   if (countdownTimer) {
