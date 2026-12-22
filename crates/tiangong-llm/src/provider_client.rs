@@ -193,6 +193,7 @@ pub struct SingleProviderClient {
     cfg: ModelEndpoint,
     /// 重试时的回调通知（可选）
     on_retry: Option<OnRetryCallback>,
+    delegate: Option<ProviderHandle>,
     providers: ProviderCache,
     options: crate::Options,
 }
@@ -206,7 +207,16 @@ impl std::fmt::Debug for SingleProviderClient {
     }
 }
 
+impl From<ModelEndpoint> for SingleProviderClient {
+    fn from(endpoint: ModelEndpoint) -> Self {
+        Self::new(endpoint)
+    }
+}
+
 impl SingleProviderClient {
+    pub fn endpoint(&self) -> &ModelEndpoint {
+        &self.cfg
+    }
     pub fn with_options(mut self, options: crate::Options) -> Self {
         self.options = options;
         self
@@ -398,6 +408,7 @@ impl SingleProviderClient {
             session_id: scru128::new().to_string(),
             cfg,
             on_retry: None,
+            delegate: None,
             providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             options: crate::Options {
                 temperature: configured_temperature_f32(),
@@ -583,6 +594,12 @@ impl SingleProviderClient {
         Ok(models)
     }
 
+    /// 使用调用方提供的单次推理通道，重试预算仍属于当前生成。
+    pub fn with_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
+        self.delegate = Some(provider);
+        self
+    }
+
     pub fn protocol(&self) -> ProviderProtocol {
         self.cfg.protocol
     }
@@ -593,6 +610,13 @@ impl SingleProviderClient {
         session_id: Option<&str>,
         max_retries: u32,
     ) -> Result<ProviderHandle> {
+        if let Some(inner) = &self.delegate {
+            return Ok(Arc::new(crate::provider::TiangongProvider::new(
+                inner.clone(),
+                max_retries,
+                self.on_retry.clone(),
+            )));
+        }
         let session_id = session_id.unwrap_or(&self.session_id);
         let key = (timeout_ms, session_id.to_owned(), max_retries);
         let mut providers = self
@@ -602,43 +626,13 @@ impl SingleProviderClient {
         if let Some(provider) = providers.get(&key) {
             return Ok(provider.clone());
         }
-        let provider: ProviderHandle = match self.protocol() {
-            ProviderProtocol::Anthropic => Arc::new(build_anthropic_provider_from_config(
-                &self.cfg,
-                timeout_ms,
-                self.on_retry.clone(),
-                session_id,
-                max_retries,
-            )?),
-            ProviderProtocol::OpenAi => Arc::new(build_openai_responses_provider_from_config(
-                &self.cfg,
-                timeout_ms,
-                self.on_retry.clone(),
-                session_id,
-                max_retries,
-            )?),
-            ProviderProtocol::ChatGptOAuth => Arc::new(build_chatgpt_provider_from_config(
-                &self.cfg,
-                timeout_ms,
-                self.on_retry.clone(),
-                session_id,
-                max_retries,
-            )?),
-            ProviderProtocol::OpenAiChatCompletions => Arc::new(build_openai_provider_from_config(
-                &self.cfg,
-                timeout_ms,
-                self.on_retry.clone(),
-                session_id,
-                max_retries,
-            )?),
-            ProviderProtocol::DeepSeek => Arc::new(build_deepseek_provider_from_config(
-                &self.cfg,
-                timeout_ms,
-                self.on_retry.clone(),
-                session_id,
-                max_retries,
-            )?),
-        };
+        let provider = vendor_provider(
+            &self.cfg,
+            timeout_ms,
+            self.on_retry.clone(),
+            session_id,
+            max_retries,
+        )?;
         if providers.len() >= 16 {
             providers.clear();
         }
@@ -728,6 +722,67 @@ impl ModelClient for SingleProviderClient {
 /// 此值从 tiangong-core 到 tiangong-llm 再到 provider 逐层透传，不做任何修改。
 #[cfg(test)]
 const MAX_TOKENS_MAIN: u32 = 32_768;
+
+fn vendor_provider(
+    cfg: &ModelEndpoint,
+    timeout_ms: u64,
+    on_retry: Option<OnRetryCallback>,
+    session_id: &str,
+    max_retries: u32,
+) -> Result<ProviderHandle> {
+    let provider: ProviderHandle = match cfg.protocol {
+        ProviderProtocol::Anthropic => Arc::new(build_anthropic_provider_from_config(
+            cfg,
+            timeout_ms,
+            on_retry,
+            session_id,
+            max_retries,
+        )?),
+        ProviderProtocol::OpenAi => Arc::new(build_openai_responses_provider_from_config(
+            cfg,
+            timeout_ms,
+            on_retry,
+            session_id,
+            max_retries,
+        )?),
+        ProviderProtocol::ChatGptOAuth => Arc::new(build_chatgpt_provider_from_config(
+            cfg,
+            timeout_ms,
+            on_retry,
+            session_id,
+            max_retries,
+        )?),
+        ProviderProtocol::OpenAiChatCompletions => Arc::new(build_openai_provider_from_config(
+            cfg,
+            timeout_ms,
+            on_retry,
+            session_id,
+            max_retries,
+        )?),
+        ProviderProtocol::DeepSeek => Arc::new(build_deepseek_provider_from_config(
+            cfg,
+            timeout_ms,
+            on_retry,
+            session_id,
+            max_retries,
+        )?),
+    };
+    Ok(provider)
+}
+
+/// 直接装配一次厂商调用；不创建模型客户端、会话或额外的生成重试循环。
+pub fn single_attempt_provider(
+    cfg: &ModelEndpoint,
+    session_id: &str,
+) -> Result<Arc<dyn LlmProvider>> {
+    vendor_provider(
+        cfg,
+        function_timeout_ms(cfg.timeout_ms),
+        None,
+        session_id,
+        0,
+    )
+}
 
 fn build_anthropic_provider_from_config(
     cfg: &ModelEndpoint,

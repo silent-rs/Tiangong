@@ -101,7 +101,7 @@ async fn anthropic_continuations_truncation_compression_and_reload_keep_usage_ba
                 id: "usage-probe",
                 tool: tool.clone(),
             })])
-            .model_endpoint(endpoint)
+            .model_provider(endpoint)
             .build()
     };
     let assert_totals = |expected_inputs: &[usize], expected_outputs: &[usize]| {
@@ -276,7 +276,7 @@ async fn plugin_and_tool_order_survives_core_recreation_and_followup_turns() {
             .workspace_dir(env.root.to_string_lossy())
             .stream_tx(event_tx)
             .plugins(plugins)
-            .model_endpoint(crate::core::test_support::test_model(&server.uri()))
+            .model_provider(crate::core::test_support::test_model(&server.uri()))
             .build();
         for round in 0..2 {
             let id = format!("msg-{generation}-{round}");
@@ -2009,7 +2009,7 @@ async fn image_injection_reaches_model_and_keeps_turn_anchor_on_real_user_messag
         .plugins(vec![std::sync::Arc::new(ScreenshotTool {
             path: image_path.clone(),
         })])
-        .model_endpoint(endpoint)
+        .model_provider(endpoint)
         .build();
     send_message(&core, "msg-shot", "看看屏幕");
     assert_eq!(

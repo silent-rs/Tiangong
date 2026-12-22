@@ -35,6 +35,7 @@ pub mod events;
 mod inventory;
 mod keepalive;
 mod loader;
+pub mod model_service;
 pub(crate) mod reverify;
 pub mod tool_icons;
 pub mod tool_titles;
@@ -568,8 +569,35 @@ impl crate::sidecar::SidecarAccess for RegistrySidecarAccess {
 /// 传输层通知事件的注册表实现：工具恢复直接分发，prompt 与工具规格变更
 /// 走重取流程（阻塞 I/O，由传输层在读循环外另起线程调用）。
 #[derive(Debug)]
-pub(crate) struct RegistrySidecarEvents;
+pub(crate) struct RegistrySidecarEvents {
+    pub directory: PathBuf,
+    pub version: String,
+    pub permissions: Vec<String>,
+}
 impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
+    fn host_call(
+        &self,
+        plugin: &str,
+        connection: &str,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let permission = if method == "model.list" {
+            "model.list"
+        } else {
+            "model.invoke"
+        };
+        if !self.permissions.iter().any(|p| p == permission)
+            || plugin_install_directory(plugin).as_ref() != Some(&self.directory)
+            || !plugin_manifest(plugin).is_some_and(|m| m.version == self.version)
+        {
+            bail!("插件实例无权使用此模型能力");
+        }
+        model_service::call(plugin, connection, method, payload)
+    }
+    fn disconnected(&self, plugin: &str, connection: &str) {
+        model_service::disconnect(plugin, connection);
+    }
     fn tools_recovered(&self, plugin_id: &str, payload: &str) {
         dispatch_tools_recovered(plugin_id, payload);
     }

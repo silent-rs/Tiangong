@@ -11212,6 +11212,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
+ "wiremock",
  "zstd",
 ]
 
@@ -11278,6 +11279,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-graphics",
  "dispatch2",
+ "futures-util",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -11314,6 +11316,7 @@ dependencies = [
  "tiangong-plugin-command-protocol",
  "tiangong-plugin-runtime",
  "tiangong-plugin-sidecar",
+ "tiangong-types",
  "tokio",
  "zstd",
 ]

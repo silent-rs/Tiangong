@@ -450,3 +450,74 @@ export const pluginStorage = {
     return JSON.parse(result) as string[];
   },
 };
+
+/** 天工原生模型目录。id 是不透明引用，不是供应商地址或密钥。 */
+export interface HostModel {
+  id: string;
+  name: string;
+  is_default: boolean;
+  capabilities: string[];
+  context_window: number | null;
+}
+
+export interface ProviderRequest {
+  /** 留空跟随宿主默认 Chat 路由。 */
+  model?: string;
+  session_id?: string;
+  system?: string;
+  messages: { role: 'user' | 'assistant' | 'tool' | 'system'; content: Record<string, unknown>[] }[];
+  tools?: { name: string; description: string; input_schema: unknown }[];
+  tool_choice?: 'auto' | 'any' | 'none' | { tool: string };
+  max_tokens?: number;
+  temperature?: number;
+  top_p?: number;
+  stop_sequences?: string[];
+  reasoning_effort?: 'none' | 'low' | 'medium' | 'high' | 'max';
+}
+
+export type ProviderStreamEvent = 'MessageStart' | { TextDelta: string } | { ReasoningDelta: string }
+  | { RedactedThinking: string } | { ReasoningSignatureDelta: string }
+  | { ToolCallMetadata: { key: number; id: string; name: string } }
+  | { ToolArgumentsDelta: { key: number; fragment: string } }
+  | { ToolArgumentsSnapshot: { key: number; arguments: string } }
+  | { ToolCallFinished: { key: number } }
+  | { MessageEnd: { stop_reason: unknown } }
+  | { Usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } };
+
+/** model.list 与 model.invoke 分开声明，取消或提前结束迭代会释放宿主请求。 */
+export function createHostModels(bridge: HostBridge) {
+  const call = async (method: string, payload: unknown) => JSON.parse(await bridge.call(method, JSON.stringify(payload)));
+  async function* stream(request: ProviderRequest, signal?: AbortSignal): AsyncGenerator<ProviderStreamEvent> {
+    const id = crypto.randomUUID();
+    let done = false;
+    const cancel = () => { void call('model.cancel', { id }).catch(() => {}); };
+    signal?.throwIfAborted();
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      await call('model.invoke', { id, request: { model: '', max_tokens: 4096, ...request } });
+      while (!done) {
+        signal?.throwIfAborted();
+        const batch = await call('model.next', { id });
+        done = batch.done;
+        for (const event of batch.events) {
+          signal?.throwIfAborted();
+          yield event;
+        }
+        if (batch.error) throw new Error(batch.error);
+        if (!done && !batch.events.length) await new Promise(resolve => setTimeout(resolve, 40));
+      }
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      if (!done) cancel();
+    }
+  }
+  return {
+    list: (): Promise<HostModel[]> => call('model.list', {}),
+    stream,
+    async complete(request: ProviderRequest, signal?: AbortSignal) {
+      const events: ProviderStreamEvent[] = [];
+      for await (const event of stream(request, signal)) events.push(event);
+      return events;
+    },
+  };
+}

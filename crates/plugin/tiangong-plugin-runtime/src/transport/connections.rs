@@ -299,7 +299,13 @@ fn sidecar_connection_inner(
     .with_runtime_env(std::sync::Arc::new(
         crate::registry::RegistryRuntimeEnv::new(storage_root),
     ))
-    .with_sidecar_events(std::sync::Arc::new(crate::registry::RegistrySidecarEvents));
+    .with_sidecar_events(std::sync::Arc::new(
+        crate::registry::RegistrySidecarEvents {
+            directory: installed.directory.clone(),
+            version: installed.manifest.version.clone(),
+            permissions: installed.manifest.permissions.clone(),
+        },
+    ));
     // 统一写域：宿主会话工作区 + 存储根（敏感清单双禁由传输层施加）。
     // 没有会话上下文的全局调用才使用应用默认工作区；带会话上下文时
     // 不采信插件 payload，也不允许默认工作区覆盖当前对话。

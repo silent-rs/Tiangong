@@ -87,7 +87,7 @@ impl CoreManager {
             .workspace_dir(workspace_dir)
             .stream_tx(stream_tx)
             .plugins(plugins)
-            .model_endpoint(initial_model)
+            .model_provider(initial_model)
             .build();
         let id = core.session_id().to_string();
         self.registry().insert(id.clone(), core);

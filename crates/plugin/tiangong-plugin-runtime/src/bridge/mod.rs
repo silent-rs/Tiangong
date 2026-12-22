@@ -32,6 +32,11 @@ pub struct BridgeNamespace {
 /// 首版桥接命名空间白名单（设计文档 6.3）。
 pub const BRIDGE_NAMESPACES: &[BridgeNamespace] = &[
     BridgeNamespace {
+        prefix: "model.",
+        permission: "model.invoke",
+        description: "使用宿主已配置的模型（不读取密钥）",
+    },
+    BridgeNamespace {
         prefix: "session.",
         permission: "session.read",
         description: "读取/操作当前会话",
@@ -182,7 +187,9 @@ fn available_namespace_prefixes() -> Vec<&'static str> {
 }
 
 fn required_bridge_permission(method: &str, namespace: &BridgeNamespace) -> &'static str {
-    if method.starts_with("session.input.") {
+    if method == "model.list" {
+        "model.list"
+    } else if method.starts_with("session.input.") {
         "session.write"
     } else if method == "tool.resolve" {
         "tool.provide"
@@ -266,6 +273,11 @@ pub fn bridge_call_with_workspace(
     }
 
     match namespace.prefix {
+        "model." => {
+            let value = serde_json::from_str(payload).context("模型请求需要 JSON")?;
+            let result = crate::registry::model_service::call(plugin_id, "ui", method, value)?;
+            Ok(result.to_string())
+        }
         // storage.*：宿主直接路由到插件私有数据（设计 7.8），不经逻辑层
         "storage." => storage_call(plugin_id, method, payload),
         // tool.resolve：Desktop TS 工具插件提交自己声明的工具结果。

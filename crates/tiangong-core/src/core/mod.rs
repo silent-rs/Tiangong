@@ -88,19 +88,16 @@ pub struct TiangongCore {
     /// 首次 turn 置为 true，此后复用同一 Core 的轮次只触发 on_turn_started。
     #[builder(default)]
     session_ready: Arc<AtomicBool>,
-    /// 当前**实际已应用**的模型端点（运行时唯一真相）。
+    /// 唯一模型接入口：端点自动转换为客户端；插件也可传入 SDK 已绑定的客户端。
+    /// 切换时整份替换；普通端点、天工 Provider 和测试客户端共用此路径。
     ///
     /// 与 `Session.model_ref`（用户选择策略，None 表示跟随默认）不同，这里
     /// 是 Core 真正在用的模型；身份由端点自身派生（见 `ModelEndpoint::model_key`），
     /// 宿主据此判断是否需要切换。构造时由宿主按注册表解析后传入；之后只由
     /// [`Self::switch_model`] 在切换成功时更新——切换失败保持旧值，下一次
     /// 发送仍会识别出差异并重新走压缩+切换。
-    #[builder(setter(transform = |endpoint: ModelEndpoint| Arc::new(std::sync::Mutex::new(endpoint))))]
-    model_endpoint: Arc<std::sync::Mutex<ModelEndpoint>>,
-    /// 测试专用的模型客户端；发布构建不存在该字段及 builder 配置入口。
-    #[cfg(test)]
-    #[builder(default, setter(strip_option))]
-    test_client: Option<SingleProviderClient>,
+    #[builder(setter(transform = |model: impl Into<SingleProviderClient>| Arc::new(std::sync::Mutex::new(model.into()))))]
+    model_provider: Arc<std::sync::Mutex<SingleProviderClient>>,
 }
 
 impl TiangongCore {
@@ -139,15 +136,24 @@ impl TiangongCore {
     /// 需要切换模型——不要用 `Session.model_ref` 代替：后者是用户的选择
     /// 策略（None 表示跟随默认），不是实际状态。
     pub fn current_model_key(&self) -> String {
-        self.model_endpoint
+        self.model_provider
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .endpoint()
             .model_key()
     }
 
     /// 当前实际执行端点。
     pub fn current_endpoint(&self) -> ModelEndpoint {
-        self.model_endpoint
+        self.model_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .endpoint()
+            .clone()
+    }
+
+    fn current_client(&self) -> SingleProviderClient {
+        self.model_provider
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -184,7 +190,9 @@ impl TiangongCore {
     /// 只有切换成功才更新当前模型；失败保持旧值，宿主下一次
     /// 发送仍会识别出差异并重新编排。切换后的请求使用新模型，已发出的
     /// 请求不受影响。
-    pub fn switch_model(&self, target: ModelEndpoint) -> Result<(), CoreError> {
+    pub fn switch_model(&self, model: impl Into<SingleProviderClient>) -> Result<(), CoreError> {
+        let client = model.into();
+        let target = client.endpoint();
         if self.is_busy() {
             return Err(CoreError::Busy);
         }
@@ -200,10 +208,10 @@ impl TiangongCore {
         let model_name = target.model.clone();
         {
             let mut current = self
-                .model_endpoint
+                .model_provider
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            *current = target;
+            *current = client;
         }
         // 切换留痕：写入会话消息列表，让用户在历史里查证「这一段之后换了
         // 模型」。仅发流事件不够——那只驱动顶部状态栏文案，刷新或切换会话
@@ -380,10 +388,9 @@ impl TiangongCore {
         session.trust_mode = trust_mode;
 
         let config = self.config.snapshot();
-        // 执行端点 = 当前生效端点（switch 过为会话自持值，否则动态跟随
-        // 路由默认）；模型注册表与 model_ref 的解析都在宿主，core 只经
-        // [`Self::switch_endpoint`] 接收结果。
-        let endpoint = self.current_endpoint();
+        // 模型、执行通道与上下文窗口取自同一份快照。
+        let client = self.current_client();
+        let context_window = client.endpoint().context_window;
         let stream_tx = self.stream_tx.clone();
         let retry_tx = stream_tx.clone();
         let on_retry: tiangong_llm::OnRetryCallback =
@@ -394,14 +401,7 @@ impl TiangongCore {
                     max_attempts,
                 });
             });
-        #[cfg(test)]
-        let client = if let Some(test_client) = self.test_client.clone() {
-            test_client.with_on_retry(on_retry.clone())
-        } else {
-            SingleProviderClient::new(endpoint.clone()).with_on_retry(on_retry.clone())
-        };
-        #[cfg(not(test))]
-        let client = SingleProviderClient::new(endpoint.clone()).with_on_retry(on_retry.clone());
+        let client = client.with_on_retry(on_retry);
         let plugins = self
             .plugins
             .lock()
@@ -429,9 +429,7 @@ impl TiangongCore {
             // 否则换到小窗口模型仍按旧窗口判断自动压缩，请求会被 Provider
             // 拒绝。端点未声明窗口时回落到配置值（路由默认模型推导而来）。
             .context_limit(
-                endpoint
-                    .context_window
-                    .unwrap_or_else(crate::config::core::default_context_limit),
+                context_window.unwrap_or_else(crate::config::core::default_context_limit),
             )
             .agent_config(crate::config::agent::AgentConfig {
                 trust_mode,
@@ -909,7 +907,7 @@ mod model_endpoint_tests {
             .workspace_dir(root.to_string_lossy())
             .stream_tx(event_tx)
             .plugins(vec![])
-            .model_endpoint(target("initial-model"))
+            .model_provider(target("initial-model"))
             .build()
     }
 
@@ -937,7 +935,7 @@ mod model_endpoint_tests {
             .workspace_dir(root.path().to_string_lossy())
             .stream_tx(event_tx)
             .plugins(vec![])
-            .model_endpoint(target("initial-model"))
+            .model_provider(target("initial-model"))
             .build();
 
         core.switch_model(target("picked-model")).unwrap();
@@ -978,7 +976,7 @@ mod model_endpoint_tests {
             .workspace_dir(root.path().to_string_lossy())
             .stream_tx(event_tx)
             .plugins(vec![])
-            .model_endpoint(target("initial-model"))
+            .model_provider(target("initial-model"))
             .build();
 
         // 预置一轮对话，确保切换留痕写入的是既有会话。
@@ -1111,11 +1109,10 @@ mod model_endpoint_tests {
         };
         // 本用例只验证失败终态与任务槽释放；重试预算固定为零，避免默认重试
         // 策略的指数退避把生命周期断言拖到 30 秒以上。
-        let client =
-            SingleProviderClient::new(endpoint.clone()).with_options(tiangong_llm::Options {
-                max_retries: 0,
-                ..Default::default()
-            });
+        let client = SingleProviderClient::new(endpoint).with_options(tiangong_llm::Options {
+            max_retries: 0,
+            ..Default::default()
+        });
         let core = TiangongCore::builder()
             .session_id("compact-unreachable")
             .config(CoreConfigProvider::new(CoreConfig::default()))
@@ -1123,8 +1120,7 @@ mod model_endpoint_tests {
             .storage_root(root.path())
             .workspace_dir(root.path().to_string_lossy())
             .stream_tx(event_tx)
-            .model_endpoint(endpoint)
-            .test_client(client)
+            .model_provider(client)
             .plugins(vec![])
             .build();
 
@@ -1176,7 +1172,7 @@ mod shared_runtime_tests {
                     .workspace_dir(root.path().to_string_lossy())
                     .stream_tx(event_tx)
                     .plugins(vec![])
-                    .model_endpoint(crate::core::test_support::test_model("http://test.invalid"))
+                    .model_provider(crate::core::test_support::test_model("http://test.invalid"))
                     .build()
             })
             .collect();

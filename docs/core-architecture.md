@@ -49,6 +49,12 @@ flowchart TD
 - 运行中通过 `shared_runtime::send_command` 投递输入；
 - 处理标题、配置、压缩、清空和关闭等会话操作。
 
+### 统一模型接入：`model_provider`
+
+`TiangongCore::builder().model_provider(model)` 和 `core.switch_model(model)` 都接受 `Into<SingleProviderClient>`。这是唯一的模型装配点，替代旧的 `model_endpoint` 和测试专用 `test_client`。传入 `ModelEndpoint` 时使用本进程的厂商适配器；传入 Sidecar SDK 的 `HostModel` 时由 SDK 绑定天工 Provider。每轮从同一客户端快照获取模型身份、窗口和调用通道，忙碌时拒绝切换。`current_endpoint()` 仅用于检查，不用于重建绑定了通道的客户端。
+
+插件 Core → 插件 `SingleProviderClient` → `ProviderRequest` → 宿主授权与路由 → 厂商 `LlmProvider::stream` → 原生 `ProviderStreamEvent`。宿主不启动第二个 Core 或 `SingleProviderClient`，不执行插件工具。生成重试、取消和会话归调用方，配置与凭据归宿主。轻量插件可直接用同一 `HostModel.client()`，无需创建 Core。见[插件开发规范](plugin-development.md#使用天工模型原生-provider-v1)。
+
 ### `shared_runtime.rs`
 
 提供：

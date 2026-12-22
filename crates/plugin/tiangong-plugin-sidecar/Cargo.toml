@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 # 模型配置读取（model 模块）：只有需要调用用户模型的插件开启。
 tiangong-llm = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 tiangong-config = { workspace = true, optional = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -36,6 +37,8 @@ objc2-quartz-core = { optional = true, version = "0.3", default-features = false
 docking = ["dep:block2", "dep:dispatch2", "dep:core-foundation", "dep:core-graphics", "dep:tao", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-quartz-core"]
 # 读取用户模型配置（models.json）并解析模型端点。
 model = ["dep:tiangong-llm", "dep:tiangong-config"]
+# 仅调用宿主推理服务，不读取宿主配置。
+host-model = ["dep:tiangong-llm", "dep:futures-util"]
 
 [dev-dependencies]
 serial_test = { workspace = true }

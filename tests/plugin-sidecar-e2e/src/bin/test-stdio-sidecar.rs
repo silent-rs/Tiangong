@@ -41,6 +41,26 @@ impl SidecarService for EchoService {
                     .expect("序列化握手响应失败"),
                 )
             }
+            "model_probe" => {
+                use tiangong_types::{Message, MessageRole};
+                let model = tiangong_plugin_sidecar::host_model::resolve(None)
+                    .await
+                    .unwrap();
+                let generation = model
+                    .client()
+                    .stream(vec![Message::new(MessageRole::User, "probe")])
+                    .unwrap();
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_millis(800),
+                    generation.collect_text(),
+                )
+                .await;
+                let text = match result {
+                    Ok(reply) => reply.unwrap(),
+                    Err(_) => "cancelled".into(),
+                };
+                Response::success(&request.request_id, serde_json::json!({"text":text}))
+            }
             "echo" => Response::success(&request.request_id, request.payload),
             "handshake_count" => Response::success(
                 &request.request_id,

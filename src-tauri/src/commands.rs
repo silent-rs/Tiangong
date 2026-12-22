@@ -4792,6 +4792,7 @@ pub async fn bridge_call(
     // 占满 tokio 工作线程拖垮整个 app。
     // window-anchor.* 等待桌面主线程；sidecar.* 可能同步等待本地进程。
     if method.starts_with("plugin-dev.")
+        || method.starts_with("model.")
         || method.starts_with("dialog.")
         || method.starts_with("webview.")
         || method.starts_with("window-anchor.")

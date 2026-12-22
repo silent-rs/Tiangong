@@ -648,6 +648,18 @@ fn run_gui() {
                     identity.plugin_id == "plugin-creator" && identity.official_signed
                 },
             ));
+            tiangong_plugin_runtime::registry::model_service::set_confirm({
+                let handle = app.handle().clone();
+                Arc::new(move |plugin, version, model, provider| {
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+                    handle.dialog().message(format!(
+                        "允许插件 {plugin}（{version}）使用模型 {model:?}（{provider:?}）？\n\n插件提交的内容将发送至该模型，可能消耗额度。授权持续至本次应用退出、插件停用或更新。"
+                    )).title("插件模型授权")
+                    .buttons(MessageDialogButtons::OkCancelCustom("允许使用".into(), "拒绝".into()))
+                    .blocking_show()
+                })
+            })?;
+
             // 3) 收件箱导入确认 = 宿主原生对话框征求用户批准（fail-closed：
             //    对话框不可用、用户拒绝或关闭均视为拒绝）。inbox 产物来源
             //    不受控（沙箱内进程可写收件箱），授权依据只能是用户本人

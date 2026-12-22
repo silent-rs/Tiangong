@@ -53,6 +53,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+wiremock = { workspace = true }
 # 仅测试：契约测试校验宿主请求能被 Launcher 按相同语义解析；Windows 探针
 # 读取 Job 限额。不进入 App 构建。
 tiangong-sandbox = { workspace = true }

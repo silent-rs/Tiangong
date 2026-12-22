@@ -236,6 +236,18 @@ pub trait SidecarEvents: Send + Sync + std::fmt::Debug {
     fn prompt_updated(&self, _plugin_id: &str) {}
     /// 工具规格需要重新获取。
     fn tools_updated(&self, _plugin_id: &str) {}
+    /// 处理已握手进程的反向调用。连接标识由宿主生成，不从插件输入派生。
+    fn host_call(
+        &self,
+        _plugin: &str,
+        _connection: &str,
+        _method: &str,
+        _payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        bail!("当前宿主未开放反向调用")
+    }
+    /// 连接断开后释放仅属于该进程的调用。
+    fn disconnected(&self, _plugin: &str, _connection: &str) {}
 }
 /// 一次插件调用拿到的连接及其形态。
 pub struct PluginConnection {

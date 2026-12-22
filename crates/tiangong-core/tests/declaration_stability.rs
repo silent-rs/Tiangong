@@ -153,7 +153,7 @@ fn core(
         .config(CoreConfigProvider::new(config.clone()))
         .stream_tx(tx)
         .plugins(vec![plugin])
-        .model_endpoint(turn_model(&server.uri()))
+        .model_provider(turn_model(&server.uri()))
         .build();
     (core, config, rx, session.id)
 }
@@ -268,7 +268,7 @@ async fn declaration_jitter_is_absorbed_by_process_cache_across_core_recreation(
             .config(CoreConfigProvider::new(config))
             .stream_tx(tx)
             .plugins(vec![plugin(id, state.clone()) as Arc<dyn Plugin>])
-            .model_endpoint(turn_model(&server.uri()))
+            .model_provider(turn_model(&server.uri()))
             .build();
         send(&restored, &rx, "重建后继续").await;
         let requests = server.received_requests().await.unwrap();
@@ -374,7 +374,7 @@ async fn missing_plugin_after_recreation_drops_tools_and_reports_execution_failu
         .config(CoreConfigProvider::new(config))
         .stream_tx(tx)
         .plugins(Vec::new())
-        .model_endpoint(turn_model(&server.uri()))
+        .model_provider(turn_model(&server.uri()))
         .build();
     send(&restored, &rx, "调用原工具").await;
     let requests = server.received_requests().await.unwrap();

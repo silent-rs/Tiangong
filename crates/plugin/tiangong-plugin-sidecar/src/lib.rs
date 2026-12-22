@@ -39,6 +39,8 @@
 pub mod docking;
 pub mod endpoint;
 pub mod env;
+#[cfg(feature = "host-model")]
+pub mod host_model;
 pub mod identity;
 #[cfg(feature = "model")]
 pub mod model;
