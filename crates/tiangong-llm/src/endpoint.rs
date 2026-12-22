@@ -19,7 +19,7 @@ pub fn default_context_limit() -> usize {
 }
 
 /// 模型端点配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelEndpoint {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headers: std::collections::BTreeMap<String, String>,
@@ -103,9 +103,11 @@ impl ModelEndpoint {
         )
     }
 
-    /// 是否指向同一个模型（判断「是否需要切换」的唯一依据）。
+    /// 仅比较模型身份，不等价于请求配置相同（凭据、请求头和窗口等仍可能变化）。
     pub fn is_same_model(&self, other: &Self) -> bool {
-        self.model_key() == other.model_key()
+        self.protocol == other.protocol
+            && self.model == other.model
+            && self.base_url.trim_end_matches('/') == other.base_url.trim_end_matches('/')
     }
 
     /// 转为 [`crate::models_config::ResolvedModel`]，供 media facade 等需要路由解析结果的调用方使用。

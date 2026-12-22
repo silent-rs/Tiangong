@@ -252,10 +252,8 @@ impl serde::Serialize for ModelsConfig {
             .iter()
             .map(|(slot, entry)| {
                 let key = self
-                    .models
-                    .iter()
-                    .find(|(_, m)| m.provider == entry.provider && m.model == entry.model)
-                    .map(|(k, _)| serde_json::Value::String(k.clone()))
+                    .registered_name(entry)
+                    .map(|k| serde_json::Value::String(k.to_owned()))
                     .unwrap_or_else(|| {
                         serde_json::to_value(entry).unwrap_or(serde_json::Value::Null)
                     });
@@ -429,7 +427,18 @@ impl ModelsConfig {
 
     /// 按路由槽位获取完整配置
     pub fn resolve_slot(&self, slot: RoutingSlot) -> Option<ResolvedModel> {
-        let entry = self.routing.get(&slot)?;
+        self.resolve_entry(self.routing.get(&slot)?)
+    }
+
+    pub fn registered_name(&self, entry: &ModelEntry) -> Option<&str> {
+        self.models
+            .iter()
+            .filter(|(_, candidate)| *candidate == entry)
+            .map(|(key, _)| key.as_str())
+            .min()
+    }
+
+    pub(crate) fn resolve_entry(&self, entry: &ModelEntry) -> Option<ResolvedModel> {
         let provider = self.providers.get(&entry.provider)?;
 
         Some(ResolvedModel {

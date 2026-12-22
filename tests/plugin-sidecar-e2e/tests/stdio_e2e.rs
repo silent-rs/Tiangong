@@ -430,10 +430,14 @@ fn host_model_stream_and_drop_cancel_over_real_stdio() {
             assert_eq!(plugin, "test-stdio");
             Ok(match method {
                 "model.list" => {
-                    json!([{"id":"key:mock","name":"demo","is_default":true,"capabilities":["chat"]}])
+                    json!([{"id":"key:mock","name":"demo","provider":"mock-provider","model_id":"shared-id","label":"display","is_default":true,"capabilities":["chat"]}])
                 }
                 "model.invoke" => {
                     assert_eq!(payload["request"]["model"], "key:mock");
+                    assert_eq!(
+                        payload["expected"],
+                        json!({"provider":"mock-provider","model":"shared-id"})
+                    );
                     assert!(payload["request"]["messages"].to_string().contains("probe"));
                     assert!(payload["request"].get("api_key").is_none());
                     self.calls.fetch_add(1, Ordering::SeqCst);

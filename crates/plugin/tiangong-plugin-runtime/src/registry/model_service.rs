@@ -124,31 +124,36 @@ fn usable(config: &ModelsConfig, entry: &tiangong_llm::ModelEntry) -> bool {
 }
 fn item(id: String, name: &str, entry: &tiangong_llm::ModelEntry, is_default: bool) -> Value {
     json!({
-        "id": id, "name": name, "provider": entry.provider, "label": entry.model,
+        "id": id, "name": name, "provider": entry.provider, "label": entry.model, "model_id": entry.model,
         "is_default": is_default,
         "capabilities": entry.capabilities.iter().map(|c| c.key()).collect::<Vec<_>>(),
         "context_window": entry.context_window,
     })
 }
-fn resolve(mut config: ModelsConfig, model: &str) -> Result<ModelEndpoint> {
-    if !model.is_empty() && model != "default" {
-        let key = model.strip_prefix("key:").context("无效模型引用")?;
-        config
-            .set_route_by_name(RoutingSlot::Chat, key)
-            .map_err(|_| anyhow::anyhow!("模型不可用，请重新选择"))?;
-    }
+fn resolve(
+    config: ModelsConfig,
+    model: &str,
+) -> Result<(tiangong_llm::ModelSelection, ModelEndpoint)> {
+    let reference = match model {
+        "" | "default" => None,
+        _ => Some(
+            model
+                .strip_prefix("key:")
+                .filter(|s| !s.trim().is_empty())
+                .context("无效模型引用")?,
+        ),
+    };
     config
-        .routing
-        .get(&RoutingSlot::Chat)
-        .filter(|m| usable(&config, m))
-        .context("未配置可用的对话模型")?;
-    tiangong_config::default_chat_endpoint_at(&config).context("模型不可用")
+        .resolve_chat(reference)
+        .map_err(|_| anyhow::anyhow!("模型不可用，请重新选择"))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invocation {
     id: String,
     request: ProviderRequest,
+    #[serde(default)]
+    expected: Option<tiangong_llm::ModelKey>,
 }
 fn job_id(payload: &Value) -> Result<&str> {
     payload["id"]
@@ -184,6 +189,13 @@ pub(crate) fn call(plugin: &str, source: &str, method: &str, payload: Value) -> 
                 "模型请求参数无效"
             );
             let endpoint = resolve(config(), &req.model)?;
+            ensure!(
+                invocation
+                    .expected
+                    .as_ref()
+                    .is_none_or(|key| key == &endpoint.0.key),
+                "模型引用已变更，请重新选择"
+            );
             start(who, source, invocation, endpoint)?;
             Ok(json!({"accepted":true}))
         }
@@ -235,9 +247,9 @@ fn start(
     who: Identity,
     source: &str,
     invocation: Invocation,
-    endpoint: ModelEndpoint,
+    endpoint: (tiangong_llm::ModelSelection, ModelEndpoint),
 ) -> Result<()> {
-    let Invocation { id, request } = invocation;
+    let Invocation { id, request, .. } = invocation;
     let (tx, rx) = mpsc::channel(128);
     let (stop, mut cancel) = watch::channel(());
     {
@@ -286,14 +298,19 @@ fn start(
     RUNTIME.spawn(async move {
         let run = async {
             // 排队期间可能发生换代、停用或路由更新。发送前再次检查，不向旧端点发送数据。
+            let root = who.root.clone();
+            let config = tokio::task::spawn_blocking(move || {
+                tiangong_config::io::load_models_config_at(&root)
+            })
+            .await
+            .map_err(|_| "模型配置读取失败")?;
+            let latest = resolve(config, &request.model).map_err(|_| "模型配置已失效")?;
             let current =
                 identity(&who.id, "model.invoke").map_err(|_| "插件已停用或无模型调用权限")?;
-            let config = tiangong_config::io::load_models_config_at(&current.root);
-            let latest = resolve(config, &request.model).map_err(|_| "模型配置已失效")?;
-            if current != who || !latest.is_same_model(&endpoint) || tx.is_closed() {
+            if current != who || latest != endpoint || tx.is_closed() {
                 return Err("插件状态或模型配置已变更");
             }
-            infer(&who.id, request, latest, &tx).await
+            infer(&who.id, request, latest.1, &tx).await
         };
         let error = tokio::select! {
             biased;
@@ -472,7 +489,14 @@ mod tests {
             .headers
             .insert("x-session".into(), "${session_id}".into());
         cfg.upsert_model("chat", "p", "upstream", vec![ModelCapability::Chat]);
-        cfg.upsert_model("other", "p", "other", vec![ModelCapability::Chat]);
+        cfg.upsert_provider(
+            "q",
+            &server.uri(),
+            "mock-secret-q",
+            ProviderProtocol::OpenAiChatCompletions,
+            2000,
+        );
+        cfg.upsert_model("other", "q", "upstream", vec![ModelCapability::Chat]);
         cfg.upsert_model("image", "p", "image", vec![ModelCapability::Multimodal]);
         cfg.set_route_by_name(RoutingSlot::Chat, "chat").unwrap();
         tiangong_config::io::save_models_config_at(root.path(), &cfg).unwrap();
@@ -494,6 +518,9 @@ mod tests {
             .manifest
             .permissions
             .push("model.invoke".into());
+        let mut stale = request("stale", "key:chat");
+        stale["expected"] = json!({"provider":"q", "model":"upstream"});
+        assert!(call(&id, "a", "model.invoke", stale).is_err());
         for model in ["key:image", "key:deleted", "http://example.test"] {
             assert!(call(&id, "a", "model.invoke", request("1", model)).is_err());
         }
@@ -518,7 +545,9 @@ mod tests {
         assert_eq!(reported_tokens(&id), 9);
         let calls = server.received_requests().await.unwrap();
         assert_eq!(calls.len(), 3);
-        assert_eq!(calls[2].body_json::<Value>().unwrap()["model"], "other");
+        assert_eq!(calls[2].body_json::<Value>().unwrap()["model"], "upstream");
+        assert!(calls[0].headers["authorization"] == "Bearer mock-secret");
+        assert!(calls[2].headers["authorization"] == "Bearer mock-secret-q");
         assert_eq!(calls[0].headers["x-session"], calls[1].headers["x-session"]);
         assert_ne!(calls[0].headers["x-session"], "primary");
         let body = calls[0].body_json::<Value>().unwrap();

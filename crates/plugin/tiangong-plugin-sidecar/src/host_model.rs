@@ -81,26 +81,87 @@ async fn call(method: &str, payload: Value) -> Result<Value> {
 pub struct HostModel {
     pub id: String,
     pub name: String,
-    /// 仅供分组；旧宿主缺省为空。
+    /// 供应商实例名；旧宿主无 model_id 时按不透明引用兼容。
     #[serde(default)]
     pub provider: String,
     /// 与普通对话一致的模型显示名，旧宿主回落到 name。
     #[serde(default)]
     pub label: String,
+    #[serde(default)]
+    pub model_id: String,
     pub is_default: bool,
     pub capabilities: Vec<String>,
     pub context_window: Option<usize>,
 }
-impl HostModel {
-    /// 统一接入口：可直接传给 Core.model_provider / switch_model，或独立调用 stream。
-    pub fn client(&self) -> tiangong_llm::SingleProviderClient {
-        tiangong_llm::SingleProviderClient::new(ModelEndpoint {
-            model: self.id.clone(),
+/// 宿主目录已由 `resolve` 异步获取。起轮只绑定不透明引用，不在同步入口等待 IPC。
+#[derive(Default)]
+pub struct HostModelService;
+impl HostModelService {
+    pub fn binding(self: &Arc<Self>, model: HostModel) -> tiangong_llm::ModelBinding {
+        tiangong_llm::ModelBinding {
+            selection: model.selection(),
+            service: self.clone(),
+        }
+    }
+}
+impl tiangong_llm::ModelService for HostModelService {
+    fn bind(
+        &self,
+        selection: &tiangong_llm::ModelSelection,
+        session_id: &str,
+    ) -> Result<tiangong_llm::ModelHandle> {
+        let id = selection
+            .reference
+            .as_deref()
+            .context("宿主模型缺少目录引用")?;
+        let client = tiangong_llm::SingleProviderClient::new(ModelEndpoint {
+            model: id.into(),
             base_url: "tiangong://host".into(),
-            context_window: self.context_window,
+            context_window: selection.context_window,
             ..Default::default()
         })
-        .with_provider(Arc::new(HostModelProvider))
+        .with_session_id(session_id)
+        .with_provider(Arc::new(BoundHostProvider(selection.clone())));
+        Ok(tiangong_llm::ModelHandle::new(selection.clone(), client))
+    }
+}
+impl HostModel {
+    fn selection(&self) -> tiangong_llm::ModelSelection {
+        let key = if self.provider.is_empty() || self.model_id.is_empty() {
+            tiangong_llm::ModelKey {
+                provider: "tiangong://host".into(),
+                model: self.id.clone(),
+            }
+        } else {
+            tiangong_llm::ModelKey {
+                provider: self.provider.clone(),
+                model: self.model_id.clone(),
+            }
+        };
+        tiangong_llm::ModelSelection::new(
+            key,
+            Some(self.id.clone()),
+            self.context_window,
+            self.capabilities
+                .iter()
+                .filter_map(|c| tiangong_llm::ModelCapability::from_key(c))
+                .collect(),
+        )
+    }
+    pub fn bind(&self, session_id: &str) -> Result<tiangong_llm::ModelHandle> {
+        tiangong_llm::ModelService::bind(&HostModelService, &self.selection(), session_id)
+    }
+    /// 兼容轻量调用方，独立请求仍使用随机会话标识。
+    pub fn client(&self) -> tiangong_llm::SingleProviderClient {
+        self.bind(&scru128::new().to_string())
+            .expect("HostModel 始终携带目录引用")
+            .client()
+            .clone()
+    }
+}
+impl From<HostModel> for tiangong_llm::ModelBinding {
+    fn from(model: HostModel) -> Self {
+        Arc::new(HostModelService).binding(model)
     }
 }
 impl From<HostModel> for tiangong_llm::SingleProviderClient {
@@ -186,15 +247,36 @@ impl Job {
 /// request.model 为目录 id，空字符串表示宿主默认 Chat 路由。
 #[derive(Debug, Default)]
 pub struct HostModelProvider;
+struct BoundHostProvider(tiangong_llm::ModelSelection);
+
+#[async_trait::async_trait]
+impl LlmProvider for BoundHostProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        HostModelProvider.capabilities()
+    }
+    async fn stream(&self, mut request: ProviderRequest) -> Result<ProviderStream, LlmError> {
+        // IPC 只传目录引用；身份条件仅用于拒绝被重新绑定的引用，不能替代宿主查表。
+        request.max_tokens = request.max_tokens.min(131072);
+        let expected = (self.0.key.provider != "tiangong://host").then_some(&self.0.key);
+        HostModelProvider::open(request, expected).await
+    }
+}
 impl HostModelProvider {
-    async fn start(request: ProviderRequest) -> Result<Job> {
+    async fn start(
+        request: ProviderRequest,
+        expected: Option<&tiangong_llm::ModelKey>,
+    ) -> Result<Job> {
         let job = Job {
             id: scru128::new().to_string(),
             done: false,
             error: None,
             events: VecDeque::new(),
         };
-        let accepted = call("model.invoke", json!({"id":job.id,"request":request})).await?;
+        let mut payload = json!({"id": job.id, "request": request});
+        if let Some(expected) = expected {
+            payload["expected"] = json!(expected);
+        }
+        let accepted = call("model.invoke", payload).await?;
         ensure!(accepted["accepted"] == true, "宿主拒绝请求");
         Ok(job)
     }
@@ -217,8 +299,16 @@ impl LlmProvider for HostModelProvider {
         }
     }
     async fn stream(&self, request: ProviderRequest) -> Result<ProviderStream, LlmError> {
+        Self::open(request, None).await
+    }
+}
+impl HostModelProvider {
+    async fn open(
+        request: ProviderRequest,
+        expected: Option<&tiangong_llm::ModelKey>,
+    ) -> Result<ProviderStream, LlmError> {
         let err = |e: anyhow::Error| LlmError::InvalidRequest(e.to_string());
-        let job = Self::start(request).await.map_err(err)?;
+        let job = Self::start(request, expected).await.map_err(err)?;
         Ok(Box::pin(futures_util::stream::try_unfold(
             job,
             move |mut job| async move {
@@ -226,5 +316,27 @@ impl LlmProvider for HostModelProvider {
                 Ok(event.map(|v| (v, job)))
             },
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_catalog_preserves_opaque_ids_even_for_duplicate_labels() {
+        let legacy = |id: &str| {
+            serde_json::from_value::<HostModel>(json!({
+                "id": id, "name": "demo", "provider": "vendor", "label": "same",
+                "is_default": false, "capabilities": ["chat"], "context_window": 4096
+            }))
+            .unwrap()
+        };
+        let first = legacy("key:first").bind("session").unwrap();
+        let second = legacy("key:second").bind("session").unwrap();
+        assert_ne!(first.selection.key, second.selection.key);
+        assert_eq!(first.client().model_name(), "key:first");
+        assert_eq!(second.client().model_name(), "key:second");
+        assert_eq!(first.selection.context_window, Some(4096));
     }
 }

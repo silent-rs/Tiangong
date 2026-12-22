@@ -232,6 +232,19 @@ pub fn event_declaration_allows(declared: &[String], channel: &str) -> bool {
 
 // ── bridge.call ──
 
+/// 异步宿主统一从这里调度同步桥接。窗口等线程局部上下文须在 `call` 内设置。
+/// 仅已知的内存操作留在当前任务；文件、进程、原生窗口和宿主注册的同步处理器
+/// 默认放到阻塞池。调度不授予权限，调用仍须经过 `bridge_call_with_workspace`。
+pub async fn dispatch_call<T: Send + 'static>(
+    method: String,
+    call: impl FnOnce(&str) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match method.as_str() {
+        "model.next" | "model.cancel" | "tool.resolve" => call(&method),
+        _ => tokio::task::spawn_blocking(move || call(&method)).await?,
+    }
+}
+
 /// 处理一次 `bridge.call`：鉴权 → 白名单 → 路由 → 返回序列化结果。
 ///
 /// `payload` 为不透明负载，透传不解析。
@@ -845,6 +858,34 @@ pub fn plugin_has_subscriber(plugin_id: &str, channel: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn bridge_dispatch_keeps_polling_inline_and_offloads_sync_handlers() {
+        let caller = std::thread::current().id();
+        for method in [
+            "model.next",
+            "model.cancel",
+            "tool.resolve",
+            "model.list",
+            "model.invoke",
+            "storage.get",
+            "sidecar.call",
+            "webview.create",
+            "host-extension.call",
+        ] {
+            let thread = dispatch_call(method.to_owned(), move |actual| {
+                assert_eq!(actual, method);
+                Ok(std::thread::current().id())
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                thread == caller,
+                matches!(method, "model.next" | "model.cancel" | "tool.resolve"),
+                "{method}"
+            );
+        }
+    }
+
     #[test]
     fn runtime反馈只识别受控app原语() {
         assert!(!handle_runtime_feedback("demo", "普通进度"));

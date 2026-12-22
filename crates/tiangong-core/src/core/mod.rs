@@ -14,8 +14,10 @@ use crate::config::core::{CoreConfig, CoreConfigProvider};
 use crate::react::turn::run_turn;
 use crate::session::{MessageRole, Session};
 use crate::turn_context::TurnContext;
-use tiangong_llm::ModelEndpoint;
-use tiangong_llm::SingleProviderClient;
+use crate::turn_runtime::TurnRuntime;
+use tiangong_llm::{ModelBinding, ModelKey, ModelSelection};
+#[cfg(test)]
+use tiangong_llm::{ModelEndpoint, SingleProviderClient};
 use tiangong_types::StreamEvent;
 
 pub mod command;
@@ -88,16 +90,9 @@ pub struct TiangongCore {
     /// 首次 turn 置为 true，此后复用同一 Core 的轮次只触发 on_turn_started。
     #[builder(default)]
     session_ready: Arc<AtomicBool>,
-    /// 唯一模型接入口：端点自动转换为客户端；插件也可传入 SDK 已绑定的客户端。
-    /// 切换时整份替换；普通端点、天工 Provider 和测试客户端共用此路径。
-    ///
-    /// 与 `Session.model_ref`（用户选择策略，None 表示跟随默认）不同，这里
-    /// 是 Core 真正在用的模型；身份由端点自身派生（见 `ModelEndpoint::model_key`），
-    /// 宿主据此判断是否需要切换。构造时由宿主按注册表解析后传入；之后只由
-    /// [`Self::switch_model`] 在切换成功时更新——切换失败保持旧值，下一次
-    /// 发送仍会识别出差异并重新走压缩+切换。
-    #[builder(setter(transform = |model: impl Into<SingleProviderClient>| Arc::new(std::sync::Mutex::new(model.into()))))]
-    model_provider: Arc<std::sync::Mutex<SingleProviderClient>>,
+    /// 仅持有执行环境。注册表、执行通道和每轮快照不由 Core 管理。
+    #[builder(setter(transform = |model: impl Into<ModelBinding>| Arc::new(TurnRuntime::new(model))))]
+    model_provider: Arc<TurnRuntime>,
 }
 
 impl TiangongCore {
@@ -130,33 +125,12 @@ impl TiangongCore {
         crate::shared_runtime::is_running(&self.session_id)
     }
 
-    /// 当前实际已应用模型的身份标识（运行时唯一真相）。
-    ///
-    /// 由端点的 `base_url + model + protocol` 派生，宿主据此判断本轮是否
-    /// 需要切换模型——不要用 `Session.model_ref` 代替：后者是用户的选择
-    /// 策略（None 表示跟随默认），不是实际状态。
-    pub fn current_model_key(&self) -> String {
-        self.model_provider
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .endpoint()
-            .model_key()
+    /// 当前运行时选择，不包含地址、请求头或凭据。
+    pub fn current_model(&self) -> ModelSelection {
+        self.model_provider.selection()
     }
-
-    /// 当前实际执行端点。
-    pub fn current_endpoint(&self) -> ModelEndpoint {
-        self.model_provider
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .endpoint()
-            .clone()
-    }
-
-    fn current_client(&self) -> SingleProviderClient {
-        self.model_provider
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+    pub fn current_model_key(&self) -> ModelKey {
+        self.current_model().key
     }
 
     /// 整理上下文：对既有历史执行一次手动压缩，并等待其进入终态。
@@ -190,29 +164,21 @@ impl TiangongCore {
     /// 只有切换成功才更新当前模型；失败保持旧值，宿主下一次
     /// 发送仍会识别出差异并重新编排。切换后的请求使用新模型，已发出的
     /// 请求不受影响。
-    pub fn switch_model(&self, model: impl Into<SingleProviderClient>) -> Result<(), CoreError> {
-        let client = model.into();
-        let target = client.endpoint();
+    pub fn switch_model(&self, model: impl Into<ModelBinding>) -> Result<(), CoreError> {
         if self.is_busy() {
             return Err(CoreError::Busy);
         }
-        if !target.is_usable() {
-            return Err(CoreError::ModelSwitchFailed(format!(
-                "目标模型 {} 的端点配置不完整",
-                target.model_key()
-            )));
+        let binding = model.into();
+        if !binding.selection.is_usable() {
+            return Err(CoreError::ModelSwitchFailed("目标模型不可用".into()));
+        }
+        let model_name = binding.selection.key.model.clone();
+        if !self.model_provider.replace(binding) {
+            return Ok(());
         }
         let _ = self.stream_tx.send(StreamEvent::ModelSwitchStarted {
-            model_name: target.model.clone(),
+            model_name: model_name.clone(),
         });
-        let model_name = target.model.clone();
-        {
-            let mut current = self
-                .model_provider
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            *current = client;
-        }
         // 切换留痕：写入会话消息列表，让用户在历史里查证「这一段之后换了
         // 模型」。仅发流事件不够——那只驱动顶部状态栏文案，刷新或切换会话
         // 后就消失，而模型变化是理解后续回复的重要上下文。
@@ -389,19 +355,9 @@ impl TiangongCore {
 
         let config = self.config.snapshot();
         // 模型、执行通道与上下文窗口取自同一份快照。
-        let client = self.current_client();
-        let context_window = client.endpoint().context_window;
         let stream_tx = self.stream_tx.clone();
-        let retry_tx = stream_tx.clone();
-        let on_retry: tiangong_llm::OnRetryCallback =
-            Arc::new(move |attempt, max_attempts, _delay_ms, error_text| {
-                let _ = retry_tx.send(StreamEvent::Retry {
-                    message: error_text.to_string(),
-                    attempt,
-                    max_attempts,
-                });
-            });
-        let client = client.with_on_retry(on_retry);
+        let model = self.model_provider.bind(&self.session_id, &stream_tx)?;
+        let context_window = model.selection.context_window;
         let plugins = self
             .plugins
             .lock()
@@ -421,7 +377,7 @@ impl TiangongCore {
 
         let mut ctx = TurnContext::builder()
             .turn_id(turn_id)
-            .client(client)
+            .model(model)
             .session(session)
             .stream_tx(stream_tx)
             .plugins(prepared_plugins.plugins)
@@ -915,10 +871,10 @@ mod model_endpoint_tests {
     fn 构造时即持有实际模型() {
         let root = tempfile::tempdir().unwrap();
         let core = test_core(root.path(), "runtime-init");
-        assert_eq!(core.current_endpoint().model, "initial-model");
+        assert_eq!(core.current_model_key().model, "initial-model");
         assert_eq!(
             core.current_model_key(),
-            target("initial-model").model_key(),
+            ModelBinding::from(target("initial-model")).selection.key,
             "模型标识直接从端点派生"
         );
     }
@@ -939,8 +895,11 @@ mod model_endpoint_tests {
             .build();
 
         core.switch_model(target("picked-model")).unwrap();
-        assert_eq!(core.current_endpoint().model, "picked-model");
-        assert_eq!(core.current_model_key(), target("picked-model").model_key());
+        assert_eq!(core.current_model_key().model, "picked-model");
+        assert_eq!(
+            core.current_model_key(),
+            ModelBinding::from(target("picked-model")).selection.key
+        );
 
         let events: Vec<StreamEvent> = event_rx.try_iter().collect();
         assert!(
@@ -1054,7 +1013,7 @@ mod model_endpoint_tests {
         let error = core.switch_model(broken).expect_err("不完整端点应拒绝切换");
         assert!(matches!(error, CoreError::ModelSwitchFailed(_)));
         assert_eq!(
-            core.current_endpoint().model,
+            core.current_model_key().model,
             "initial-model",
             "切换失败必须保持旧模型，下一次发送才会重新编排"
         );
@@ -1079,7 +1038,7 @@ mod model_endpoint_tests {
         let cleared = Session::load_from_storage(root.path(), "ref-persist").unwrap();
         assert!(cleared.model_ref.is_none());
         assert_eq!(
-            core.current_endpoint().model,
+            core.current_model_key().model,
             "initial-model",
             "清除用户选择不改变 Core 已应用的实际模型"
         );

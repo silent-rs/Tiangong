@@ -631,8 +631,8 @@ pub(crate) async fn dispatch(ctx: &WebConfigContext, command: &str, args: Value)
                 )));
             }
             to_json(
-                blocking(move || {
-                    tiangong_plugin_runtime::bridge_call(&req.plugin_id, &req.method, &req.payload)
+                tiangong_plugin_runtime::bridge::dispatch_call(req.method, move |method| {
+                    tiangong_plugin_runtime::bridge_call(&req.plugin_id, method, &req.payload)
                 })
                 .await?,
             )

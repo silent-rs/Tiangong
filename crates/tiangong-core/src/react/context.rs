@@ -21,7 +21,7 @@ pub(super) fn record_call_usage(
     }
     let record = tiangong_types::token::MessageUsage {
         tokens: usage.clone(),
-        model: ctx.client.model_name().to_string(),
+        model: ctx.model.selection.key.model.clone(),
         agent_id: ctx.session.id.clone(),
         turn_id: ctx.turn_id.clone(),
         source: source.to_string(),

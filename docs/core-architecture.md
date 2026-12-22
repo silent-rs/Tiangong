@@ -51,9 +51,11 @@ flowchart TD
 
 ### 统一模型接入：`model_provider`
 
-`TiangongCore::builder().model_provider(model)` 和 `core.switch_model(model)` 都接受 `Into<SingleProviderClient>`。这是唯一的模型装配点，替代旧的 `model_endpoint` 和测试专用 `test_client`。传入 `ModelEndpoint` 时使用本进程的厂商适配器；传入 Sidecar SDK 的 `HostModel` 时由 SDK 绑定天工 Provider。每轮从同一客户端快照获取模型身份、窗口和调用通道，忙碌时拒绝切换。`current_endpoint()` 仅用于检查，不用于重建绑定了通道的客户端。
+`TiangongCore::builder().model_provider(model)` 和 `core.switch_model(model)` 接受 `Into<ModelBinding>`。Core 只持有 `TurnRuntime` 的共享引用。`current_model_key()` 返回供应商实例和模型 ID，`current_model()` 返回不含凭据的选择信息。会话仍持久化注册名 `model_ref`，同一模型的不同注册项可以有不同窗口和参数。
 
-插件 Core → 插件 `SingleProviderClient` → `ProviderRequest` → 宿主检查插件启用状态、清单权限并路由（不逐次审批） → 厂商 `LlmProvider::stream` → 原生 `ProviderStreamEvent`。宿主不启动第二个 Core 或 `SingleProviderClient`，不执行插件工具。生成重试、取消和会话归调用方，配置与凭据归宿主。轻量插件可直接用同一 `HostModel.client()`，无需创建 Core。见[插件开发规范](plugin-development.md#使用天工模型原生-provider-v1)。
+普通消息、失败续跑和手动压缩统一在起轮时绑定 `ModelHandle`。每个 CoreManager 注入一份 `LocalModelService`，按配置根隔离。每轮重读所选注册项；引用被删除或改绑时不静默回退。旧轮保留快照，下一轮读取新配置。仅在身份、端点完整配置、会话和重试通知一致时跨轮复用厂商连接，不复用工具或请求选项。是否需要压缩历史与是否刷新连接分开判断。
+
+插件使用 `HostModelService`，预先异步获取目录，起轮不阻塞等待 IPC。宿主按目录 ID 校验、解析和执行，不向插件发送凭据。轻量插件可直接调用 `HostModel.bind(session_id)`，无需创建 Core。见[插件开发规范](plugin-development.md#使用天工模型原生-provider-v1)。
 
 ### `shared_runtime.rs`
 
@@ -71,7 +73,7 @@ flowchart TD
 `TurnContext` 是单个 turn 的执行材料：
 
 - 当前 Session；
-- 模型客户端；
+- 本轮模型句柄 `ModelHandle`；
 - 插件与工具；
 - 信任模式和 Agent 配置；
 - StreamEvent 发送端；

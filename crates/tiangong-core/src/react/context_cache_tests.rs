@@ -50,8 +50,8 @@ async fn compression_request_keeps_every_cache_relevant_param_of_main_loop() {
                 timeout_ms: Some(10_000),
                 max_retries: 0,
             };
-            harness.ctx.client = harness.ctx.client.clone().with_options(options);
-            let before_options = format!("{:?}", harness.ctx.client.options());
+            harness.ctx.model.set_options(options);
+            let before_options = format!("{:?}", harness.ctx.client().options());
             // 走主循环真实的请求构造路径（只读会话，不改动 session）。
             let active = super::super::start_llm_request(
                 &harness.ctx,
@@ -74,13 +74,13 @@ async fn compression_request_keeps_every_cache_relevant_param_of_main_loop() {
                 mount_completion(&server, "[[SUMMARY]]\n先前结论摘要", "stop", 100, 10, None).await;
             }
             let update =
-                ContextCompressor::new(harness.ctx.session.clone(), harness.ctx.client.clone())
+                ContextCompressor::new(harness.ctx.session.clone(), harness.ctx.client().clone())
                     .compress(2, 4096)
                     .await
                     .unwrap();
             assert_eq!(update.summary, "先前结论摘要");
             assert_eq!(
-                format!("{:?}", harness.ctx.client.options()),
+                format!("{:?}", harness.ctx.client().options()),
                 before_options
             );
             assert_eq!(update.summary_up_to, 2);
@@ -232,7 +232,7 @@ async fn compression_rejects_unexpected_tool_calls() {
     .await;
     let result = crate::context::compressor::ContextCompressor::new(
         harness.ctx.session.clone(),
-        harness.ctx.client.clone(),
+        harness.ctx.client().clone(),
     )
     .compress(1, 4096)
     .await;
@@ -250,7 +250,7 @@ async fn compression_empty_output_keeps_usage_and_original_session() {
     let before = serde_json::to_vec(&harness.ctx.session).unwrap();
     let result = crate::context::compressor::ContextCompressor::new(
         harness.ctx.session.clone(),
-        harness.ctx.client.clone(),
+        harness.ctx.client().clone(),
     )
     .compress(1, 4096)
     .await;

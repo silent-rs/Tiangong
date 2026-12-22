@@ -47,7 +47,8 @@ impl SidecarService for EchoService {
                     .await
                     .unwrap();
                 let generation = model
-                    .client()
+                    .bind("test-session")
+                    .unwrap()
                     .stream(vec![Message::new(MessageRole::User, "probe")])
                     .unwrap();
                 let result = tokio::time::timeout(

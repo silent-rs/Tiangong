@@ -187,6 +187,15 @@ pub type OnRetryCallback = Arc<dyn Fn(u32, u32, u64, &str) + Send + Sync>;
 
 type ProviderCache =
     Arc<std::sync::Mutex<std::collections::HashMap<(u64, String, u32), ProviderHandle>>>;
+/// 仅缓存厂商传输，不保存工具、选项、请求或自定义委托。每个会话最多一份。
+pub(crate) struct SessionTransport {
+    key: crate::ModelKey,
+    endpoint: ModelEndpoint,
+    session_id: String,
+    retry: OnRetryCallback,
+    providers: ProviderCache,
+}
+
 #[derive(Clone)]
 pub struct SingleProviderClient {
     session_id: String,
@@ -214,6 +223,62 @@ impl From<ModelEndpoint> for SingleProviderClient {
 }
 
 impl SingleProviderClient {
+    pub(crate) fn direct_selection(&self) -> crate::ModelSelection {
+        // 无注册表的直接端点兼容路径，不能将 URL 或凭据当作对外供应商名。
+        let provider = if self.cfg.is_usable() {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!(
+                "{}:{}",
+                self.cfg.protocol.as_str(),
+                self.cfg.base_url.trim_end_matches('/')
+            ));
+            format!("direct:{}", URL_SAFE_NO_PAD.encode(digest))
+        } else {
+            String::new()
+        };
+        crate::ModelSelection::new(
+            crate::ModelKey {
+                provider,
+                model: self.cfg.model.clone(),
+            },
+            None,
+            self.cfg.context_window,
+            vec![crate::ModelCapability::Chat],
+        )
+    }
+
+    pub(crate) fn bind_transport(
+        &mut self,
+        key: &crate::ModelKey,
+        retry: OnRetryCallback,
+        cache: &mut Option<SessionTransport>,
+    ) {
+        self.on_retry = Some(retry.clone());
+        if self.delegate.is_some() {
+            *cache = None;
+            return;
+        }
+        if let Some(previous) = cache.as_ref()
+            && previous.key == *key
+            && self.cfg == previous.endpoint
+            && self.session_id == previous.session_id
+            && Arc::ptr_eq(&previous.retry, &retry)
+        {
+            self.providers = previous.providers.clone();
+            return;
+        }
+        // 原客户端可能已使用别的回调或会话，不能继承它的缓存。
+        self.providers = Default::default();
+        *cache = Some(SessionTransport {
+            key: key.clone(),
+            endpoint: self.cfg.clone(),
+            session_id: self.session_id.clone(),
+            retry,
+            providers: self.providers.clone(),
+        });
+    }
+
     pub fn endpoint(&self) -> &ModelEndpoint {
         &self.cfg
     }

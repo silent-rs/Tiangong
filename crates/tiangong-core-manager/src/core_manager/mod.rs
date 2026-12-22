@@ -91,6 +91,7 @@ pub struct CoreManager {
     exempt_session: Arc<Mutex<Option<String>>>,
     config: tiangong_core::config::core::CoreConfigProvider,
     storage_root: PathBuf,
+    models: Arc<tiangong_llm::LocalModelService>,
 }
 
 impl CoreManager {
@@ -103,7 +104,12 @@ impl CoreManager {
         config: tiangong_core::config::core::CoreConfigProvider,
         storage_root: impl Into<PathBuf>,
     ) -> Self {
+        let storage_root = storage_root.into();
+        let model_root = storage_root.clone();
         let manager = Self {
+            models: Arc::new(tiangong_llm::LocalModelService::new(move || {
+                tiangong_config::io::load_models_config_at(&model_root)
+            })),
             cores: Arc::new(Mutex::new(HashMap::new())),
             mention_sources: Arc::new(Mutex::new(Vec::new())),
             creation_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -111,7 +117,7 @@ impl CoreManager {
             last_activity: Arc::new(Mutex::new(HashMap::new())),
             exempt_session: Arc::new(Mutex::new(None)),
             config,
-            storage_root: storage_root.into(),
+            storage_root,
         };
         // 空闲回收：turn 结束后无交互达到保留时长即销毁实例（暂定 1 小时）。
         manager.spawn_idle_reaper();

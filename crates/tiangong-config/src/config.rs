@@ -202,11 +202,7 @@ impl TiangongConfig {
             .models
             .routing
             .get(&tiangong_llm::models_config::RoutingSlot::Chat)?;
-        self.models
-            .models
-            .iter()
-            .find(|(_, entry)| entry.provider == routed.provider && entry.model == routed.model)
-            .map(|(key, _)| key.clone())
+        self.models.registered_name(routed).map(str::to_owned)
     }
 
     /// 创建 CoreConfigProvider（用于注入 TiangongCore）

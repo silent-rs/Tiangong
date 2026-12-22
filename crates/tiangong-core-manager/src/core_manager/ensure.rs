@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use tiangong_core::agent_input::{AgentInput, AgentInputKind, MessageInput};
 use tiangong_core::config::core::{CoreConfig, CoreConfigProvider};
 use tiangong_core::core::{Plugin, TiangongCore};
-use tiangong_llm::ModelEndpoint;
+use tiangong_llm::{ModelBinding, ModelSelection};
 use tiangong_types::StreamEvent;
 
 use crate::CoreManager;
@@ -71,7 +71,7 @@ impl CoreManager {
         // 未命中：Core 构造即需持有实际模型。优先使用本次发送携带的模型
         // 选择（新对话首条消息选择了非默认模型的场景），使新 Core 一次到位，
         // 投递路径的模型比较判定一致、不触发切换；未携带时按 Session.model_ref
-        // 与当前模型注册表解析，失效或未设置时回退路由默认（见
+        // 与当前模型注册表解析，仅未设置时跟随默认，失效时保留不可用状态（见
         // `resolve_initial_model`）。解析不出任何可用模型时不静默兜底，由
         // 发送路径给出明确错误。
         let initial_model = match initial_model_ref {
@@ -87,7 +87,7 @@ impl CoreManager {
             .workspace_dir(workspace_dir)
             .stream_tx(stream_tx)
             .plugins(plugins)
-            .model_provider(initial_model)
+            .model_provider(self.model_binding(initial_model))
             .build();
         let id = core.session_id().to_string();
         self.registry().insert(id.clone(), core);
@@ -99,24 +99,14 @@ impl CoreManager {
         })
     }
 
-    /// Core 重建时的初始模型端点：按 Session.model_ref 与当前注册表解析。
-    ///
-    /// 用户选择失效（key 或 provider 已删）时给出**空端点**作为当前状态——
-    /// 空端点与任何可用端点的 `model_key` 都不同，下一次用户选择有效模型
-    /// 时 Manager 仍能识别出发生了切换；真正发送前的解析会给出明确报错，
-    /// 不静默改成默认。
-    fn resolve_initial_model(&self, session_id: &str) -> ModelEndpoint {
+    /// 失效引用保持不可用，不能静默换到默认供应商。
+    fn resolve_initial_model(&self, session_id: &str) -> ModelSelection {
         let session_ref = self
             .load_session(session_id)
             .ok()
             .and_then(|session| session.model_ref);
-        match session_ref {
-            Some(key) => self.resolve_turn_model(Some(&key)).unwrap_or_default(),
-            None => tiangong_config::default_chat_endpoint_at(
-                &tiangong_config::io::load_models_config_at(&self.storage_root),
-            )
-            .unwrap_or_default(),
-        }
+        self.resolve_turn_model(session_ref.as_deref())
+            .unwrap_or_else(|_| ModelSelection::unavailable(session_ref))
     }
 
     /// 会话当前生效的上下文窗口（token 统计分母、压缩阈值的依据）。
@@ -128,7 +118,7 @@ impl CoreManager {
             let registry = self.registry();
             registry
                 .get(session_id)
-                .map(|core| core.current_endpoint())
+                .map(|core| core.current_model())
                 .filter(|endpoint| endpoint.is_usable())
         };
         let endpoint = match live {
@@ -144,59 +134,18 @@ impl CoreManager {
         endpoint.context_window.filter(|window| *window > 0)
     }
 
-    /// 解析本轮的目标模型端点（`None` 表示跟随当前 Chat 默认）。
+    /// 解析本轮的目标模型选择（`None` 表示跟随当前 Chat 默认）。
     ///
     /// `None` 只是选择策略，不能直接与 Core 当前模型比较——默认模型本身
     /// 会变化。必须先解析成实际目标再比较。
-    pub fn resolve_turn_model(&self, model_ref: Option<&str>) -> Result<ModelEndpoint, String> {
-        let models = tiangong_config::io::load_models_config_at(&self.storage_root);
-        match model_ref.map(str::trim).filter(|key| !key.is_empty()) {
-            Some(key) => {
-                let entry = models.models.get(key).ok_or_else(|| {
-                    format!("会话模型 {key} 已不在配置中，请重新选择模型或恢复该配置")
-                })?;
-                if !entry
-                    .capabilities
-                    .contains(&tiangong_llm::models_config::ModelCapability::Chat)
-                {
-                    return Err(format!("模型 {key} 不支持对话（缺少 Chat 能力）"));
-                }
-                let provider = models.providers.get(&entry.provider).ok_or_else(|| {
-                    format!(
-                        "会话模型 {key} 的服务提供方 {} 已删除，请重新选择模型或恢复该配置",
-                        entry.provider
-                    )
-                })?;
-                let api_key =
-                    tiangong_llm::models_config::ModelsConfig::resolve_api_key(&provider.api_key);
-                if api_key.trim().is_empty() && !provider.protocol.uses_oauth() {
-                    return Err(format!(
-                        "会话模型 {key} 的凭据未配置（服务提供方 {} 的 api_key 为空或其环境变量未设置）",
-                        entry.provider
-                    ));
-                }
-                Ok(ModelEndpoint::from_resolved(
-                    tiangong_llm::models_config::ResolvedModel {
-                        headers: provider.headers.clone(),
-                        provider: entry.provider.clone(),
-                        base_url: provider.base_url.clone(),
-                        api_key,
-                        timeout_ms: provider.timeout_ms,
-                        protocol: provider.protocol,
-                        model: entry.model.clone(),
-                        options: entry.options.clone(),
-                        context_window: entry.context_window,
-                    },
-                ))
-            }
-            None => {
-                let target = tiangong_config::default_chat_endpoint_at(&models).unwrap_or_default();
-                if !target.is_usable() {
-                    return Err("未配置可用的对话模型，请先在设置中配置模型".to_string());
-                }
-                Ok(target)
-            }
-        }
+    pub fn resolve_turn_model(&self, model_ref: Option<&str>) -> Result<ModelSelection, String> {
+        self.models
+            .resolve(model_ref.map(str::trim).filter(|key| !key.is_empty()))
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn model_binding(&self, selection: ModelSelection) -> ModelBinding {
+        self.models.binding(selection)
     }
 
     /// 模型切换编排：目标与 Core 当前实际模型不一致时，先用旧模型整理
@@ -214,7 +163,7 @@ impl CoreManager {
     async fn switch_model_if_needed(
         &self,
         session_id: &str,
-        target: ModelEndpoint,
+        target: ModelSelection,
     ) -> Result<(), String> {
         let core = {
             let registry = self.registry();
@@ -223,38 +172,31 @@ impl CoreManager {
         let Some(core) = core else {
             return Err("会话无活跃 Core".to_string());
         };
-        let current = core.current_endpoint();
-        // 身份按端点派生（base_url + model + protocol）而非注册表 key：
-        // 不同平台的同名 model id 必须区分，同一模型换了 key 或凭据则无需
-        // 重新压缩切换。
-        if current.is_same_model(&target) {
+        let current = core.current_model();
+        if current == target {
             return Ok(());
         }
-        // 当前模型不可用（失效引用：Core 重建时端点为空）时跳过整理——用一个
-        // 无法发请求的端点压缩必然失败，白等一轮。此时历史也从未被该模型
-        // 处理过，直接切换即可。
-        if current.is_usable() {
-            if let Err(error) = core.compact_context("切换模型前已整理上下文").await {
+        if !current.shares_context_with(&target) {
+            if !current.is_usable() {
+                // 失效引用重建出的空端点无法发请求，直接切换。
+                tracing::info!(session_id, target_model = %target.key.model, "当前模型不可用，跳过切换前的上下文整理");
+            } else if let Err(error) = core.compact_context("切换模型前已整理上下文").await
+            {
                 tracing::warn!(
                     session_id,
                     %error,
-                    target_model = %target.model,
+                    target_model = %target.key.model,
                     "模型切换前上下文整理未完成，继续切换模型"
                 );
             }
-        } else {
-            tracing::info!(
-                session_id,
-                target_model = %target.model,
-                "当前模型不可用，跳过切换前的上下文整理"
-            );
         }
-        core.switch_model(target).map_err(|error| match error {
-            tiangong_core::core::CoreError::Busy => {
-                "会话正在执行，当前回合结束后可切换模型".to_string()
-            }
-            other => other.to_string(),
-        })
+        core.switch_model(self.model_binding(target))
+            .map_err(|error| match error {
+                tiangong_core::core::CoreError::Busy => {
+                    "会话正在执行，当前回合结束后可切换模型".to_string()
+                }
+                other => other.to_string(),
+            })
     }
 
     /// 仅供集成测试驱动模型编排（不投递消息）。
@@ -265,7 +207,7 @@ impl CoreManager {
     pub async fn switch_model_for_test(
         &self,
         session_id: &str,
-        target: ModelEndpoint,
+        target: ModelSelection,
     ) -> Result<(), String> {
         self.switch_model_if_needed(session_id, target).await
     }
@@ -457,19 +399,22 @@ impl CoreManager {
         })
     }
 
-    /// 会话当前模型是否支持多模态（按 `Session.model_ref` 查模型注册表）。
+    /// 活跃轮的引导消息沿用已绑定模型；显式引用失效时不能借用默认模型的能力。
     fn session_model_is_multimodal(&self, session_id: &str) -> bool {
-        let models = tiangong_config::io::load_models_config_at(&self.storage_root);
-        let model_ref = self
-            .load_session(session_id)
-            .ok()
-            .and_then(|session| session.model_ref);
-        match model_ref.as_deref().and_then(|key| models.models.get(key)) {
-            Some(entry) => entry
-                .capabilities
-                .contains(&tiangong_llm::ModelCapability::Multimodal),
-            None => models.chat_is_multimodal(),
-        }
+        let selection = self
+            .registry()
+            .get(session_id)
+            .map(TiangongCore::current_model);
+        selection
+            .or_else(|| {
+                self.resolve_turn_model(self.session_model_ref(session_id).as_deref())
+                    .ok()
+            })
+            .is_some_and(|model| {
+                model
+                    .capabilities
+                    .contains(&tiangong_llm::ModelCapability::Multimodal)
+            })
     }
 
     /// 手动整理会话上下文，并等待压缩进入终态。
@@ -721,6 +666,34 @@ mod image_injection_tests {
             deliver(&manager, &image)[1],
             ContentBlock::AssetReference { .. }
         ));
+    }
+
+    #[test]
+    fn 失效引用不借用默认模型的图片能力() {
+        let (_dir, manager, image) = manager_with_session(Some("deleted"), "vision");
+        assert_eq!(deliver(&manager, &image)[1], image_reference(&image));
+    }
+
+    #[tokio::test]
+    async fn 已绑定的模型能力不随磁盘选择漂移() {
+        let (dir, manager, image) = manager_with_session(Some("text"), "vision");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        manager
+            .ensure_core(
+                "s1",
+                CoreConfig::default(),
+                dir.path().display().to_string(),
+                Some("vision"),
+                tx,
+                Vec::new,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            deliver(&manager, &image)[1],
+            ContentBlock::Image { .. }
+        ));
+        manager.retire_core("s1", true).await.unwrap();
     }
 
     #[test]

@@ -457,6 +457,7 @@ export interface HostModel {
   name: string;
   provider?: string;
   label?: string;
+  model_id?: string;
   is_default: boolean;
   capabilities: string[];
   context_window: number | null;

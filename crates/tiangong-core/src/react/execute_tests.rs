@@ -390,7 +390,7 @@ impl TestHarness {
 
         let ctx = TurnContext::builder()
             .turn_id(turn_id)
-            .client(client)
+            .model(client)
             .session(session)
             .stream_tx(stream_tx)
             .plugins(plugins)
@@ -2809,7 +2809,7 @@ async fn failed_tool_call_does_not_inject_images() {
         context_window: None,
     });
     let mut ctx = TurnContext::builder()
-        .client(client)
+        .model(client)
         .session(crate::session::Session::new("inject-gate").with_storage_root(storage.path()))
         .stream_tx(stream_tx)
         .plugins(Vec::new())
