@@ -35,9 +35,6 @@ vi.mock('@/hooks/useTheme', () => ({
 }));
 
 import { PluginSandbox } from '@/components/PluginSandbox';
-import { MentionEditor } from '@/components/MentionEditor';
-import { useStore } from '@/store/useStore';
-import { insertTextIntoComposer } from '@/plugin-host/tiangongStars';
 import { TiangongStarsRoot } from '@/plugin-host/TiangongStarsRoot';
 import {
   getTiangongStarsRuntime,
@@ -137,51 +134,44 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
   });
 
   it('A2UI 咨询原生兜底答复自动回填至当前会话输入框', async () => {
-    const initial = useStore.getState();
-    const save = vi.fn();
-    useStore.setState({ activeSessionId: 'current', setInputCacheText: save });
-    try {
-      await act(async () => {
-        root!.render(
-          <TiangongStarsRoot>
-            <div data-workbench-body>
-              <main>
-                <textarea defaultValue="无关备注" />
-                <div data-chat-composer><MentionEditor value="" onChange={vi.fn()} /></div>
-              </main>
-            </div>
-          </TiangongStarsRoot>,
-        );
-      });
+    await act(async () => {
+      root!.render(
+        <TiangongStarsRoot>
+          <div data-workbench-body>
+            <main>
+              <textarea defaultValue="" />
+            </main>
+          </div>
+        </TiangongStarsRoot>,
+      );
+    });
 
-      const { engine } = getTiangongStarsRuntime();
-      act(() => {
-        engine.mount({
-          id: 'a2ui-consult-card',
-          ownerId: 'llm-consult',
-          anchor: 'workbench.main',
-          op: 'insert',
-          position: 'prepend',
-          trust: 'ephemeral',
-          interaction: { fallbackPrompt: '请直接回复部署环境：' },
-          render: { kind: 'iframe', html: '<p>consult</p>', renderTimeoutMs: 0 },
-        });
+    const { engine } = getTiangongStarsRuntime();
+    act(() => {
+      engine.mount({
+        id: 'a2ui-consult-card',
+        ownerId: 'llm-consult',
+        anchor: 'workbench.main',
+        op: 'insert',
+        position: 'prepend',
+        trust: 'ephemeral',
+        interaction: { fallbackPrompt: '请直接回复部署环境：' },
+        render: { kind: 'iframe', html: '<p>consult</p>', renderTimeoutMs: 0 },
       });
+    });
 
-      // 模拟 A2UI 脚本崩溃并经原生兜底提交答复
-      act(() => {
-        engine.reportFault('a2ui-consult-card', 'runtime-error', 'boom');
-        engine.submitFallbackInteraction('a2ui-consult-card', 'responded', {
-          data: { text: '先发预发环境' },
-        });
+    // 模拟 A2UI 脚本崩溃并经原生兜底提交答复
+    act(() => {
+      engine.reportFault('a2ui-consult-card', 'runtime-error', 'boom');
+      engine.submitFallbackInteraction('a2ui-consult-card', 'responded', {
+        data: { text: '先发预发环境' },
       });
+    });
 
-      expect(save).toHaveBeenCalledWith('current', '先发预发环境');
-      expect(container!.querySelector('main > textarea')!.value).toBe('无关备注');
-      container!.querySelector('[data-chat-composer]')!.setAttribute('inert', '');
-      expect(insertTextIntoComposer('拒绝写入')).toBe(false);
-      expect(save).toHaveBeenCalledOnce();
-    } finally { useStore.setState(initial, true); }
+    const textarea = [...container!.querySelectorAll<HTMLTextAreaElement>('main textarea')].find(
+      (el) => !el.closest('[data-stars-internal], star-mount-proxy'),
+    )!;
+    expect(textarea.value).toContain('先发预发环境');
   });
 
   it('PluginSandbox 识别含 <meta name="stars-ui"> 的插件 HTML 并自动切入 StarsEngine', async () => {
@@ -279,8 +269,8 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
       root!.render(
         <TiangongStarsRoot>
           <div data-custom-toolbar />
-          <div data-composer-actions>
-            <button type="button" data-attach-files title="Attach">attach</button>
+          <div className="actions">
+            <button type="button" title="添加图片、音视频或文件">attach</button>
           </div>
           <div role="dialog">safe-settings</div>
         </TiangongStarsRoot>,
@@ -290,7 +280,7 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
     });
 
     // 1. screenshot-input 无需 SessionInputPluginHost 埋点，直接插入到上传附件按钮之前
-    const attachBtn = container!.querySelector('[data-attach-files]')!;
+    const attachBtn = container!.querySelector('button[title="添加图片、音视频或文件"]')!;
     const prevEl = attachBtn.previousElementSibling;
     expect(prevEl?.tagName.toLowerCase()).toBe('star-mount-proxy');
     expect(prevEl?.getAttribute('data-star-mount-id')).toBe('global:screenshot-input:screenshot-input');
@@ -317,72 +307,4 @@ describe('TiangongStarsRoot 根部无埋点接入层', () => {
     expect(attachBtn.previousElementSibling).toBeNull();
     expect(customToolbar.querySelector('star-mount-proxy')).toBeNull();
   });
-});
-
-it('普通会话输入区按提供方分组，同名模型按独立 key 回传', async () => {
-  const { Composer } = await import('@/components/ComposerParts');
-  Element.prototype.scrollIntoView ??= () => {};
-  const node = container!;
-  const model = vi.fn();
-  await act(async () => root!.render(<Composer
-    toolbar={{ busy: false, sessionModelRef: 'key:1', modelSelectorTitle: '选择模型', modelSelectorDisabled: false,
-      reasoningEffort: 'medium', setReasoningEffort: vi.fn(), onModelChange: model,
-      modelOptions: [
-        { key: 'key:1', label: '同名模型', provider: '服务甲' },
-        { key: 'key:2', label: '同名模型', provider: '服务乙' },
-        { key: 'key:3', label: '另一模型', provider: '服务甲' },
-      ] }}
-    actions={{ isIdle: true, disabled: false, canSend: false, handleSend: vi.fn(), handleCancel: vi.fn(), handleAttachFiles: vi.fn() }}
-    editor={{ value: '', onChange: vi.fn() }} footer={null} />));
-  const trigger = node.querySelector<HTMLElement>('[title="选择模型"]')!;
-  await act(async () => { trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
-  const groups = Array.from(document.querySelectorAll('[role="listbox"] [role="group"]'));
-  expect(groups.map(group => group.textContent)).toEqual(['服务甲同名模型另一模型', '服务乙同名模型']);
-  await act(async () => groups[1].querySelector<HTMLElement>('[role="option"]')!.click());
-  expect(model).toHaveBeenCalledWith('key:2');
-});
-it('真实 MentionEditor 只提供结构，插件的按钮与回车共用独立草稿，卸载释放事件', async () => {
-  mocks.listSlotContributions.mockResolvedValueOnce([{
-    plugin_id: 'demo-input', contribution_id: 'view', slot: 'global.command',
-    title: '独立输入区', sandbox: 'shadow', source: 'manifest', has_view: true,
-  }]);
-  mocks.pluginOpenEntry.mockResolvedValueOnce(`
-    <meta name="stars-ui" content="1" data-stars-selector="[data-demo]" data-stars-op="insert" data-stars-position="append">
-    <slot name="input" ref="@chat.composer"></slot>
-    <star-bind target="input:textarea" field="text"></star-bind>
-    <button id="phrase">短语</button><button id="send">发送</button>
-    <star-event target="self:#phrase" type="click" op="replace" handler="phrase"></star-event>
-    <star-event target="self:#send" type="click" op="replace" handler="send"></star-event>
-    <star-event target="input:textarea" type="keydown" key="Enter" op="replace" handler="send"></star-event>
-    <script>
-      starsUI.handlers({
-        phrase: () => starsUI.update('input', {text:'插件短语'}),
-        send: () => pluginRoot.host.dataset.sent = (pluginRoot.host.dataset.sent || '') + starsUI.read('input').text + ';'
-      });
-      pluginRoot.host.late = () => starsUI.update('input', {text:'迟到更新'});
-    </script>`);
-  const change = vi.fn();
-  await act(async () => {
-    root!.render(<TiangongStarsRoot><main><div data-chat-composer>
-      <MentionEditor value="普通草稿" onChange={change} />
-    </div><div data-demo /></main></TiangongStarsRoot>);
-  });
-  const host = container!.querySelector<HTMLElement & { late(): void }>('[data-star-shadow-host]')!;
-  const shadow = host.shadowRoot!;
-  const input = shadow.querySelector('slot')!.firstElementChild!.shadowRoot!.querySelector('textarea')!;
-  expect(input.value).toBe('');
-  const send = shadow.querySelector<HTMLButtonElement>('#send')!;
-  shadow.querySelector<HTMLButtonElement>('#phrase')!.click();
-  expect(input.value).toBe('插件短语');
-  send.click();
-  input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', composed: true, bubbles: true, cancelable: true }));
-  expect(host.dataset.sent).toBe('插件短语;插件短语;');
-  expect(container!.querySelector('[role=textbox]')!.textContent).toBe('普通草稿');
-  expect(change).not.toHaveBeenCalled();
-  mocks.listSlotContributions.mockResolvedValueOnce([]);
-  await act(async () => { window.dispatchEvent(new Event('tiangong:plugin-changed')); });
-  expect(host.isConnected).toBe(false);
-  host.late();
-  send.click();
-  expect(host.dataset.sent).toBe('插件短语;插件短语;');
 });

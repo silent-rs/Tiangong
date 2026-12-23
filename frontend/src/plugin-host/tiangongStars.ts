@@ -12,9 +12,6 @@ import { collectHostTokens } from '@/components/pluginHostContext';
 import { createTiangongBridgeAdapter } from './tiangongBridgeAdapter';
 import { createTiangongHostState } from './tiangongHostState';
 import { isWebHost } from '@/api/host';
-import { composerSelector, insertTextIntoComposer } from './sharedComponents';
-
-export { insertTextIntoComposer };
 
 export type StarsWindow = 'main' | 'config' | 'popout';
 export interface TiangongRuntime {
@@ -38,9 +35,9 @@ export const TIANGONG_TARGET_ALIASES: Record<string, string> = {
   'workbench.body': '[data-workbench-body]',
   'workbench.main': '[data-workbench-body] > main',
   'workbench.sidebar': '[data-sidebar="sidebar"]',
-  'chat.composer': composerSelector,
+  'chat.composer': 'main textarea',
   'chat.composer.container': '[data-chat-composer]',
-  'chat.composer.actions': '[data-composer-actions] [data-attach-files]',
+  'chat.composer.actions': 'button[title="添加图片、音视频或文件"]',
   'session.input-action': 'button[title="添加图片、音视频或文件"]',
   'settings.agent': '[data-settings-agent]',
 };
@@ -112,6 +109,28 @@ function clearAllComposerBlockers() {
   if (composerBlockers.size === 0) return;
   composerBlockers.clear();
   notifyComposerBlocked();
+}
+
+/** 温和向当前可见的聊天输入框插入文本（排除繁星内部兜底输入框，兼容 React 受控 textarea）。 */
+export function insertTextIntoComposer(text: string, root: ParentNode = document): boolean {
+  if (typeof document === 'undefined' || !text) return false;
+  const textarea = [...root.querySelectorAll<HTMLTextAreaElement>('main textarea')].find(
+    (el) => !el.closest('[data-stars-internal], star-mount-proxy'),
+  );
+  if (!textarea) return false;
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLTextAreaElement.prototype,
+    'value',
+  )?.set;
+  const nextValue = textarea.value ? `${textarea.value}\n${text}` : text;
+  if (nativeSetter) {
+    nativeSetter.call(textarea, nextValue);
+  } else {
+    textarea.value = nextValue;
+  }
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  textarea.focus();
+  return true;
 }
 
 /** 切换天工当前主题（复用 useTheme 的 tiangong:theme-local 同窗同步机制）。 */
