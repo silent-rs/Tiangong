@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>零注册模板实验 · 繁星</title>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./views/ui-lab.css">
+  <style>
+    body { overflow: auto; display: block; padding: 0; }
+    .lab-body { margin: 4vh auto; }
+    .lab-pair article:first-child { grid-column: 1 / -1; }
+    article header { min-height: 24px; }
+    label { display: block; font-size: 13px; margin: 0 0 6px; }
+    output { display: block; margin: 12px 0 0; overflow-wrap: anywhere; font-size: 14px; }
+    #preview star-mount-proxy, #second star-mount-proxy { display: block; width: 100%; }
+    #preview:empty::before, #second:empty::before { content: '副本未挂载。'; color: hsl(var(--muted-foreground)); }
+    #markup { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.7 monospace; }
+    summary { cursor: pointer; }
+    #status { color: hsl(var(--muted-foreground)); font-size: 14px; }
+  </style>
+</head>
+<body>
+<main id="page" class="lab-body">
+  <div class="lab-head"><div><small>STARS / TEMPLATE</small><h2>同一份表单，三份独立草稿</h2></div>
+    <a class="btn" href="./#playground/ui">返回 UI 实验</a></div>
+  <p id="lab-hint">先点宿主里的「已有插件」，再分别编辑 A 和 B，用发送按钮或 Enter 发送。卸载 A，检查已有插件和 B 的计数；重建宿主表单，检查副本草稿。所有操作仅在本页模拟。</p>
+  <div class="lab-pair">
+    <article>
+      <header><b>宿主原件</b><span>原生 submit</span></header>
+      <form id="compose" class="lab-composer">
+        <label for="draft">宿主消息</label>
+        <textarea id="draft" rows="3" name="message" placeholder="输入消息">这条宿主草稿不会进入副本</textarea>
+        <div class="lab-actions"><span id="hint" class="lab-meta">仅在本页模拟</span><button id="send" class="lab-send">发送 ↗</button></div>
+      </form>
+      <output id="host-log">宿主发送 0 次</output>
+    </article>
+    <article>
+      <header><b>插件 A</b><span>独立副本</span></header>
+      <div id="preview"></div>
+    </article>
+    <article>
+      <header><b>插件 B</b><span>独立副本</span></header>
+      <div id="second"></div>
+    </article>
+  </div>
+  <div class="lab-summary">
+    <button class="btn primary" id="toggle">卸载 A</button>
+    <button class="btn" id="rebuild">重建宿主表单</button>
+    <button class="btn" id="safe">进入安全模式</button>
+    <span id="status" role="status"></span>
+  </div>
+  <details open><summary>实际插件声明 · 无组件工厂、无宿主命令</summary><pre id="markup"></pre></details>
+</main>
+<!-- Existing page: ordinary form, no Stars API, target marker or provider. -->
+<script>
+  let hostCount = 0;
+  const original = document.querySelector('#compose').outerHTML;
+  function wire() {
+    const form = document.querySelector('#compose');
+    form.onsubmit = event => {
+      event.preventDefault();
+      const message = form.elements.message.value.trim();
+      if (message) document.querySelector('#host-log').textContent = `宿主发送 ${++hostCount} 次 · ${message}`;
+    };
+    form.onkeydown = event => {
+      if (event.key !== 'Enter' || event.target !== form.elements.message || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      if (!event.repeat) form.requestSubmit();
+    };
+  }
+  wire();
+  document.querySelector('#rebuild').onclick = () => { document.querySelector('#compose').outerHTML = original; wire(); };
+</script>
+<script type="module" src="./views/template-lab.ts"></script>
+</body>
+</html>

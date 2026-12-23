@@ -1,3 +1,4 @@
+import { createUI } from '../core/ui-references';
 import type {
   AnchorContext,
   BridgeCallContext,
@@ -30,7 +31,7 @@ export interface ShadowHostOptions {
 
 /**
  * 受信任插件的 Shadow DOM 容器（仅 `trust: 'trusted'` 放行）：
- * - 向受控脚本注入 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose, registerTabPresentation, sampleTabAnchor)`；
+ * - 向受控脚本注入 `(bridge, pluginRoot, hostContext, onHostContextChange, registerCleanup, registerBeforeClose, registerTabPresentation, sampleTabAnchor, starsUI)`；
  * - Shadow 内可以直接写 `<star-anchor name="...">` 递归声明子锚点，由浏览器原生 CustomElement 接入同一引擎。
  */
 export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandle {
@@ -153,7 +154,12 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         shadow.appendChild(document.importNode(node, true));
       }
 
-      if (disposed || scripts.length === 0) return;
+      if (disposed) return;
+      const ui = createUI(engine, shadow, bridge, error => {
+        if (!disposed) onFault('runtime-error', error instanceof Error ? error.message : String(error));
+      });
+      registerCleanup(ui.dispose);
+      if (scripts.length === 0) { ui.start(); return; }
 
       const registerTabPresentation = spec.registerTabPresentation
         ? (handler: (presentation: 'docked' | 'window') => Promise<void>) => {
@@ -181,6 +187,7 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         'registerBeforeClose',
         'registerTabPresentation',
         'sampleTabAnchor',
+        'starsUI',
         `"use strict";\n${combined}`,
       );
       const returned = runner.call(
@@ -195,7 +202,9 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         },
         registerTabPresentation,
         sampleTabAnchor,
+        ui.api,
       );
+      ui.start();
       if (typeof returned === 'function') {
         registerCleanup(returned as () => void);
       }
