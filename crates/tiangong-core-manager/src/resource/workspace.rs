@@ -29,6 +29,14 @@ pub fn resolve_effective_cwd(
     }
 }
 
+/// 路径规范化（canonicalize 失败退回原样，比较仍可进行）。
+pub fn canonical_path_string(path: &str) -> String {
+    std::path::Path::new(path.trim())
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.trim().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

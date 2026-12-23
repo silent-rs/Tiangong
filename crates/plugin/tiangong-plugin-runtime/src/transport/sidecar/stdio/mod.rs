@@ -1157,6 +1157,11 @@ impl StdioSidecarConnection {
     /// 写请求帧（每个新进程首个请求前补 Auth 首帧，token 与子进程环境一致）。
     /// 管道写入受 `request_timeout` 保护，防止 sidecar 停止读取后宿主永久阻塞。
     fn write_request(&self, process: &Arc<StdioProcess>, request: &Request) -> Result<()> {
+        let offer = request.operation != HANDSHAKE_OPERATION
+            && self
+                .config
+                .events
+                .offers_manager_workspace(&self.config.plugin_id);
         write_with_protection(process, self.config.request_timeout, || {
             let mut stdin = process
                 .stdin
@@ -1170,6 +1175,9 @@ impl StdioSidecarConnection {
                 process.authenticated.store(true, Ordering::Release);
             }
             let mut payload = serde_json::to_value(request).context("序列化 sidecar 请求失败")?;
+            if offer {
+                payload["manager_workspace"] = Value::Bool(true);
+            }
             if let Some(context) = process.pending.lock().ok().and_then(|pending| {
                 pending
                     .get(&request.request_id)

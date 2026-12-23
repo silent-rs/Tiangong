@@ -69,7 +69,7 @@ where
 
     // 通知写出任务：订阅全局广播，与响应共用 stdout 写锁。
     let writer = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    #[cfg(feature = "host-model")]
+    #[cfg(any(feature = "host-model", feature = "host-manager"))]
     crate::host_call::init(writer.clone());
     {
         let writer = Arc::clone(&writer);
@@ -93,6 +93,8 @@ where
     }
 
     let mut reader = BufReader::new(tokio::io::stdin());
+    #[cfg(feature = "host-manager")]
+    let mut injected = false;
     let mut authenticated = false;
     let expected_token = std::env::var(STDIO_TOKEN_ENV).unwrap_or_default();
     let max_concurrent = std::env::var("TIANGONG_SIDECAR_MAX_CONCURRENCY")
@@ -136,7 +138,7 @@ where
                 }
                 authenticated = true;
             }
-            #[cfg(feature = "host-model")]
+            #[cfg(any(feature = "host-model", feature = "host-manager"))]
             IpcFrame::HostReply {
                 request_id,
                 result,
@@ -155,6 +157,12 @@ where
                     .await;
                     bail!("stdio sidecar 在认证前收到请求");
                 }
+                #[cfg(feature = "host-manager")]
+                let offered = request
+                    .payload
+                    .get("manager_workspace")
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
                 let context = request
                     .payload
                     .get("context")
@@ -174,6 +182,14 @@ where
                         continue;
                     }
                 };
+                #[cfg(feature = "host-manager")]
+                if !injected
+                    && offered
+                    && plugin_request.operation != crate::protocol::HANDSHAKE_OPERATION
+                {
+                    crate::host_manager::inject(service_obj.as_ref());
+                    injected = true;
+                }
                 let request_id = request.request_id;
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
                 active

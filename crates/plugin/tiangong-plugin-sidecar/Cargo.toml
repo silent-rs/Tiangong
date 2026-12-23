@@ -7,6 +7,8 @@ description = "插件 sidecar 通用运行库与宿主/插件共用约定（协�
 publish = false
 
 [dependencies]
+tiangong-core = { workspace = true, optional = true }
+tiangong-core-manager = { workspace = true, optional = true }
 tiangong-llm = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 anyhow = { workspace = true }
@@ -34,6 +36,8 @@ objc2-quartz-core = { optional = true, version = "0.3", default-features = false
 docking = ["dep:block2", "dep:dispatch2", "dep:core-foundation", "dep:core-graphics", "dep:tao", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-quartz-core"]
 # 仅调用宿主推理服务，不读取宿主配置。
 host-model = ["dep:tiangong-llm", "dep:futures-util"]
+# 可选：接收作用域受限的宿主 Manager，并可装载到插件自己的 Core。
+host-manager = ["dep:tiangong-core", "dep:tiangong-core-manager"]
 
 [dev-dependencies]
 serial_test = { workspace = true }

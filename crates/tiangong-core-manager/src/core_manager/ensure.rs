@@ -83,7 +83,7 @@ impl CoreManager {
             .session_id(session_id.to_string())
             .config(CoreConfigProvider::new(session_config.clone()))
             .trust_mode(session_config.trust_mode)
-            .storage_root(self.storage_root.to_path_buf())
+            .storage_root(self.storage_root().to_path_buf())
             .workspace_dir(workspace_dir)
             .stream_tx(stream_tx)
             .plugins(plugins)
@@ -139,13 +139,14 @@ impl CoreManager {
     /// `None` 只是选择策略，不能直接与 Core 当前模型比较——默认模型本身
     /// 会变化。必须先解析成实际目标再比较。
     pub fn resolve_turn_model(&self, model_ref: Option<&str>) -> Result<ModelSelection, String> {
-        self.models
+        self.inner
+            .models
             .resolve(model_ref.map(str::trim).filter(|key| !key.is_empty()))
             .map_err(|error| error.to_string())
     }
 
     pub fn model_binding(&self, selection: ModelSelection) -> ModelBinding {
-        self.models.binding(selection)
+        self.inner.models.binding(selection)
     }
 
     /// 模型切换编排：目标与 Core 当前实际模型不一致时，先用旧模型整理
@@ -172,11 +173,18 @@ impl CoreManager {
         let Some(core) = core else {
             return Err("会话无活跃 Core".to_string());
         };
+        Self::align_model(&core, self.model_binding(target)).await
+    }
+
+    /// 对调用方自行持有的 Core 使用相同的切换规则，不把它注册为 Worker。
+    pub async fn align_model(core: &TiangongCore, binding: ModelBinding) -> Result<(), String> {
+        let session_id = core.session_id();
         let current = core.current_model();
-        if current == target {
+        let target = &binding.selection;
+        if &current == target {
             return Ok(());
         }
-        if !current.shares_context_with(&target) {
+        if !current.shares_context_with(target) {
             if !current.is_usable() {
                 // 失效引用重建出的空端点无法发请求，直接切换。
                 tracing::info!(session_id, target_model = %target.key.model, "当前模型不可用，跳过切换前的上下文整理");
@@ -190,13 +198,12 @@ impl CoreManager {
                 );
             }
         }
-        core.switch_model(self.model_binding(target))
-            .map_err(|error| match error {
-                tiangong_core::core::CoreError::Busy => {
-                    "会话正在执行，当前回合结束后可切换模型".to_string()
-                }
-                other => other.to_string(),
-            })
+        core.switch_model(binding).map_err(|error| match error {
+            tiangong_core::core::CoreError::Busy => {
+                "会话正在执行，当前回合结束后可切换模型".to_string()
+            }
+            other => other.to_string(),
+        })
     }
 
     /// 仅供集成测试驱动模型编排（不投递消息）。

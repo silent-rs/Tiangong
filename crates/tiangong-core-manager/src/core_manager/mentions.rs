@@ -32,6 +32,7 @@ impl CoreManager {
     /// 宿主注册/更新候选来源。安装、卸载、启停后由宿主刷新。
     pub fn set_mention_sources(&self, sources: Vec<Arc<dyn MentionSource>>) {
         *self
+            .session()
             .mention_sources
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = sources;
@@ -50,8 +51,10 @@ impl CoreManager {
             },
             MentionTarget::Session { session_id } => {
                 // 工作区取宿主权威会话状态；会话不存在即报错，不借用其他工作区。
-                let metadata =
-                    crate::SessionMetadata::load_from_storage(&self.storage_root, &session_id)?;
+                let metadata = crate::SessionMetadata::load_from_storage(
+                    &self.session().storage_root,
+                    &session_id,
+                )?;
                 MentionContext {
                     session_id: Some(session_id),
                     workspace: if metadata.cwd.trim().is_empty() {
@@ -73,6 +76,7 @@ impl CoreManager {
         }
 
         let sources = self
+            .session()
             .mention_sources
             .lock()
             .unwrap_or_else(|error| error.into_inner())

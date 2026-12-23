@@ -10637,6 +10637,9 @@ name = "tiangong-core-manager"
 version = "0.18.6"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
+ "jsonschema",
+ "scru128",
  "serde",
  "serde_json",
  "tempfile",
@@ -11261,6 +11264,8 @@ dependencies = [
  "serde_json",
  "serial_test",
  "tao",
+ "tiangong-core",
+ "tiangong-core-manager",
  "tiangong-llm",
  "tokio",
  "tracing",
