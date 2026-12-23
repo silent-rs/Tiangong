@@ -393,3 +393,37 @@ it('共享输入区按提供方分组，同名模型按独立 key 回传', async
     node.remove();
   }
 });
+
+it('声明式 slot 引用真实输入区：点击与回车走同一绑定，插件自定义按钮仅修改独立草稿', async () => {
+  mocks.listSlotContributions.mockResolvedValueOnce([{
+    plugin_id: 'demo-input', contribution_id: 'view', slot: 'global.command',
+    title: '独立输入区', sandbox: 'shadow', source: 'manifest', has_view: true,
+  }]);
+  mocks.pluginOpenEntry.mockResolvedValueOnce(`
+    <meta name="stars-ui" content="1" data-stars-selector="[data-demo]" data-stars-op="insert" data-stars-position="append">
+    <slot name="input" ref="@chat.composer" mode="instance"></slot>
+    <template target="input:[title='发送消息']" op="before"><button class="phrase">短语</button></template>
+    <star-event target="input:.phrase" type="click" mode="replace" handler="phrase"></star-event>
+    <script>
+      const state = {text:'独立草稿', busy:false, disabled:false, model:'', models:[], effort:'medium'};
+      function change(text) { starsUI.update('input', {...state, text}); }
+      starsUI.bind('input', {
+        change, model(){}, effort(){}, cancel(){},
+        send(text){ pluginRoot.host.dataset.sent = (pluginRoot.host.dataset.sent || '') + text + ';'; }
+      }, state);
+      starsUI.handlers({ phrase: () => change('插件短语') });
+    </script>`);
+  await act(async () => {
+    root!.render(<TiangongStarsRoot><main><textarea defaultValue="普通草稿" /><div data-demo /></main></TiangongStarsRoot>);
+  });
+  const host = container!.querySelector<HTMLElement>('[data-star-shadow-host]')!;
+  await act(async () => host.querySelector<HTMLButtonElement>('.phrase')!.click());
+  const editor = host.querySelector<HTMLElement>('[role=textbox]')!;
+  expect(editor.textContent).toBe('插件短语');
+  await act(async () => host.querySelector<HTMLButtonElement>('[title="发送消息"]')!.click());
+  await act(async () => { editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+  expect(host.dataset.sent).toBe('插件短语;插件短语;');
+  expect(container!.querySelector('textarea')!.value).toBe('普通草稿');
+  await act(async () => getTiangongStarsRuntime().engine.setSafeMode(true));
+  expect(host.isConnected).toBe(false);
+});

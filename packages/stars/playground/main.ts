@@ -1,4 +1,6 @@
 import { bootstrapStars } from '@stars';
+import { openUILab } from './views/ui-lab';
+import uiLabRaw from './views/ui-lab.ts?raw';
 import { createDocsNestedBundles, createDocsPlugin } from './plugins/docs-plugin';
 import { createHomeLayoutPlugin } from './plugins/home/layout-plugin';
 import { createHomeNestedBundle } from './plugins/home/nested-plugins';
@@ -74,7 +76,18 @@ const playground = initPlayground(viewPlayground, {
 
 // ── 3. 注册门户宿主级 CommandBus 命令 ──
 
+const lab = document.getElementById('ui-lab')!;
+const frame = viewPlayground.querySelector<HTMLElement>('.pg-frame')!;
+let closeLab: (() => void) | undefined;
+let labQueue = Promise.resolve();
 function switchTab(tab: PortalTab, docSection?: string, updateHash = true): void {
+  const experiment = tab === 'playground' && docSection === 'ui';
+  lab.hidden = !experiment;
+  frame.hidden = experiment;
+  labQueue = labQueue.then(async () => {
+    if (experiment) closeLab ??= await openUILab(lab, playground.engine);
+    else { closeLab?.(); closeLab = undefined; }
+  }).catch(error => { lab.textContent = `实验启动失败：${String(error)}`; });
   if (currentTab === 'playground' && tab !== 'playground') {
     playground.runtime.popovers.dismissAll();
   }
@@ -303,6 +316,10 @@ const PAGE_SOURCE_CONFIGS: Record<PortalTab, PageSourceConfig> = {
         code: playgroundTsRaw,
       },
       {
+        id: 'ui-lab.ts', label: 'ui-lab.ts', description: '根节点 UI 引用、独立实例与事件映射对照实验',
+        lang: 'ts', code: uiLabRaw,
+      },
+      {
         id: 'main.ts',
         label: 'main.ts',
         description: '双引擎隔离配置（门户 engineId="portal" 与 Playground 默认引擎互不干扰）',
@@ -334,6 +351,7 @@ portalEngine.use(
 function parseHashRoute(): { tab: PortalTab; docSection?: string } {
   const raw = window.location.hash.replace(/^#\/?/, '').trim();
   if (!raw || raw === 'home') return { tab: 'home' };
+  if (raw === 'playground/ui') return { tab: 'playground', docSection: 'ui' };
   if (raw === 'playground') return { tab: 'playground' };
   if (raw === 'docs') return { tab: 'docs' };
   if (raw.startsWith('docs/')) {

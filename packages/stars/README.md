@@ -47,6 +47,29 @@ host.enable('clock');
 - **跨区与跨插件协作**：1 对 1 请求-响应 `CommandBus`（双向跨 iframe RPC + `<ownerId>.*` 防劫持）、1 对多命名空间 `EventBus`、按需节流只读 `StateHub`。
 - **声明式插件包**：`defineStarPlugin()` + `engine.use()` 一键声明多锚点视图、样式、命令与副作用，支持事务回滚与热替换卸载；`engine.inspect()` 提供实时诊断快照。
 
+## 插件声明 UI 引用与事件映射
+
+运行 `yarn --cwd packages/stars dev --host 127.0.0.1`（仓库根目录），进入 [Playground → UI 引用与事件实验](http://127.0.0.1:15188/#playground/ui)。切换旁听、原位改造、投射原件和独立实例，观察两列草稿、发送计数及执行记录。所有发送均为本页模拟，不连接模型。
+
+下面的声明放在 **trusted Shadow** 视图的入口 HTML 中。宿主只需 `Stars.attach(root)`，已有页面不必预留 Slot。`ref` 是繁星协议，不是浏览器原生跨树引用；仅使用当前宿主范围内的唯一匹配。DOM 事件通过当前根节点捕获，不改写框架监听器。
+
+```html
+<slot name="input" ref="#composer" mode="target"></slot>
+<template target="input:.actions" op="prepend"><button type="button" class="phrase">短语</button></template>
+<star-event target="input:.phrase" type="click" mode="replace" handler="phrase"></star-event>
+<star-event target="input:.send" type="click" mode="redirect" command="demo.send"></star-event>
+<star-event target="input:textarea" type="keydown" key="Enter" mode="redirect" command="demo.send"></star-event>
+<script>
+  starsUI.handlers({ phrase: () => bridge.execute('demo.phrase') });
+</script>
+```
+
+- `ref` 支持 ID、CSS 选择器或 `@别名`。`target` 模式只建立原位引用；`project` 保留真实 DOM 和原业务状态，用占位、固定定位、滚动和尺寸同步进行**视觉投射**，卸载恢复。只适用于有尺寸、无特殊裁剪/变换祖先的可见区域，不克隆组件，不改变 DOM 顺序和焦点顺序。一个节点同时只接受一次投射。
+- `target="host:选择器"` 指向当前宿主，`self:` 指向自己的 Shadow，`input:` 在命名引用下定位。模板支持 `before/after/prepend/append/hide/replace`；可同时使用原有的引擎样式和图层算子。目标缺失或多匹配时暂停；子树、常见标识变化后重新定位。避免选择依赖插入位置变化的 `:last-child` 等表达式。插件声明在初次挂载时解析，变更声明请重新挂载。
+- `star-event` 使用注册的 `handler` 或已有的 `command`，命令仍经过 Bridge 授权；只传事件类型、按键、适用的表单值，不传 DOM 节点。`listen` 旁听；`before` 可同步调用 `event.cancel()`；`replace/redirect/prevent` 只执行优先级 `priority` 最大的一条（同级按注册顺序），失败不重放原操作。`after` 是延后的事件观察，**不表示后端成功**。`once` 限当前视图一次。键盘映射需指定 `key`，跳过组合输入、修饰键和长按重复。不能撤销更早的捕获事件或接管直接调用的业务函数。
+- `mode="instance"` 不是 DOM 克隆，使用宿主显式提供的 `render.mountComponent`。例如 `<slot name="input" ref="@chat.composer" mode="instance" bind="bot" on:send="demo.send"></slot>`：入口脚本同步调用 `starsUI.bind('bot', provider, initialState)`，后续通过 `starsUI.update('bot', state)` 刷新完整状态。`on:send` 把组件的 `send` 动作映射到已注册命令，传递动作参数，而非 DOM 事件。其余回调及状态遵守组件契约。每个实例使用独立绑定名。旧的 `mountComponent` API 保留。
+- 限受信任视图，不向 iframe 提供宿主 DOM；拒绝跨 Host、受保护选择器、弹窗及敏感输入区。Shadow 是样式隔离，**不是不受信任代码的安全边界**。停用、故障或安全模式会释放映射和视图，退出安全模式后按原计划重新挂载。
+
 ## 本地开发与验证台（Home / Docs / Playground）
 
 在 `packages/stars` 目录直接运行：

@@ -1,3 +1,4 @@
+import { createUI } from '../core/ui-references';
 import type {
   AnchorContext,
   BridgeCallContext,
@@ -153,7 +154,12 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         shadow.appendChild(document.importNode(node, true));
       }
 
-      if (disposed || scripts.length === 0) return;
+      if (disposed) return;
+      const ui = createUI(engine, shadow, spec, bridge, error => {
+        if (!disposed) onFault('runtime-error', error instanceof Error ? error.message : String(error));
+      });
+      registerCleanup(ui.dispose);
+      if (scripts.length === 0) { ui.start(); return; }
 
       const registerTabPresentation = spec.registerTabPresentation
         ? (handler: (presentation: 'docked' | 'window') => Promise<void>) => {
@@ -219,6 +225,7 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         'registerTabPresentation',
         'sampleTabAnchor',
         'mountComponent',
+        'starsUI',
         `"use strict";\n${combined}`,
       );
       const returned = runner.call(
@@ -234,7 +241,9 @@ export function mountShadowHost(options: ShadowHostOptions): MountedSandboxHandl
         registerTabPresentation,
         sampleTabAnchor,
         mountComponent,
+        ui.api,
       );
+      ui.start();
       if (typeof returned === 'function') {
         registerCleanup(returned as () => void);
       }
