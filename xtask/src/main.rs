@@ -221,18 +221,6 @@ const GENERATE_IMAGE_OPENAI: PluginConfig = PluginConfig {
     protocol_manifest: Some("plugins/tiangong-plugin-generate-image-openai/protocol/Cargo.toml"),
 };
 
-const ANALYZE_ATTACHMENT: PluginConfig = PluginConfig {
-    id: "analyze-attachment",
-    name: "Analyze Attachment",
-    description: "Analyze Attachment",
-    protocol_crate: Some("tiangong-plugin-analyze-attachment-protocol"),
-    sidecar_crate: Some("tiangong-plugin-analyze-attachment-sidecar"),
-    sidecar_artifact: Some("tiangong-analyze-attachment-sidecar"),
-    plugin_root: "plugins/tiangong-plugin-analyze-attachment",
-    plugin_manifest: "plugins/tiangong-plugin-analyze-attachment/plugin.json",
-    protocol_manifest: Some("plugins/tiangong-plugin-analyze-attachment/protocol/Cargo.toml"),
-};
-
 const SCREENSHOT_INPUT: PluginConfig = PluginConfig {
     id: "screenshot-input",
     name: "Screenshot Input",
@@ -420,7 +408,6 @@ fn plugin_ui_assets(config: &PluginConfig) -> &'static [&'static str] {
         "skill" => &["assets/tool-get-skill-detail.svg"],
         // plugin.json tool_icons 引用的工具图标（mcp__ 动态工具默认）。
         "mcp" => &["assets/tool-mcp-default.svg"],
-        "analyze-attachment" => &["assets/tool-analyze-attachment.svg"],
         "bot" => &[
             "assets/tool-list-push-targets.svg",
             "assets/tool-send-text-message.svg",
@@ -498,7 +485,6 @@ fn plugin_config(id: &str) -> io::Result<&'static PluginConfig> {
         "prompt" => Ok(&PROMPT),
         "volcengine" => Ok(&VOLCENGINE),
         "generate-image-openai" => Ok(&GENERATE_IMAGE_OPENAI),
-        "analyze-attachment" => Ok(&ANALYZE_ATTACHMENT),
         "fs" => Ok(&FS),
         "command" => Ok(&COMMAND),
         "computer-use" => Ok(&COMPUTER_USE),

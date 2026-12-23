@@ -79,16 +79,44 @@ pub fn load_or_default() -> ImageGenConfig {
     }
 }
 
-pub fn load() -> Result<ImageGenConfig> {
+/// 旧来源仅在读盘时识别。保留独立账号的模型偏好、手动设置和额外提示，
+/// 丢弃失效的宿主端点；source=null 表示必须重新选择，重启也不会自动切换。
+fn read_saved() -> Result<ImageGenConfig> {
     let path = config_path()?;
-    if !path.exists() {
+    let content =
+        std::fs::read_to_string(&path).context("请先在 OpenAI 生图设置中登录或填写端点并保存")?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&content).context("生图配置格式无效")?;
+    let object = value.as_object_mut().context("生图配置必须是对象")?;
+    let retired = object.get("source").and_then(|v| v.as_str()) == Some("global");
+    if retired {
+        object.remove("source");
+    }
+    let old_key = object.remove("global_model_key").is_some();
+    let missing_source = !object.contains_key("source");
+    if missing_source || object["source"].is_null() {
+        object.remove("resolved");
+    }
+    let config: ImageGenConfig = serde_json::from_value(value).context("解析生图配置失败")?;
+    if missing_source || old_key {
+        save(&config)?;
+    }
+    Ok(config)
+}
+
+pub fn load_for_generation() -> Result<ImageGenConfig> {
+    let config = read_saved()?;
+    if config.source.is_none() {
+        anyhow::bail!("原模型来源已停用，请在生图插件内登录 ChatGPT 或填写手动端点并保存");
+    }
+    Ok(config)
+}
+
+pub fn load() -> Result<ImageGenConfig> {
+    if !config_path()?.try_exists()? {
         return Ok(ImageGenConfig::default());
     }
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("读取配置文件失败：{}", path.display()))?;
-    let config: ImageGenConfig = serde_json::from_str(&content)
-        .with_context(|| format!("解析配置文件失败：{}", path.display()))?;
-    Ok(config)
+    read_saved()
 }
 
 /// 保存配置到磁盘。
@@ -109,8 +137,7 @@ pub fn save_selection(
     resolved: ResolvedEndpoint,
 ) -> Result<ImageGenConfig> {
     let config = ImageGenConfig {
-        source: selection.source.clone(),
-        global_model_key: selection.global_model_key.clone(),
+        source: Some(selection.source.clone()),
         chatgpt_model: selection.chatgpt_model.clone(),
         manual_endpoint: selection.manual_endpoint.clone(),
         resolved,
@@ -118,11 +145,6 @@ pub fn save_selection(
     };
     save(&config)?;
     Ok(config)
-}
-
-/// 仅更新已缓存的端点（on_config_updated 触发时使用）。
-pub fn save_resolved(config: &ImageGenConfig) -> Result<()> {
-    save(config)
 }
 
 #[cfg(test)]

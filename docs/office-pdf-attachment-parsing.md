@@ -52,8 +52,8 @@
         │           ├─ Anthropic: document block（PDF 原生）✅
         │           └─ OpenAI Chat Completions：当前不支持原生文件 block，走 fallback
         │
-        └─ 路径B: chat 非 multimodal，有独立 multimodal 端点
-              └─ analyze_attachment 工具 → multimodal_client 解析
+        └─ 路径B: 当前模型不支持原生文件输入
+              └─ 保留文件路径，进入下方本地解析流程
         │
         ▼
 [fallback 引导] System Prompt 注入"文档附件解析规则"段

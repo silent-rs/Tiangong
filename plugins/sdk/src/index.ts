@@ -458,6 +458,7 @@ export interface HostModel {
   provider?: string;
   label?: string;
   model_id?: string;
+  uses_oauth?: boolean;
   is_default: boolean;
   capabilities: string[];
   context_window: number | null;
@@ -479,6 +480,7 @@ export interface ProviderRequest {
 }
 
 export type ProviderStreamEvent = 'MessageStart' | { TextDelta: string } | { ReasoningDelta: string }
+  | { OutputBlock: Record<string, unknown> }
   | { RedactedThinking: string } | { ReasoningSignatureDelta: string }
   | { ToolCallMetadata: { key: number; id: string; name: string } }
   | { ToolArgumentsDelta: { key: number; fragment: string } }

@@ -7,10 +7,8 @@ description = "插件 sidecar 通用运行库与宿主/插件共用约定（协�
 publish = false
 
 [dependencies]
-# 模型配置读取（model 模块）：只有需要调用用户模型的插件开启。
 tiangong-llm = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
-tiangong-config = { workspace = true, optional = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -18,7 +16,6 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "macros", "time", "io-util", "io-std", "net", "sync"] }
 libc = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 scru128 = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
 
@@ -35,8 +32,6 @@ objc2-quartz-core = { optional = true, version = "0.3", default-features = false
 
 [features]
 docking = ["dep:block2", "dep:dispatch2", "dep:core-foundation", "dep:core-graphics", "dep:tao", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-quartz-core"]
-# 读取用户模型配置（models.json）并解析模型端点。
-model = ["dep:tiangong-llm", "dep:tiangong-config"]
 # 仅调用宿主推理服务，不读取宿主配置。
 host-model = ["dep:tiangong-llm", "dep:futures-util"]
 

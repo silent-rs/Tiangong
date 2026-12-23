@@ -368,8 +368,7 @@ impl CoreManager {
     ///
     /// 宿主只把附件归档到存储目录并以路径引用（`AssetReference`）注入；
     /// 会话模型（`Session.model_ref`，未选择时为 Chat 默认模型）支持多模态时，
-    /// 这里把图片读出并转为 base64 原生图片，否则原样保留路径引用——是否调用
-    /// 图片分析工具由 Agent 自行决定。
+    /// 这里把图片读出并转为 base64 原生图片，否则原样保留路径引用。
     pub(crate) fn prepare_images_for_model(
         &self,
         session_id: &str,

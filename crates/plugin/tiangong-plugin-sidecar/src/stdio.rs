@@ -70,7 +70,7 @@ where
     // 通知写出任务：订阅全局广播，与响应共用 stdout 写锁。
     let writer = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     #[cfg(feature = "host-model")]
-    crate::host_model::init(writer.clone());
+    crate::host_call::init(writer.clone());
     {
         let writer = Arc::clone(&writer);
         let mut notifications = crate::server::notification_broadcast().subscribe();
@@ -142,7 +142,7 @@ where
                 result,
                 error,
             } if authenticated => {
-                crate::host_model::reply(&request_id, result, error);
+                crate::host_call::reply(&request_id, result, error);
             }
             IpcFrame::Request(request) => {
                 if !authenticated {

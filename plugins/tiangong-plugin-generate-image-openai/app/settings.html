@@ -297,9 +297,9 @@
     <div class="header">
       <div class="header-main">
         <h2>OpenAI 生图</h2>
-        <p class="desc">通过 OpenAI Responses API 的 image_generation 工具生成图片。可选择全局 API Key 模型、使用生图插件独立仿 Codex 登录的 ChatGPT 账号，或手动输入端点。</p>
+        <p class="desc">在插件内登录 ChatGPT 账号，或手动填写 API 端点。选择后请保存设置。</p>
       </div>
-      <button id="reload-btn" class="btn btn-sm" type="button" aria-label="刷新配置与模型列表">
+      <button id="reload-btn" class="btn btn-sm" type="button" aria-label="刷新插件配置与账号状态">
         <svg id="reload-icon" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
           <path d="M21 3v5h-5" />
@@ -314,11 +314,7 @@
       <h3 class="card-title">模型来源</h3>
       <div class="radio-group" role="radiogroup" aria-label="模型来源">
         <label class="radio">
-          <input type="radio" name="source" value="global" id="source-global" checked />
-          <span>选择模型配置</span>
-        </label>
-        <label class="radio">
-          <input type="radio" name="source" value="chatgpt" id="source-chatgpt" />
+          <input type="radio" name="source" value="chatgpt" id="source-chatgpt" checked />
           <span>ChatGPT 账号（仿 Codex）</span>
         </label>
         <label class="radio">
@@ -327,19 +323,10 @@
         </label>
       </div>
 
-      <!-- 选择模型配置 -->
-      <div id="global-section" class="sub-section">
-        <label class="field">
-          <span class="label">模型</span>
-          <select id="global-model" class="input">
-            <option value="">加载中...</option>
-          </select>
-          <span class="hint" id="global-hint"></span>
-        </label>
-      </div>
+      <p class="hint" id="setup-hint" role="status" hidden>原来的模型来源已停用。请在插件内登录 ChatGPT 或填写手动端点，保存后再生图。</p>
 
       <!-- ChatGPT 账号（插件独立仿 Codex 登录） -->
-      <div id="chatgpt-section" class="sub-section" hidden>
+      <div id="chatgpt-section" class="sub-section">
         <div class="auth-box" id="chatgpt-auth-box">
           <p class="hint" id="chatgpt-status"></p>
           <div id="codex-logged-in-panel" class="auth-row" hidden>
@@ -388,7 +375,7 @@
             <button id="codex-fetch-models-btn" class="btn btn-sm" type="button" disabled>拉取模型</button>
           </div>
           <datalist id="chatgpt-model-list"></datalist>
-          <span class="hint">生图插件独立维护仿 Codex 登录态，凭据单独存于插件数据目录（与天工对话的 ChatGPT 官方 OAuth 互不干扰），支持自动续期，无需 API Key。</span>
+          <span class="hint">本插件独立登录，不使用天工的登录状态。支持自动续期，无需 API Key。</span>
         </label>
       </div>
 
@@ -452,7 +439,7 @@
       <h3 class="card-title">生成选项</h3>
       <label class="field">
         <span class="label">附加指令（可选）</span>
-        <textarea id="extra-prompt" class="input textarea" rows="3" placeholder="作为 Responses API 的 instructions 注入，留空则不附加"></textarea>
+        <textarea id="extra-prompt" class="input textarea" rows="3" placeholder="附加给所选模型的说明，留空则不附加"></textarea>
       </label>
     </section>
 
@@ -488,7 +475,6 @@
   let hasSavedManualApiKey = false;
   let statusTimer = null;
   let authPollTimer = null;
-  let cachedGlobalModels = [];
   let codexStatus = { logged_in: false, login_pending: false };
   let codexUsage = null;
   let codexUsageError = null;
@@ -498,14 +484,11 @@
 
   const reloadBtn = document.getElementById("reload-btn");
   const reloadIcon = document.getElementById("reload-icon");
-  const sourceGlobal = document.getElementById("source-global");
+  const setupHint = document.getElementById("setup-hint");
   const sourceChatgpt = document.getElementById("source-chatgpt");
   const sourceManual = document.getElementById("source-manual");
-  const globalSection = document.getElementById("global-section");
   const chatgptSection = document.getElementById("chatgpt-section");
   const manualSection = document.getElementById("manual-section");
-  const globalModel = document.getElementById("global-model");
-  const globalHint = document.getElementById("global-hint");
   const chatgptStatus = document.getElementById("chatgpt-status");
   const codexLoggedInPanel = document.getElementById("codex-logged-in-panel");
   const codexEmail = document.getElementById("codex-email");
@@ -582,14 +565,11 @@
   // ── 表单交互 ──
 
   function currentSource() {
-    if (sourceManual.checked) return "manual";
-    if (sourceChatgpt.checked) return "chatgpt";
-    return "global";
+    return sourceManual.checked ? "manual" : "chatgpt";
   }
 
   function toggleSource({ triggerUsage = true } = {}) {
     const source = currentSource();
-    globalSection.hidden = source !== "global";
     chatgptSection.hidden = source !== "chatgpt";
     manualSection.hidden = source !== "manual";
     if (
@@ -801,21 +781,6 @@
       window.clearTimeout(authPollTimer);
       authPollTimer = null;
     }
-  }
-
-  function renderGlobalHint() {
-    const selectedKey = globalModel.value;
-    const selected = cachedGlobalModels.find((m) => m.key === selectedKey);
-    if (selected && selected.unsupported_reason) {
-      globalHint.textContent = selected.unsupported_reason;
-      globalHint.className = "hint error";
-      return;
-    }
-    globalHint.className = "hint";
-    globalHint.textContent =
-      cachedGlobalModels.length > 0
-        ? `共 ${cachedGlobalModels.length} 个 chat 模型可选`
-        : "请先在设置中配置 chat 模型，或改用手动输入";
   }
 
   function updateChatgptModelOptions(models) {
@@ -1097,7 +1062,7 @@
     }
   }
 
-  // ── 加载（sidecar.get_config 返回 {config, models, chatgpt}，不含明文密钥）──
+  // ── 加载（sidecar.get_config 返回 {config, chatgpt}，不含明文密钥）──
 
   async function loadConfig() {
     if (disposed) return false;
@@ -1110,43 +1075,6 @@
       if (disposed || gen !== loadGeneration) return false;
       const data = res && typeof res === "object" ? res : {};
       const config = data.config && typeof data.config === "object" ? data.config : {};
-      const models = Array.isArray(data.models) ? data.models : [];
-
-      // 填充模型下拉
-      cachedGlobalModels = models;
-      globalModel.innerHTML = "";
-      if (models.length === 0) {
-        const emptyOpt = document.createElement("option");
-        emptyOpt.value = "";
-        emptyOpt.textContent = "（暂无已配置的 chat 模型）";
-        globalModel.appendChild(emptyOpt);
-      } else {
-        const placeholder = document.createElement("option");
-        placeholder.value = "";
-        placeholder.textContent = "跟随默认 chat 模型";
-        globalModel.appendChild(placeholder);
-        models.forEach((m) => {
-          const opt = document.createElement("option");
-          opt.value = m.key;
-          const status = m.unsupported_reason
-            ? "不支持生图"
-            : m.configured
-              ? "✓"
-              : "未配置";
-          opt.textContent = `${m.key} — ${m.model} (${status})`;
-          globalModel.appendChild(opt);
-        });
-      }
-
-      const savedGlobalKey =
-        typeof config.global_model_key === "string" ? config.global_model_key : "";
-      if (savedGlobalKey && !models.some((m) => m.key === savedGlobalKey)) {
-        const missingOpt = document.createElement("option");
-        missingOpt.value = savedGlobalKey;
-        missingOpt.textContent = `${savedGlobalKey}（已不在当前模型配置中）`;
-        globalModel.appendChild(missingOpt);
-      }
-
       // ChatGPT 账号状态（插件独立仿 Codex）与可选模型
       const chatgpt = data.chatgpt && typeof data.chatgpt === "object" ? data.chatgpt : {};
       updateChatgptModelOptions(chatgpt.models);
@@ -1154,14 +1082,13 @@
 
       // 回显脱敏配置（不回填明文密钥）
       sourceManual.checked = config.source === "manual";
-      sourceChatgpt.checked = config.source === "chatgpt";
-      sourceGlobal.checked = !sourceManual.checked && !sourceChatgpt.checked;
+      sourceChatgpt.checked = !sourceManual.checked;
+      setupHint.hidden = config.source === "manual" || config.source === "chatgpt";
       toggleSource({ triggerUsage: false });
       if (currentSource() === "chatgpt" && codexStatus.logged_in && !codexStatus.login_pending) {
         void loadCodexUsage({ force: true });
       }
 
-      globalModel.value = savedGlobalKey;
       chatgptModel.value = typeof config.chatgpt_model === "string" ? config.chatgpt_model : "";
 
       const manual =
@@ -1180,7 +1107,6 @@
 
       extraPrompt.value = typeof config.extra_prompt === "string" ? config.extra_prompt : "";
 
-      renderGlobalHint();
 
       loaded = true;
       setStatus("", "");
@@ -1188,13 +1114,6 @@
     } catch (error) {
       if (disposed || gen !== loadGeneration) return false;
       const errMsg = errorMessage(error);
-      if (!loaded) {
-        globalModel.innerHTML = "";
-        const errOpt = document.createElement("option");
-        errOpt.value = "";
-        errOpt.textContent = "加载失败";
-        globalModel.appendChild(errOpt);
-      }
       setStatus(`加载失败：${errMsg}`, "error");
       notifyHost("error", "加载生图配置失败", errMsg);
       return false;
@@ -1217,10 +1136,9 @@
     return null;
   }
 
-  function formatSaveSummary(source, globalKey, chatgptModelId, manualModelId) {
+  function formatSaveSummary(source, chatgptModelId, manualModelId) {
     if (source === "manual") return `手动端点 · ${manualModelId}`;
-    if (source === "chatgpt") return `ChatGPT 账号 · ${chatgptModelId || "gpt-5.5"}`;
-    return globalKey ? `模型配置 · ${globalKey}` : "模型配置 · 跟随默认 chat 模型";
+    return `ChatGPT 账号 · ${chatgptModelId || "gpt-5.5"}`;
   }
 
   async function saveConfig() {
@@ -1231,7 +1149,6 @@
     const manualModelId = manualModel.value.trim();
     const typedApiKey = manualApiKey.value.trim();
     const chatgptModelId = chatgptModel.value.trim();
-    const globalKey = globalModel.value || "";
 
     const validationError = validateBeforeSave(source, manualBase, manualModelId, typedApiKey);
     if (validationError) {
@@ -1247,7 +1164,6 @@
     try {
       const payload = {
         source,
-        global_model_key: globalKey || null,
         chatgpt_model: chatgptModelId || null,
         manual_endpoint: {
           protocol: manualProtocol.value,
@@ -1267,7 +1183,8 @@
         setApiKeyVisible(false);
         updateManualApiKeyUi();
       }
-      const summary = formatSaveSummary(source, globalKey, chatgptModelId, manualModelId);
+      setupHint.hidden = true;
+      const summary = formatSaveSummary(source, chatgptModelId, manualModelId);
       setStatus("已保存", "success", { autoClear: true });
       notifyHost("success", "生图配置已保存", summary);
     } catch (error) {
@@ -1283,10 +1200,8 @@
 
   // ── 事件绑定与卸载清理 ──
 
-  sourceGlobal.addEventListener("change", () => toggleSource(), { signal });
   sourceChatgpt.addEventListener("change", () => toggleSource(), { signal });
   sourceManual.addEventListener("change", () => toggleSource(), { signal });
-  globalModel.addEventListener("change", renderGlobalHint, { signal });
   codexBrowserLoginBtn.addEventListener("click", () => void startCodexLogin("browser"), { signal });
   codexDeviceLoginBtn.addEventListener("click", () => void startCodexLogin("device"), { signal });
   codexOpenBtn.addEventListener(

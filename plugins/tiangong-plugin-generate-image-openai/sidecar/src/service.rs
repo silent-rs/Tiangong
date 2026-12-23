@@ -1,24 +1,21 @@
 //! Generate-Image-OpenAI sidecar 业务服务。
 //!
 //! 通过 OpenAI Responses API 的 image_generation 工具（或 Chat Completions 兼容生图）
-//! 生成图片，解析响应并归档落盘。支持三种模型来源：全局模型配置（models.json，仅限 API Key）、
-//! 插件独立仿 Codex 登录的 ChatGPT 账号，或手动输入端点。
+//! 使用插件独立登录的 ChatGPT 账号或手动端点，解析响应并归档落盘。
 
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use serde_json::{Value, json};
-use tiangong_llm::{ModelCapability, ModelsConfig, ProviderProtocol};
 use tiangong_plugin_generate_image_openai_protocol::{
     Ack, CODEX_AUTH_CANCEL_OPERATION, CODEX_AUTH_LOGOUT_OPERATION, CODEX_AUTH_REFRESH_OPERATION,
     CODEX_AUTH_START_OPERATION, CODEX_AUTH_STATUS_OPERATION, CODEX_AUTH_USAGE_OPERATION,
     CODEX_MODELS_OPERATION, ChatgptAccountInfo, CodexAuthStartRequest, ConfigBootstrap,
     ConfigSelection, Empty, GENERATE_OPERATION, GET_CONFIG_OPERATION, GenerateRequest,
     GenerateResponse, GeneratedImage, IMAGE_PROTOCOL_VERSION, ImageApiProtocol, ImageGenConfig,
-    ImageGenConfigView, MENTION_CANDIDATES_OPERATION, ModelInfo, ModelSource, PLUGIN_ID,
-    PLUGIN_VERSION, RECONFIGURE_OPERATION, ResolvedEndpoint, SET_CONFIG_OPERATION,
-    TOOL_GENERATE_IMAGE,
+    ImageGenConfigView, MENTION_CANDIDATES_OPERATION, ModelSource, PLUGIN_ID, PLUGIN_VERSION,
+    RECONFIGURE_OPERATION, ResolvedEndpoint, SET_CONFIG_OPERATION, TOOL_GENERATE_IMAGE,
 };
 use tiangong_plugin_sidecar::protocol::{
     ErrorCode, HANDSHAKE_OPERATION, HandshakeResponse, PROTOCOL_VERSION, Request, Response,
@@ -32,9 +29,6 @@ use crate::transport;
 
 /// ChatGPT 账号生图的默认模型。
 const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.5";
-/// 全局 ChatGPT 官方 OAuth（SIWC）模型不支持生图的说明文案。
-const SIWC_UNSUPPORTED_REASON: &str = "ChatGPT 官方 OAuth（SIWC）当前不支持内置生图工具，请改用「ChatGPT 账号（仿 Codex）」或 API Key 模型";
-
 pub struct ImageService;
 
 #[async_trait::async_trait]
@@ -151,18 +145,14 @@ async fn dispatch_operation(operation: &str, payload: Value) -> Result<Value> {
                 serde_json::from_value(payload).context("解析配置选择失败")?;
             let existing = config::load_or_default();
             let selection = merge_preserved_manual_secret(selection, &existing);
-            // 保存时立即解析端点并缓存，运行时不再依赖 models.json。
             let resolved = resolve_selection_endpoint(&selection)?;
             config::save_selection(&selection, resolved)?;
             serde_json::to_value(Ack::default()).context("序列化配置保存响应失败")
         }
 
         RECONFIGURE_OPERATION => {
-            // on_config_updated 触发：重新读盘并尝试刷新已缓存的端点。
-            let existing = config::load_or_default();
-            if let Some(updated) = try_refresh_resolved(&existing)? {
-                config::save_resolved(&updated)?;
-            }
+            // 保留既有重载操作，不调用宿主服务。
+            config::load()?;
             serde_json::to_value(Ack::default()).context("序列化 reconfigure 响应失败")
         }
 
@@ -227,37 +217,28 @@ async fn generate_image_tool(payload: Value) -> Result<Value> {
     }))
 }
 
-/// 生成/编辑图片：读配置 → 解析端点 → 调 Responses API → 提取图片 → 归档落盘。
-///
-/// `req.images` 非空时为编辑模式，空时为生成模式。
+/// 生成或编辑后，由插件解析图片并归档。
 async fn generate(req: GenerateRequest) -> Result<GenerateResponse> {
     if req.prompt.trim().is_empty() {
         anyhow::bail!("prompt 不能为空");
     }
 
-    let config = config::load_or_default();
+    // 配置损坏时不得回退到默认模型并发起收费请求。
+    let config = config::load_for_generation()?;
     let resolved = resolve_endpoint(&config)?;
-    let payload = match resolved.protocol {
-        ImageApiProtocol::ChatCompletions => {
-            build_chat_request(&req.prompt, &resolved.model, &config, &req.images)?
-        }
-        ImageApiProtocol::Responses => {
-            build_responses_request(&req.prompt, &resolved.model, &config, &req.images)?
-        }
-        ImageApiProtocol::Codex => {
-            build_codex_request(&req.prompt, &resolved.model, &config, &req.images)?
-        }
+    let build = match resolved.protocol {
+        ImageApiProtocol::ChatCompletions => build_chat_request,
+        ImageApiProtocol::Responses => build_responses_request,
+        ImageApiProtocol::Codex => build_codex_request,
     };
-
-    tracing::debug!(model = %resolved.model, protocol = ?resolved.protocol, "生图请求");
+    let payload = build(&req.prompt, &resolved.model, &config, &req.images)?;
     let response = send_request(&resolved, payload).await?;
     let raw_images = extract::extract_images(&response)?;
     let model = response
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or(&resolved.model)
-        .to_string();
-
+        .to_owned();
     let mut images = Vec::new();
     for raw in &raw_images {
         let reference = archive_generated_image(raw)?;
@@ -317,60 +298,61 @@ fn archive_generated_image_in(
     }
 }
 
-/// 运行时解析模型端点：只读 config.json 里缓存的 resolved，不再依赖 models.json。
-///
-/// resolved 在保存配置时（SET_CONFIG_OPERATION）或 on_config_updated 触发时已写入。
-/// Codex 协议不缓存令牌：发请求时从插件自有数据目录的独立仿 Codex 凭据取用并自动续期。
+/// 仅解析手动端点支持的环境变量占位符，不加载宿主配置。
+fn manual_api_key(raw: &str) -> String {
+    match raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        Some(name) => std::env::var(name).unwrap_or_default(),
+        None => raw.to_owned(),
+    }
+}
+
 fn resolve_endpoint(config: &ImageGenConfig) -> Result<ResolvedEndpoint> {
-    if config.source == ModelSource::Chatgpt {
-        let model = config
-            .chatgpt_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .or_else(|| {
-                let m = config.resolved.model.trim();
-                (!m.is_empty()).then_some(m)
-            })
-            .unwrap_or(DEFAULT_CHATGPT_MODEL);
-        let base_url = if config.resolved.protocol == ImageApiProtocol::Codex
-            && !config.resolved.base_url.trim().is_empty()
-        {
-            config.resolved.base_url.clone()
-        } else {
-            codex_auth::CODEX_BASE_URL.to_string()
-        };
-        return Ok(ResolvedEndpoint {
-            base_url,
-            api_key: String::new(),
-            model: model.to_string(),
-            protocol: ImageApiProtocol::Codex,
-        });
-    }
-    let resolved = &config.resolved;
-    if resolved.base_url.trim().is_empty() {
-        anyhow::bail!("未配置有效端点，请在设置页选择模型或手动输入端点后保存");
-    }
-    if resolved.model.trim().is_empty() {
-        anyhow::bail!("已缓存端点缺少 model");
-    }
-    if resolved.protocol == ImageApiProtocol::Codex {
-        if config.source == ModelSource::Global {
-            anyhow::bail!(
-                "当前全局模型指向已迁移的 ChatGPT OAuth（SIWC）通道，暂不支持内置生图工具；请在「插件 → OpenAI 生图」设置页切换为「ChatGPT 账号（仿 Codex）」或 API Key 模型并保存"
-            );
+    match config.source {
+        None => anyhow::bail!("原模型来源已停用，请在插件内登录 ChatGPT 或填写手动端点并保存"),
+        Some(ModelSource::Chatgpt) => {
+            let model = config
+                .chatgpt_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (config.resolved.protocol == ImageApiProtocol::Codex)
+                        .then_some(config.resolved.model.trim())
+                        .filter(|s| !s.is_empty())
+                });
+            Ok(codex_endpoint(model))
         }
-        return Ok(resolved.clone());
+        Some(ModelSource::Manual) => {
+            let resolved = &config.resolved;
+            if resolved.protocol == ImageApiProtocol::Codex {
+                anyhow::bail!("手动端点不使用 ChatGPT 登录凭据");
+            }
+            let api_key = manual_api_key(&resolved.api_key);
+            if resolved.base_url.trim().is_empty()
+                || resolved.model.trim().is_empty()
+                || api_key.trim().is_empty()
+            {
+                anyhow::bail!("手动端点配置不完整，请在插件设置中填写并保存");
+            }
+            Ok(ResolvedEndpoint {
+                api_key,
+                ..resolved.clone()
+            })
+        }
     }
-    // api_key 支持 ${ENV_VAR}，在保存配置时已解析；这里兜底再解析一次（兼容旧配置）。
-    let api_key = ModelsConfig::resolve_api_key(&resolved.api_key);
-    if api_key.trim().is_empty() {
-        anyhow::bail!("已缓存端点缺少 api_key");
+}
+
+fn codex_endpoint(model: Option<&str>) -> ResolvedEndpoint {
+    ResolvedEndpoint {
+        base_url: codex_auth::CODEX_BASE_URL.to_string(),
+        api_key: String::new(),
+        model: model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_CHATGPT_MODEL)
+            .to_string(),
+        protocol: ImageApiProtocol::Codex,
     }
-    Ok(ResolvedEndpoint {
-        api_key,
-        ..resolved.clone()
-    })
 }
 
 /// 按协议发送请求；Codex 协议使用插件自有仿 Codex 登录凭据，遇 401 自动续期并重试一次。
@@ -406,59 +388,9 @@ async fn send_request(resolved: &ResolvedEndpoint, payload: Value) -> Result<Val
     transport::send(&target, payload).await
 }
 
-/// 全局模型所属供应商协议 → 生图协议（ChatGPT 官方 OAuth/SIWC 在调用侧提前拦截）。
-fn image_protocol_for(protocol: ProviderProtocol) -> ImageApiProtocol {
-    match protocol {
-        ProviderProtocol::OpenAiChatCompletions => ImageApiProtocol::ChatCompletions,
-        // Responses 为 image_generation 工具的原生协议；其余 API Key 协议按 Responses 调用。
-        _ => ImageApiProtocol::Responses,
-    }
-}
-
-/// 保存配置时解析选择对应的端点，写入 config.resolved 缓存。
-///
-/// - global：从 models.json 按 key（或 chat 能力回退）解析完整端点；
-///   若命中 ChatGPT 官方 OAuth（SIWC）协议，明确提示不支持并引导改用插件独立仿 Codex 登录。
-/// - chatgpt：使用生图插件独立的仿 Codex 登录态（`chatgpt.com/backend-api/codex`）。
-/// - manual：直接用手动输入的 base_url/api_key/model（api_key 解析 ${ENV_VAR}）。
-///
-/// 解析失败时返回错误（不保存），让 UI 提示用户。
 fn resolve_selection_endpoint(selection: &ConfigSelection) -> Result<ResolvedEndpoint> {
     match selection.source {
-        ModelSource::Global => {
-            let resolved = if let Some(key) = selection.global_model_key.as_deref() {
-                tiangong_plugin_sidecar::model::resolve_for_model_key(key)
-            } else {
-                tiangong_plugin_sidecar::model::resolve_for_capability(ModelCapability::Chat)
-            }?;
-            if resolved.protocol == ProviderProtocol::ChatGptOAuth {
-                anyhow::bail!(
-                    "全局模型「{}」使用 ChatGPT 官方 OAuth（SIWC），当前不支持内置生图工具；请切换至「ChatGPT 账号（仿 Codex）」独立登录，或改用 API Key 模型",
-                    resolved.model
-                );
-            }
-            let protocol = image_protocol_for(resolved.protocol);
-            Ok(ResolvedEndpoint {
-                base_url: resolved.base_url,
-                api_key: resolved.api_key,
-                model: resolved.model,
-                protocol,
-            })
-        }
-        ModelSource::Chatgpt => {
-            let model = selection
-                .chatgpt_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .unwrap_or(DEFAULT_CHATGPT_MODEL);
-            Ok(ResolvedEndpoint {
-                base_url: codex_auth::CODEX_BASE_URL.to_string(),
-                api_key: String::new(),
-                model: model.to_string(),
-                protocol: ImageApiProtocol::Codex,
-            })
-        }
+        ModelSource::Chatgpt => Ok(codex_endpoint(selection.chatgpt_model.as_deref())),
         ModelSource::Manual => {
             let endpoint = &selection.manual_endpoint;
             if endpoint.base_url.trim().is_empty() {
@@ -467,7 +399,7 @@ fn resolve_selection_endpoint(selection: &ConfigSelection) -> Result<ResolvedEnd
             if endpoint.model.trim().is_empty() {
                 anyhow::bail!("手动端点缺少 model id");
             }
-            let api_key = ModelsConfig::resolve_api_key(&endpoint.api_key);
+            let api_key = manual_api_key(&endpoint.api_key);
             if api_key.trim().is_empty() {
                 anyhow::bail!("手动端点缺少 api_key");
             }
@@ -480,32 +412,6 @@ fn resolve_selection_endpoint(selection: &ConfigSelection) -> Result<ResolvedEnd
                 model: endpoint.model.clone(),
                 protocol: endpoint.protocol,
             })
-        }
-    }
-}
-
-/// on_config_updated 触发时尝试刷新已缓存的端点。
-///
-/// 仅 global 来源重新解析（用户可能改了 models.json）；manual 来源保持不变。
-/// 解析失败时返回 None（保留旧配置，不阻断服务）。
-fn try_refresh_resolved(existing: &ImageGenConfig) -> Result<Option<ImageGenConfig>> {
-    if existing.source != ModelSource::Global {
-        return Ok(None);
-    }
-    let selection = ConfigSelection::from(existing);
-    match resolve_selection_endpoint(&selection) {
-        Ok(new_resolved) => {
-            if new_resolved == existing.resolved {
-                Ok(None)
-            } else {
-                let mut updated = existing.clone();
-                updated.resolved = new_resolved;
-                Ok(Some(updated))
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "刷新全局端点失败，保留旧配置");
-            Ok(None)
         }
     }
 }
@@ -662,40 +568,11 @@ fn merge_preserved_manual_secret(
     selection
 }
 
-/// 构造设置页 bootstrap：当前脱敏配置 + 全局可选模型列表 + 插件独立仿 Codex 登录态。
+/// 设置页只读取插件自己的配置与登录状态。
 async fn build_bootstrap() -> Result<ConfigBootstrap> {
     let config = config::load_or_default();
-    let models =
-        match tiangong_plugin_sidecar::model::list_models_for_capability(ModelCapability::Chat) {
-            Ok(models) => models,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "读取全局模型列表失败，降级为空列表（仍可使用 ChatGPT 账号或手动端点）"
-                );
-                Vec::new()
-            }
-        };
-    let models_cfg = tiangong_plugin_sidecar::model::load_models_config().ok();
-    let model_infos = models
-        .into_iter()
-        .map(|m| {
-            let is_siwc = models_cfg
-                .as_ref()
-                .and_then(|cfg| cfg.providers.get(&m.provider))
-                .is_some_and(|provider| provider.protocol == ProviderProtocol::ChatGptOAuth);
-            ModelInfo {
-                key: m.key,
-                provider: m.provider,
-                model: m.model,
-                configured: m.configured && !is_siwc,
-                unsupported_reason: is_siwc.then(|| SIWC_UNSUPPORTED_REASON.to_string()),
-            }
-        })
-        .collect();
     Ok(ConfigBootstrap {
         config: ImageGenConfigView::from(&config),
-        models: model_infos,
         chatgpt: chatgpt_account_info(&config).await,
     })
 }
@@ -762,18 +639,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn global_protocol_mapping() {
-        assert_eq!(
-            image_protocol_for(ProviderProtocol::OpenAiChatCompletions),
-            ImageApiProtocol::ChatCompletions
-        );
-        assert_eq!(
-            image_protocol_for(ProviderProtocol::OpenAi),
-            ImageApiProtocol::Responses
-        );
-    }
-
     /// @ 提及候选查询：返回入口 entry（hint 非空、mark 1-4 字符）与空
     /// candidates；载荷为完整 MentionQuery，任意查询词下响应一致。
     #[tokio::test]
@@ -799,11 +664,9 @@ mod tests {
         );
     }
 
-    /// 设置页全链路回归：get_config 返回 chat 模型列表（含 codex provider），
-    /// set_config 保存 global=codex key 成功且回显。隔离 env 驱动，不依赖真实
-    /// models.json / 数据目录。
+    /// 不提供宿主目录时仍支持独立登录和手动端点。旧全局缓存不得作为兜底。
     #[tokio::test]
-    async fn settings_config_roundtrip_lists_models_and_saves_selection() {
+    async fn settings_roundtrip_without_host_never_uses_legacy_global_credentials() {
         let _env_lock = crate::TEST_ENV_LOCK.lock().await;
         struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for EnvRestore {
@@ -820,21 +683,6 @@ mod tests {
             }
         }
         let tmp = tempfile::tempdir().expect("临时目录");
-        std::fs::write(
-            tmp.path().join("models.json"),
-            r#"{
-              "providers": {
-                "codex-main": { "base_url": "", "api_key": "", "protocol": "codex" },
-                "openai-main": { "base_url": "https://api.openai.com/v1", "api_key": "sk-test", "protocol": "openai" }
-              },
-              "models": {
-                "gpt-chatgpt": { "provider": "codex-main", "model": "gpt-5.6", "capabilities": ["chat"] },
-                "gpt-api": { "provider": "openai-main", "model": "gpt-5.4", "capabilities": ["chat"] }
-              },
-              "routing": {}
-            }"#,
-        )
-        .expect("写 models.json");
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("建数据目录");
         let saved: Vec<(&'static str, Option<std::ffi::OsString>)> = [
@@ -855,41 +703,38 @@ mod tests {
             std::env::remove_var("TIANGONG_PLUGIN_ID");
         }
         let _restore = EnvRestore(saved);
+        assert!(config::load_for_generation().is_err());
+        std::fs::write(data_dir.join("config.json"), "not JSON").unwrap();
+        assert!(config::load_for_generation().is_err());
 
-        // 1) get_config：全局 SIWC ChatGPT 模型被标注 unsupported_reason，API Key 模型可用；
-        //    chatgpt 账号状态独立取自插件自有仿 Codex 凭据（未登录）。
-        let bootstrap = dispatch_operation(GET_CONFIG_OPERATION, serde_json::json!({}))
+        let legacy = json!({
+            "source":"global", "global_model_key":"old", "extra_prompt":"保留提示",
+            "manual_endpoint":{"base_url":"https://example.invalid/v1","model":"manual-test","api_key":"manual-fixture"},
+            "resolved":{"base_url":"https://example.invalid","api_key":"legacy-fixture","model":"old"}
+        });
+        let path = data_dir.join("config.json");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let bootstrap = dispatch_operation(GET_CONFIG_OPERATION, json!({}))
             .await
-            .expect("get_config 应成功");
-        let models = bootstrap["models"].as_array().expect("models 数组");
-        assert_eq!(models.len(), 2, "应列出全部 chat 模型: {bootstrap}");
-        let by_key = |key: &str| {
-            models
-                .iter()
-                .find(|m| m["key"].as_str() == Some(key))
-                .unwrap_or_else(|| panic!("缺少模型 {key}: {bootstrap}"))
-        };
-        assert_eq!(by_key("gpt-chatgpt")["provider"], "codex-main");
-        assert_eq!(by_key("gpt-chatgpt")["configured"], false);
-        assert!(
-            by_key("gpt-chatgpt")["unsupported_reason"]
-                .as_str()
-                .is_some_and(|s| s.contains("SIWC")),
-            "全局 SIWC 模型应提示不支持生图: {bootstrap}"
-        );
-        assert_eq!(by_key("gpt-api")["configured"], true);
-        assert_eq!(bootstrap["chatgpt"]["logged_in"], false);
-
-        // 2) set_config：global 选择 SIWC 模型应明确拒绝，引导改用插件独立仿 Codex 或 API Key
-        let siwc_err = dispatch_operation(
-            SET_CONFIG_OPERATION,
-            serde_json::json!({"source": "global", "global_model_key": "gpt-chatgpt"}),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(siwc_err.contains("SIWC"), "{siwc_err}");
-
+            .unwrap();
+        assert!(bootstrap.get("models").is_none());
+        assert!(bootstrap["config"]["source"].is_null());
+        assert!(bootstrap["config"].get("global_model_key").is_none());
+        assert_eq!(bootstrap["config"]["extra_prompt"], "保留提示");
+        assert_eq!(bootstrap["config"]["manual_endpoint"]["has_api_key"], true);
+        assert!(!bootstrap.to_string().contains("fixture"));
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        assert!(!migrated.contains("legacy-fixture"));
+        assert!(!migrated.contains("global_model_key"));
+        assert!(config::load_for_generation().is_err());
+        for invalid in [json!({"source":"global"}), json!({})] {
+            assert!(
+                dispatch_operation(SET_CONFIG_OPERATION, invalid)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), migrated);
         // 3) set_config：chatgpt 模式走生图插件独立仿 Codex 通道并正常保存回显
         dispatch_operation(
             SET_CONFIG_OPERATION,
@@ -910,10 +755,7 @@ mod tests {
             bootstrap2["config"].get("resolved").is_none(),
             "bootstrap 不得泄露内部 resolved 缓存: {bootstrap2}"
         );
-        assert_eq!(
-            bootstrap2["config"]["manual_endpoint"]["has_api_key"],
-            false
-        );
+        assert_eq!(bootstrap2["config"]["manual_endpoint"]["has_api_key"], true);
 
         // 3.5) 独立仿 Codex 鉴权与用量查询操作可正常分发
         let auth_status = dispatch_operation(CODEX_AUTH_STATUS_OPERATION, serde_json::json!({}))
@@ -925,21 +767,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(usage_err.contains("尚未登录"), "{usage_err}");
-
-        // 4) global 选择含 API Key 的 openai 模型：resolved 不下发给 UI
-        dispatch_operation(
-            SET_CONFIG_OPERATION,
-            serde_json::json!({"source": "global", "global_model_key": "gpt-api"}),
-        )
-        .await
-        .expect("set_config(global=openai) 应成功");
-        let bootstrap3 = dispatch_operation(GET_CONFIG_OPERATION, serde_json::json!({}))
-            .await
-            .expect("get_config 三次应成功");
-        assert!(
-            !bootstrap3.to_string().contains("sk-test"),
-            "global 模式的 models.json 明文密钥不得泄露给 UI: {bootstrap3}"
-        );
 
         // 5) manual 模式保存密钥后：bootstrap 仅返回 has_api_key=true 不回传明文；
         //    后续留空 api_key 保存应保留原密钥，输入新密钥应覆盖。
@@ -1019,8 +846,7 @@ mod tests {
     #[test]
     fn config_view_redacts_secrets_and_preserves_manual_key_on_empty_submit() {
         let existing = ImageGenConfig {
-            source: ModelSource::Manual,
-            global_model_key: Some("gpt-api".to_string()),
+            source: Some(ModelSource::Manual),
             chatgpt_model: Some("gpt-5.5".to_string()),
             manual_endpoint: tiangong_plugin_generate_image_openai_protocol::ManualEndpoint {
                 base_url: "https://example.com/v1".to_string(),
@@ -1192,9 +1018,9 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_source_resolves_without_cached_resolved_and_legacy_global_codex_rejected() {
+    fn only_explicit_chatgpt_source_can_use_codex() {
         let chatgpt_cfg = ImageGenConfig {
-            source: ModelSource::Chatgpt,
+            source: Some(ModelSource::Chatgpt),
             chatgpt_model: Some("gpt-5.6".to_string()),
             ..Default::default()
         };
@@ -1203,21 +1029,14 @@ mod tests {
         assert_eq!(resolved.base_url, codex_auth::CODEX_BASE_URL);
         assert_eq!(resolved.model, "gpt-5.6");
 
-        let legacy_global_codex = ImageGenConfig {
-            source: ModelSource::Global,
-            global_model_key: Some("gpt-5.5".to_string()),
-            resolved: ResolvedEndpoint {
-                base_url: codex_auth::CODEX_BASE_URL.to_string(),
-                api_key: String::new(),
-                model: "gpt-5.5".to_string(),
-                protocol: ImageApiProtocol::Codex,
-            },
-            ..Default::default()
-        };
-        let err = resolve_endpoint(&legacy_global_codex)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("SIWC"), "{err}");
+        for source in [None, Some(ModelSource::Manual)] {
+            let invalid = ImageGenConfig {
+                source,
+                resolved: resolved.clone(),
+                ..Default::default()
+            };
+            assert!(resolve_endpoint(&invalid).is_err());
+        }
     }
 
     #[tokio::test]
@@ -1249,7 +1068,8 @@ mod tests {
             }
         }
         let bootstrap = result.expect("缺少 TIANGONG_STORAGE_ROOT 时设置页 bootstrap 仍应成功");
-        assert!(bootstrap["models"].as_array().is_some_and(Vec::is_empty));
+        assert!(bootstrap.get("models").is_none());
+        assert_eq!(bootstrap["config"]["source"], "chatgpt");
     }
 
     /// 真实 ChatGPT 生图：需设置 `TIANGONG_CODEX_IMAGE_E2E=1`，并以

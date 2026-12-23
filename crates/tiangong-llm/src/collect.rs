@@ -24,6 +24,8 @@ pub struct CollectedResponse {
     pub status: CompletionStatus,
     pub error: Option<LlmError>,
     pub invalid_tool_calls: Vec<InvalidCall>,
+    /// 由调用方解释的结构化输出，不混入文本或工具参数。
+    pub output_blocks: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +56,7 @@ pub struct ResponseAccumulator {
     pub error: Option<LlmError>,
     calls: BTreeMap<CallKey, PendingCall>,
     redacted: Vec<String>,
+    output_blocks: Vec<serde_json::Value>,
     ended: bool,
 }
 
@@ -61,6 +64,7 @@ impl ResponseAccumulator {
     pub fn push(&mut self, event: ProviderStreamEvent) {
         match event {
             ProviderStreamEvent::TextDelta(text) => self.text.push_str(&text),
+            ProviderStreamEvent::OutputBlock(block) => self.output_blocks.push(block),
             ProviderStreamEvent::ReasoningDelta(text) => self.reasoning.push_str(&text),
             ProviderStreamEvent::ReasoningSignatureDelta(signature) => {
                 self.signature.get_or_insert_default().push_str(&signature)
@@ -201,6 +205,7 @@ impl ResponseAccumulator {
             status,
             error: self.error,
             invalid_tool_calls: invalid,
+            output_blocks: self.output_blocks,
         }
     }
 }
