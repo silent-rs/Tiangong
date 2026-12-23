@@ -10788,32 +10788,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiangong-plugin-analyze-attachment-protocol"
-version = "0.2.3"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "tiangong-plugin-analyze-attachment-sidecar"
-version = "0.2.3"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "scru128",
- "serde",
- "serde_json",
- "tiangong-llm",
- "tiangong-plugin-analyze-attachment-protocol",
- "tiangong-plugin-sidecar",
- "tiangong-types",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "tiangong-plugin-bot-sidecar"
 version = "0.2.0"
 dependencies = [

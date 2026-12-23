@@ -94,9 +94,8 @@ jobs:
                 update_shared_changed=true
                 ;;
               crates/tiangong-llm/*)
-                # tiangong-llm 被多个插件 sidecar 直接或间接依赖（memory 经
-                # core/consolidator，generate-image-openai 与 analyze-attachment
-                # 直接依赖）。LLM crate 变更会波及插件闭包的编译与链接：#767
+                # memory 通过 core 和 consolidator 依赖 tiangong-llm。
+                # LLM crate 变更会波及插件闭包的编译与链接：#767
                 # 曾因该路径不在本矩阵触发范围内，BoringSSL/SQLCipher 符号冲突
                 # 在 CI 盲区破坏 memory sidecar 链接、直到发布才被发现。
                 llm_shared_changed=true
