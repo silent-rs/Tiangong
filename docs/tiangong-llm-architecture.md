@@ -14,11 +14,11 @@
 - `Options` 在 client 构建/派生时设置，包含思考、输出预算、tools/tool_choice、缓存键、timeout 和重试次数；配置不可变，派生 client 不改变原实例，共享底层连接资源。
 - Core 的 `TurnContext` 持有配置好的 client；构建时及下一次正式 ReAct 请求前同步运行中的工具/思考配置。请求前压缩先使用现有快照，仅覆盖 `max_output_tokens`。如果运行中切换 `ReasoningEffort`，压缩仍沿用旧档位以尽量复用服务端 KV 缓存，新档位在其后的正式 ReAct 请求中生效。压缩和标题均使用独立快照，不污染主请求。
 - `Session::context()` 保持原有消息选择语义：系统提示 + 摘要边界后的消息，排除持久化 System/Notice，保留其余顺序和数量。仅通过 Core 私有的单图片处理补齐历史图片/失败降级，不过滤前置消息、不插入兜底、不写回历史。
-- 不提供公开通用 `prepare_messages`/`prepare_context` 层。前置非 User 消息沿用 LLM 现有协议请求清理；无有效 User 的旧恢复策略只在 Core 主请求发起时追加，不属于 context()。附件分析构造 Image 时自行读入数据，不依赖 Core 准备接口。
+- 不提供公开通用 `prepare_messages`/`prepare_context` 层。前置非 User 消息沿用 LLM 现有协议请求清理；无有效 User 的旧恢复策略只在 Core 主请求发起时追加，不属于 context()。Core Manager 根据会话模型的多模态能力将图片附件转为原生 Image，或保留路径引用。
 - LLM stream 内部只做消息角色/内容的纯映射与 options 装配，直接生成 `ProviderRequest`。未准备的本地图片明确报错，不读文件。
 - 标题/摘要指令由 Core/业务模块构造为消息。简单任务不创建 Session；文本 helper 仅配置 client 并调用相同 stream/collector，不自行构造 provider 请求。
 - `Generation` 拥有输入和 client 快照，不跨网络借用 Core；输出由 Core 实现 TryFrom/From，仍由 Core 校验和执行工具。
-- 旧 `ModelRequest`/同步执行桥仅用于旧回归测试，不提供生产执行入口；生产 ReAct、压缩、附件分析和文本 helper 均不使用它们。消息转换与 SDK 规范化请求不再经过双请求模型。
+- 旧 `ModelRequest`/同步执行桥仅用于旧回归测试，不提供生产执行入口；生产 ReAct、压缩和文本 helper 均不使用它们。消息转换与 SDK 规范化请求不再经过双请求模型。
 - `ProviderRequest` 为 LLM/适配器内部规范化边界；Core 生产路径不构造该结构，不暴露第三方 SDK 类型。
 
 ## 当前协议

@@ -40,10 +40,10 @@ pub mod docking;
 pub mod endpoint;
 pub mod env;
 #[cfg(feature = "host-model")]
+mod host_call;
+#[cfg(feature = "host-model")]
 pub mod host_model;
 pub mod identity;
-#[cfg(feature = "model")]
-pub mod model;
 pub mod protocol;
 pub mod server;
 pub mod shutdown;
@@ -52,8 +52,6 @@ pub mod stdio;
 pub mod storage;
 
 pub use identity::{SidecarConfig, SidecarIdentity};
-#[cfg(feature = "model")]
-pub use model::{ModelInfo, mask_sensitive};
 pub use server::IpcBridge;
 pub use singleton::{SidecarService, SingletonError, SingletonGuard, start};
 

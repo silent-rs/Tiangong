@@ -121,7 +121,6 @@ desktop_action / desktop_wait`——**没有截屏，没有合成输入（CGEven
 对文本模型的 `image_url` 静默丢弃（provenance 文本是否随之受损取决于网关
 对混合内容消息的处理）。
 
-设计取向（维持，不做降级）：provenance 让 agent 知道图片到达及其本地路径；
-agent 需要看图时自行调用 `analyze_attachment`（走多模态路由）解读——
-前提是模型配置了 Multimodal 路由槽位。曾实现"端点能力快照三态降级"，
-因改动面过大（7 crate）且与 analyze-attachment 在册信号重复而回退。
+provenance 会提供图片来源及本地路径，但纯文本模型无法理解像素内容。
+需要查看图片时，请使用支持图片输入的会话模型；若上下文中只剩本地路径，
+可用 `fs` 的 `file_read`（`action=image`）重新注入图片。

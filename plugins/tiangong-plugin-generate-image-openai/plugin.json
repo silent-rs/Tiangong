@@ -10,7 +10,6 @@
     "request_timeout_ms": 120000
   },
   "permissions": [
-    "model-config.read",
     "sidecar.invoke",
     "tool.provide",
     "bridge.call"
@@ -26,7 +25,7 @@
   "tools": [
     {
       "name": "generate_image",
-      "description": "根据文字描述生成图片，或基于已有图片进行编辑（通过 OpenAI Responses API 的 image_generation 工具）。传入 images 参数时为编辑模式（修改/合成原图），不传时为生成模式。每次调用等待完成后返回图片路径。注意：同一轮次中不要重复调用相同参数的 generate_image，拿到图片结果后应直接继续后续任务（如编写 HTML、组合排版等）。",
+      "description": "根据文字描述生成图片，或基于已有图片进行编辑。请先在插件内登录 ChatGPT 账号或配置手动端点。传入 images 参数时为编辑模式（修改/合成原图），不传时为生成模式。每次调用等待完成后返回图片路径。注意：同一轮次中不要重复调用相同参数的 generate_image，拿到图片结果后应直接继续后续任务（如编写 HTML、组合排版等）。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -62,7 +61,7 @@
         "slot": "settings.plugin-page",
         "id": "generate-image-openai-settings",
         "title": "OpenAI 生图",
-        "description": "通过 Responses API 生成图片的配置",
+        "description": "使用插件独立登录的 ChatGPT 账号或手动 API 端点生图",
         "icon": "image",
         "entry": "app/settings.html",
         "context": [],
@@ -70,12 +69,6 @@
       }
     ]
   },
-  "model_requirements": [
-    {
-      "kind": "chat",
-      "required": false
-    }
-  ],
   "resources": [
     "assets"
   ],

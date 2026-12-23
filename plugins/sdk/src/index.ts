@@ -458,6 +458,7 @@ export interface HostModel {
   provider?: string;
   label?: string;
   model_id?: string;
+  uses_oauth?: boolean;
   is_default: boolean;
   capabilities: string[];
   context_window: number | null;

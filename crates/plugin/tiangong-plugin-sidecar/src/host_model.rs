@@ -1,82 +1,13 @@
 //! 通过 stdio 使用宿主模型。只传模型引用、规范化请求和事件，不读取配置或凭据。
-use crate::protocol::IpcFrame;
+use crate::host_call::{call, send};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use serde_json::json;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tiangong_llm::{
     LlmProvider, ModelEndpoint, ProviderStream, ProviderStreamEvent, error::LlmError,
     provider::ProviderCapabilities, request::ProviderRequest,
 };
-use tokio::sync::{mpsc, oneshot};
-
-type Replies = Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>;
-static PENDING: OnceLock<Replies> = OnceLock::new();
-static OUT: OnceLock<mpsc::Sender<IpcFrame>> = OnceLock::new();
-
-pub(crate) fn init(writer: Arc<tokio::sync::Mutex<tokio::io::Stdout>>) {
-    let (tx, mut rx) = mpsc::channel(32);
-    if OUT.set(tx).is_err() {
-        return;
-    }
-    // 所有写操作在服务 runtime 上完整执行。Core 取消时不能留下半帧 JSON。
-    tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if crate::stdio::write_frame(&writer, &frame).await.is_err() {
-                break;
-            }
-        }
-        if let Some(p) = PENDING.get() {
-            p.lock().unwrap().clear();
-        }
-    });
-}
-pub(crate) fn reply(id: &str, result: Option<Value>, error: Option<String>) {
-    if let Some(p) = PENDING.get()
-        && let Some(tx) = p.lock().unwrap().remove(id)
-    {
-        let _ = tx.send(match error {
-            Some(e) => Err(anyhow!(e)),
-            None => result.context("宿主响应为空"),
-        });
-    }
-}
-struct Pending(String);
-impl Drop for Pending {
-    fn drop(&mut self) {
-        if let Some(p) = PENDING.get() {
-            p.lock().unwrap().remove(&self.0);
-        }
-    }
-}
-fn send(id: String, method: &str, payload: Value) -> Result<()> {
-    OUT.get()
-        .context("模型服务需要支持反向调用的 stdio 宿主")?
-        .try_send(IpcFrame::HostCall {
-            request_id: id,
-            method: method.into(),
-            payload,
-        })
-        .map_err(|_| anyhow!("宿主模型队列不可用"))
-}
-async fn call(method: &str, payload: Value) -> Result<Value> {
-    let id = Pending(scru128::new().to_string());
-    let (tx, rx) = oneshot::channel();
-    PENDING
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .insert(id.0.clone(), tx);
-    send(id.0.clone(), method, payload)?;
-    tokio::time::timeout(Duration::from_secs(8), rx)
-        .await
-        .context("宿主模型服务未响应")?
-        .context("宿主连接关闭")?
-}
 #[derive(Clone, Debug, Deserialize)]
 pub struct HostModel {
     pub id: String,
@@ -89,6 +20,8 @@ pub struct HostModel {
     pub label: String,
     #[serde(default)]
     pub model_id: String,
+    #[serde(default)]
+    pub uses_oauth: bool,
     pub is_default: bool,
     pub capabilities: Vec<String>,
     pub context_window: Option<usize>,
@@ -148,6 +81,20 @@ impl HostModel {
                 .collect(),
         )
     }
+    /// 只替换为受信目录引用，沿用普通请求、身份复核、取消和流收集。
+    pub async fn complete(
+        &self,
+        mut request: ProviderRequest,
+    ) -> Result<tiangong_llm::CollectedResponse> {
+        request.model.clone_from(&self.id);
+        let stream = BoundHostProvider(self.selection()).stream(request).await?;
+        let response = tiangong_llm::collect::collect_response(stream).await;
+        if let Some(error) = &response.error {
+            return Err(anyhow!(error.to_string()));
+        }
+        Ok(response)
+    }
+
     pub fn bind(&self, session_id: &str) -> Result<tiangong_llm::ModelHandle> {
         tiangong_llm::ModelService::bind(&HostModelService, &self.selection(), session_id)
     }
@@ -186,6 +133,15 @@ pub async fn list() -> Result<Vec<HostModel>> {
     )?)
 }
 
+/// 宿主按 Chat → Lite → 注册名选取可用的多模态路由，调用时再次核对模型身份。
+pub async fn multimodal() -> Result<HostModel> {
+    let rows: Vec<HostModel> =
+        serde_json::from_value(call("model.list", json!({"capability":"multimodal"})).await?)?;
+    rows.into_iter()
+        .find(|m| m.id == "route:multimodal")
+        .context("当前宿主不支持多模态路由，请升级天工")
+}
+
 struct Job {
     id: String,
     done: bool,
@@ -212,6 +168,14 @@ struct Batch {
     error: Option<String>,
 }
 impl Job {
+    fn new() -> Self {
+        Self {
+            id: scru128::new().to_string(),
+            done: false,
+            error: None,
+            events: VecDeque::new(),
+        }
+    }
     async fn next(&mut self) -> Result<Option<ProviderStreamEvent>, LlmError> {
         loop {
             if let Some(event) = self.events.pop_front() {
@@ -266,16 +230,15 @@ impl HostModelProvider {
         request: ProviderRequest,
         expected: Option<&tiangong_llm::ModelKey>,
     ) -> Result<Job> {
-        let job = Job {
-            id: scru128::new().to_string(),
-            done: false,
-            error: None,
-            events: VecDeque::new(),
-        };
+        let job = Job::new();
         let mut payload = json!({"id": job.id, "request": request});
         if let Some(expected) = expected {
             payload["expected"] = json!(expected);
         }
+        ensure!(
+            payload.to_string().len() <= 4 * 1024 * 1024,
+            "宿主模型请求超过 4 MiB，请缩小附件"
+        );
         let accepted = call("model.invoke", payload).await?;
         ensure!(accepted["accepted"] == true, "宿主拒绝请求");
         Ok(job)

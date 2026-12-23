@@ -41,6 +41,29 @@ impl SidecarService for EchoService {
                     .expect("序列化握手响应失败"),
                 )
             }
+            "content_probe" => {
+                let model = tiangong_plugin_sidecar::host_model::multimodal()
+                    .await
+                    .unwrap();
+                let inference = serde_json::from_value(serde_json::json!({
+                    "model": "",
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"text": "sample"},
+                            {"image": {"mime_type": "image/png", "data": "AA=="}}
+                        ]
+                    }],
+                    "max_tokens": 512
+                }))
+                .unwrap();
+                let reply = model.complete(inference).await.unwrap();
+                let content = reply.response.assistant_message.content;
+                Response::success(
+                    &request.request_id,
+                    serde_json::json!({"model": model.model_id, "content": content}),
+                )
+            }
             "model_probe" => {
                 use tiangong_types::{Message, MessageRole};
                 let model = tiangong_plugin_sidecar::host_model::resolve(None)

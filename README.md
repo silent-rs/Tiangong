@@ -158,7 +158,9 @@ macOS 首次使用需授予天工「辅助功能」与「屏幕录制」权限�
 | 基础工具   | `fs` 文件、`command` 命令、`terminal` 终端、`fetch` 网络请求、`index` 工作区索引         |
 | 交互与界面 | `browser` 浏览器、`computer-use` 桌面操控、`interaction` 用户征询、`screenshot-input` 截图输入 |
 | Agent 能力 | `memory` 长期记忆、`subagent` 多智能体、`scheduler` 定时与触发、`skill` 技能、`mcp` MCP 接入、`prompt` 提示词 |
-| 开发与多媒体 | `coding` 开发工作流、`plugin-creator` 插件创作、`generate-image-openai` 生图、`analyze-attachment` 图片分析 |
+| 开发与多媒体 | `coding` 开发工作流、`plugin-creator` 插件创作、`generate-image-openai` 生图 |
+
+图片附件由支持多模态的会话模型直接读取，无需单独安装看图插件。只有本地路径时，可使用 `fs` 的 `file_read`（`action=image`）把图片加入对话。纯文本模型无法直接查看图片。
 
 插件源码位于根目录 [`plugins/`](plugins/)，编写自己的插件请参考 [插件开发指南](docs/plugin-development.md)。
 

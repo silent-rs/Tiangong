@@ -104,13 +104,13 @@ fn catalog(config: &ModelsConfig) -> Vec<Value> {
         }
         let is_default = !routed && default == Some(entry);
         routed |= is_default;
-        rows.push(item(format!("key:{key}"), key, entry, is_default));
+        rows.push(item(config, format!("key:{key}"), key, entry, is_default));
     }
     if !routed
         && let Some(entry) = default
         && usable(config, entry)
     {
-        rows.insert(0, item("default".into(), &entry.model, entry, true));
+        rows.insert(0, item(config, "default".into(), &entry.model, entry, true));
     }
     rows
 }
@@ -122,19 +122,52 @@ fn usable(config: &ModelsConfig, entry: &tiangong_llm::ModelEntry) -> bool {
                     || !ModelsConfig::resolve_api_key(&p.api_key).trim().is_empty())
         })
 }
-fn item(id: String, name: &str, entry: &tiangong_llm::ModelEntry, is_default: bool) -> Value {
+fn item(
+    config: &ModelsConfig,
+    id: String,
+    name: &str,
+    entry: &tiangong_llm::ModelEntry,
+    is_default: bool,
+) -> Value {
     json!({
         "id": id, "name": name, "provider": entry.provider, "label": entry.model, "model_id": entry.model,
         "is_default": is_default,
+        "uses_oauth": config.providers.get(&entry.provider).is_some_and(|p| p.protocol.uses_oauth()),
         "capabilities": entry.capabilities.iter().map(|c| c.key()).collect::<Vec<_>>(),
         "context_window": entry.context_window,
     })
 }
+// 与原附件插件一致，优先 Chat、Lite，再按稳定注册名。不能只过滤 Chat 目录：
+// 多模态模型可以只绑定 Lite，也可以只声明 Multimodal。
+fn vision(config: &ModelsConfig) -> Result<&tiangong_llm::ModelEntry> {
+    let eligible = |e: &&tiangong_llm::ModelEntry| {
+        e.capabilities.contains(&ModelCapability::Multimodal) && usable(config, e)
+    };
+    [RoutingSlot::Chat, RoutingSlot::Lite]
+        .iter()
+        .filter_map(|slot| config.routing.get(slot))
+        .find(eligible)
+        .or_else(|| {
+            config
+                .models
+                .iter()
+                .filter(|(_, e)| eligible(e))
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, e)| e)
+        })
+        .context("没有可用的多模态模型，请在模型设置中配置图片理解能力")
+}
 fn resolve(
-    config: ModelsConfig,
+    mut config: ModelsConfig,
     model: &str,
 ) -> Result<(tiangong_llm::ModelSelection, ModelEndpoint)> {
     let reference = match model {
+        "route:multimodal" => {
+            // 仅修改本次读取的临时配置，沿用 resolve_chat 的端点和凭据校验。
+            let entry = vision(&config)?.clone();
+            config.routing.insert(RoutingSlot::Chat, entry);
+            None
+        }
         "" | "default" => None,
         _ => Some(
             model
@@ -175,7 +208,22 @@ pub(crate) fn call(plugin: &str, source: &str, method: &str, payload: Value) -> 
     let who = identity(plugin, permission)?;
     let config = || tiangong_config::io::load_models_config_at(&who.root);
     match method {
-        "model.list" => Ok(Value::Array(catalog(&config()))),
+        "model.list" => {
+            let cfg = config();
+            match payload.get("capability").and_then(Value::as_str) {
+                Some("multimodal") => {
+                    let entry = vision(&cfg)?;
+                    Ok(json!([item(
+                        &cfg,
+                        "route:multimodal".into(),
+                        cfg.registered_name(entry).unwrap_or(&entry.model),
+                        entry,
+                        true
+                    )]))
+                }
+                _ => Ok(Value::Array(catalog(&cfg))),
+            }
+        }
         "model.invoke" => {
             job_id(&payload)?;
             ensure!(payload.to_string().len() <= MAX_BYTES, "模型请求过大");
@@ -429,6 +477,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vision_prioritizes_chat_then_lite_then_stable_name() {
+        let mut cfg = ModelsConfig::default();
+        cfg.upsert_provider(
+            "p",
+            "https://example.invalid",
+            "fixture",
+            ProviderProtocol::OpenAi,
+            2000,
+        );
+        cfg.upsert_model("text", "p", "text", vec![ModelCapability::Chat]);
+        cfg.set_route_by_name(RoutingSlot::Chat, "text").unwrap();
+        assert!(vision(&cfg).is_err());
+        for name in ["b", "c"] {
+            cfg.upsert_model(
+                name,
+                "p",
+                name,
+                vec![ModelCapability::Chat, ModelCapability::Multimodal],
+            );
+        }
+        cfg.upsert_model("a", "p", "a", vec![ModelCapability::Multimodal]);
+        assert_eq!(
+            resolve(cfg.clone(), "route:multimodal").unwrap().1.model,
+            "a"
+        );
+        cfg.set_route_by_name(RoutingSlot::Lite, "b").unwrap();
+        assert_eq!(vision(&cfg).unwrap().model, "b");
+        cfg.set_route_by_name(RoutingSlot::Chat, "c").unwrap();
+        assert_eq!(vision(&cfg).unwrap().model, "c");
+    }
+
     fn request(id: &str, model: &str) -> Value {
         json!({"id":id,"request":{"model":model,"session_id":"primary","messages":[{"role":"user","content":[{"text":"Hello"}]}],"max_tokens":512,"reasoning_effort":"high","tools":[{"name":"example","description":"demo","input_schema":{"type":"object"}}]}})
     }
@@ -553,6 +633,20 @@ mod tests {
         let body = calls[0].body_json::<Value>().unwrap();
         assert_eq!(body["model"], "upstream");
         assert_eq!(body["tools"][0]["function"]["name"], "example");
+        server.reset().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],
+            "private":"not forwarded"
+        }))).mount(&server).await;
+        call(&id, "a", "model.invoke", request("complete", "key:chat")).unwrap();
+        let result = drain(&id, "complete").await;
+        assert!(
+            result["events"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"TextDelta":"Hello"}))
+        );
+        assert!(!result.to_string().contains("not forwarded"));
         server.reset().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(503).set_body_string("mock-secret"))

@@ -488,3 +488,60 @@ fn host_model_stream_and_drop_cancel_over_real_stdio() {
         tiangong_plugin_runtime::test_support::can_terminate_child_processes(),
     );
 }
+
+#[test]
+fn multimodal_input_returns_text_over_real_stdio() {
+    use serde_json::{Value, json};
+    #[derive(Debug)]
+    struct Peer;
+    impl tiangong_plugin_runtime::sidecar::SidecarEvents for Peer {
+        fn host_call(
+            &self,
+            plugin: &str,
+            _: &str,
+            method: &str,
+            payload: Value,
+        ) -> anyhow::Result<Value> {
+            assert_eq!(plugin, "test-stdio");
+            Ok(match method {
+                "model.list" if payload["capability"] == "multimodal" => {
+                    json!([{"id":"route:multimodal","name":"vision","model_id":"vision","is_default":true,"capabilities":["multimodal"]}])
+                }
+                "model.invoke" => {
+                    assert_eq!(payload["request"]["model"], "route:multimodal");
+                    assert_eq!(
+                        payload["request"]["messages"][0]["content"][0]["text"],
+                        "sample"
+                    );
+                    assert_eq!(
+                        payload["request"]["messages"][0]["content"][1]["image"],
+                        json!({"mime_type": "image/png", "data": "AA=="})
+                    );
+                    assert!(payload.get("base_url").is_none());
+                    json!({"accepted":true})
+                }
+                "model.next" => {
+                    json!({"done":true,"events":["MessageStart",{"TextDelta":"caption"},{"MessageEnd":{"stop_reason":"end_turn"}}]})
+                }
+                _ => anyhow::bail!("unexpected method"),
+            })
+        }
+    }
+    let (endpoint, log, data) = temp_paths("multimodal");
+    let cfg = SidecarConfig::new(
+        "test-stdio",
+        "0.0.0",
+        echo_sidecar_binary(),
+        endpoint,
+        log,
+        data,
+        std::env::temp_dir(),
+    )
+    .with_sidecar_events(Arc::new(Peer))
+    .with_lifecycle(SidecarLifecycle::Resident);
+    let conn = StdioSidecarConnection::new(cfg);
+    let reply: Value = serde_json::from_str(&conn.invoke("content_probe", "{}").unwrap()).unwrap();
+    assert_eq!(reply["model"], "vision");
+    assert_eq!(reply["content"], json!([{"text":"caption"}]));
+    assert_eq!(conn.active_request_count(), 0);
+}

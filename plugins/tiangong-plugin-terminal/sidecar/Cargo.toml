@@ -20,7 +20,7 @@ vte = "0.14"
 scru128 = { workspace = true }
 tempfile = "3"
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 # 读取 PTY 的 tty 模式（ICANON）判定前台是否为交互程序；
 # 直接用 libc 而非 portable-pty 暴露的 nix Termios，避免与其内部
