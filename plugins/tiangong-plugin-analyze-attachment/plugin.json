@@ -48,7 +48,8 @@
     "request_timeout_ms": 120000
   },
   "permissions": [
-    "model-config.read",
+    "model.list",
+    "model.invoke",
     "sidecar.invoke",
     "tool.provide"
   ],

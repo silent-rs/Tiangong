@@ -1,8 +1,7 @@
 //! Generate-Image-OpenAI 插件私有业务协议。
 //!
 //! 通过 OpenAI Responses API 的 image_generation 工具（或 Chat Completions 兼容生图）生成图片。
-//! 支持三种模型来源：全局模型配置（models.json，仅限 API Key 模型）、插件独立仿 Codex 登录的
-//! ChatGPT 账号，或手动输入端点。
+//! 仅使用插件独立登录的 ChatGPT 账号或手动输入的 API 端点。
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -74,19 +73,16 @@ pub struct Ack {}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
-    /// 选择全局模型配置（models.json）。
-    #[default]
-    Global,
     /// 手动输入端点。
     Manual,
     /// ChatGPT 账号（插件独立仿 Codex 登录）：凭据存于生图插件数据目录，无需 API Key。
+    #[default]
     Chatgpt,
 }
 
 impl ModelSource {
     pub fn key(&self) -> &'static str {
         match self {
-            Self::Global => "global",
             Self::Manual => "manual",
             Self::Chatgpt => "chatgpt",
         }
@@ -153,9 +149,7 @@ impl From<&ManualEndpoint> for ManualEndpointView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageGenConfigView {
     #[serde(default)]
-    pub source: ModelSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global_model_key: Option<String>,
+    pub source: Option<ModelSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt_model: Option<String>,
     #[serde(default)]
@@ -168,7 +162,6 @@ impl From<&ImageGenConfig> for ImageGenConfigView {
     fn from(config: &ImageGenConfig) -> Self {
         Self {
             source: config.source.clone(),
-            global_model_key: config.global_model_key.clone(),
             chatgpt_model: config.chatgpt_model.clone(),
             manual_endpoint: ManualEndpointView::from(&config.manual_endpoint),
             extra_prompt: config.extra_prompt.clone(),
@@ -176,10 +169,7 @@ impl From<&ImageGenConfig> for ImageGenConfigView {
     }
 }
 
-/// 已解析的模型端点（保存配置时从 models.json 解析并缓存，运行时不再依赖 models.json）。
-///
-/// 与 memory 插件的做法一致：保存配置时一次性解析，避免运行时反复读 models.json。
-/// 含明文密钥，仅供 sidecar 内部使用，不返回给 UI。
+/// 仅手动端点和独立账号使用的本地配置，不能向 UI 传递明文凭据。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedEndpoint {
     pub base_url: String,
@@ -204,19 +194,16 @@ impl From<&ManualEndpoint> for ResolvedEndpoint {
 /// 插件持久化配置（存于 `~/.tiangong/data/generate-image-openai/config.json`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageGenConfig {
-    /// 模型来源。
+    /// 缺失或已停用的旧来源不得自动使用其他账号。
     #[serde(default)]
-    pub source: ModelSource,
-    /// 选择全局模型时对应的 models.json key。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global_model_key: Option<String>,
+    pub source: Option<ModelSource>,
     /// 选择 ChatGPT 账号时使用的模型 id。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt_model: Option<String>,
     /// 手动输入端点。
     #[serde(default)]
     pub manual_endpoint: ManualEndpoint,
-    /// 已解析并缓存的端点（保存配置时写入，运行时直接使用）。
+    /// 保存的插件端点。旧来源未重新配置时必须为空。
     #[serde(default)]
     pub resolved: ResolvedEndpoint,
     /// 附加系统提示（可选）。
@@ -227,8 +214,7 @@ pub struct ImageGenConfig {
 impl Default for ImageGenConfig {
     fn default() -> Self {
         Self {
-            source: ModelSource::Global,
-            global_model_key: None,
+            source: Some(ModelSource::Chatgpt),
             chatgpt_model: None,
             manual_endpoint: ManualEndpoint::default(),
             resolved: ResolvedEndpoint::default(),
@@ -237,31 +223,16 @@ impl Default for ImageGenConfig {
     }
 }
 
-/// UI 保存配置时发送（只含选择，不含 models.json 已有密钥）。
+/// UI 保存时必须明确指定插件登录或手动端点。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfigSelection {
-    #[serde(default)]
     pub source: ModelSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global_model_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt_model: Option<String>,
     #[serde(default)]
     pub manual_endpoint: ManualEndpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_prompt: Option<String>,
-}
-
-impl From<&ImageGenConfig> for ConfigSelection {
-    fn from(config: &ImageGenConfig) -> Self {
-        Self {
-            source: config.source.clone(),
-            global_model_key: config.global_model_key.clone(),
-            chatgpt_model: config.chatgpt_model.clone(),
-            manual_endpoint: config.manual_endpoint.clone(),
-            extra_prompt: config.extra_prompt.clone(),
-        }
-    }
 }
 
 /// 发起生图插件独立仿 Codex 登录的请求参数。
@@ -344,20 +315,6 @@ pub struct CodexUsage {
     pub credits_unlimited: bool,
 }
 
-/// 脱敏模型信息（设置页展示用，不含 API Key）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ModelInfo {
-    /// models.json 中的 key。
-    pub key: String,
-    pub provider: String,
-    pub model: String,
-    /// 是否已完成配置（provider 存在且凭据可用）。
-    pub configured: bool,
-    /// 若该全局模型不适用于生图（例如使用 ChatGPT 官方 OAuth/SIWC），说明原因。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsupported_reason: Option<String>,
-}
-
 /// ChatGPT 账号状态（设置页展示用，不含令牌；来源为生图插件独立的仿 Codex 登录态）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatgptAccountInfo {
@@ -378,13 +335,11 @@ pub struct ChatgptAccountInfo {
     pub models: Vec<String>,
 }
 
-/// 设置页加载时一次性返回当前脱敏配置 + 可选模型列表。
+/// 设置页加载时一次性返回当前脱敏配置和插件独立账号状态。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfigBootstrap {
     /// 当前已保存的脱敏配置（不含 `resolved` 端点与明文 API Key）。
     pub config: ImageGenConfigView,
-    /// 全局 chat 能力模型列表（脱敏）。
-    pub models: Vec<ModelInfo>,
     /// ChatGPT 账号状态。
     #[serde(default)]
     pub chatgpt: ChatgptAccountInfo,

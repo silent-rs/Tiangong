@@ -14,15 +14,70 @@ use super::mapping::{extract_reasoning_text, parse_usage};
 pub struct ResponsesStreamParser {
     calls: CallRegistry,
     has_text: bool,
+    delivered: std::collections::HashSet<u64>,
 }
 impl ResponsesStreamParser {
     pub fn parse_event(
         &mut self,
         payload: &Value,
     ) -> Vec<Result<ProviderStreamEvent, crate::error::LlmError>> {
-        parse_stream_event_with_state(payload, &mut self.calls, &mut self.has_text)
+        let mut events =
+            parse_stream_event_with_state(payload, &mut self.calls, &mut self.has_text);
+        // 同一项可能同时出现在 output_item.done 和 completed，只交付一次。
+        match payload["type"].as_str() {
+            Some("response.output_item.done") => {
+                let blocks = content_events(&payload["item"]);
+                if !blocks.is_empty()
+                    && payload["output_index"]
+                        .as_u64()
+                        .is_none_or(|index| self.delivered.insert(index))
+                {
+                    events.extend(blocks);
+                }
+            }
+            Some("response.completed") => {
+                let blocks = payload["response"]["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(index, _)| !self.delivered.contains(&(*index as u64)))
+                    .flat_map(|(_, item)| content_events(item));
+                events.splice(0..0, blocks);
+            }
+            _ => {}
+        }
+        events
     }
 }
+/// 仅保留最终助手内容，不把 reasoning、函数调用或整个厂商信封当作结果。
+pub(super) fn content_events(
+    item: &Value,
+) -> Vec<Result<ProviderStreamEvent, crate::error::LlmError>> {
+    match item["type"].as_str() {
+        Some("message") => item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| {
+                matches!(
+                    p["type"].as_str(),
+                    Some("output_image" | "output_audio" | "output_file" | "refusal")
+                )
+            })
+            .map(|p| Ok(ProviderStreamEvent::OutputBlock(p.clone())))
+            .collect(),
+        Some(t) if t.ends_with("_call") && t != "function_call" && item["result"].is_string() => {
+            let mut block = serde_json::json!({"type":t,"result":item["result"]});
+            if let Some(format) = item["output_format"].as_str() {
+                block["output_format"] = format.into();
+            }
+            vec![Ok(ProviderStreamEvent::OutputBlock(block))]
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 fn parse_stream_event(payload: &Value) -> Vec<Result<ProviderStreamEvent, crate::error::LlmError>> {
     ResponsesStreamParser::default().parse_event(payload)
@@ -318,6 +373,30 @@ mod tests {
     use super::*;
     use crate::stream::ProviderStreamEvent;
     use serde_json::json;
+
+    #[test]
+    fn structured_output_is_delivered_once_without_reasoning_or_envelope() {
+        let mut parser = ResponsesStreamParser::default();
+        let item = json!({"type":"message","content":[{"type":"output_file","data":"AA=="}]});
+        let mut collected = crate::collect::ResponseAccumulator::default();
+        for event in [
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"output":[item,{"type":"reasoning","text":"not content"},{"type":"artifact_call","result":"opaque","private":"not content"}]}}),
+        ] {
+            for output in parser.parse_event(&event) {
+                collected.push(output.unwrap());
+            }
+        }
+        let reply = collected.finish();
+        assert_eq!(
+            reply.output_blocks,
+            vec![
+                json!({"type":"output_file","data":"AA=="}),
+                json!({"type":"artifact_call","result":"opaque"})
+            ]
+        );
+        assert_eq!(reply.status, crate::CompletionStatus::Complete);
+    }
 
     fn reasoning_delta(text: &str) -> bool {
         matches!(text, "思考中")

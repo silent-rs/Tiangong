@@ -35,6 +35,7 @@ pub mod events;
 mod inventory;
 mod keepalive;
 mod loader;
+pub mod manager_service;
 pub mod model_service;
 pub(crate) mod reverify;
 pub mod tool_icons;
@@ -595,11 +596,15 @@ impl crate::sidecar::SidecarAccess for RegistrySidecarAccess {
 /// 走重取流程（阻塞 I/O，由传输层在读循环外另起线程调用）。
 #[derive(Debug)]
 pub(crate) struct RegistrySidecarEvents {
+    pub manager_generation: OnceLock<u64>,
     pub directory: PathBuf,
     pub version: String,
     pub permissions: Vec<String>,
 }
 impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
+    fn offers_manager_workspace(&self, plugin: &str) -> bool {
+        self.manager(plugin).is_some()
+    }
     fn host_call(
         &self,
         plugin: &str,
@@ -607,6 +612,15 @@ impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
         method: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        if method == crate::protocol::MANAGER_WORKSPACE {
+            let manager = self.manager(plugin).context("当前实例不能申请工作区审批")?;
+            return manager_service::request(
+                &manager,
+                plugin,
+                payload,
+                &tiangong_config::registry::config().workspace_dir,
+            );
+        }
         let permission = if method == "model.list" {
             "model.list"
         } else {

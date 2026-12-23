@@ -17,10 +17,20 @@ use tiangong_plugin_sidecar::{SidecarConfig, SidecarService, run};
 
 static HANDSHAKE_COUNT: AtomicU32 = AtomicU32::new(0);
 
-struct EchoService;
+use tiangong_plugin_sidecar::host_manager::{HostManager, ManagerAware};
+#[derive(Default)]
+struct EchoService(std::sync::OnceLock<HostManager>);
+impl ManagerAware for EchoService {
+    fn inject_manager(&self, manager: HostManager) {
+        assert!(self.0.set(manager).is_ok(), "重复注入");
+    }
+}
 
 #[async_trait]
 impl SidecarService for EchoService {
+    fn manager_receiver(&self) -> Option<&dyn ManagerAware> {
+        Some(self)
+    }
     async fn dispatch(&self, request: Request) -> Response {
         match request.operation.as_str() {
             HANDSHAKE_OPERATION => {
@@ -39,6 +49,40 @@ impl SidecarService for EchoService {
                         status: ServiceStatus::Ready,
                     })
                     .expect("序列化握手响应失败"),
+                )
+            }
+            "manager_probe" => {
+                let reply = if let Some(manager) = self.0.get() {
+                    let plugin = manager.plugin();
+                    assert_eq!(
+                        plugin
+                            .tool_specs()
+                            .iter()
+                            .map(|t| t.name.as_str())
+                            .collect::<Vec<_>>(),
+                        ["request_workspace_approval"]
+                    );
+                    manager
+                        .request_workspace_approval(
+                            &std::env::temp_dir().to_string_lossy(),
+                            "原任务",
+                        )
+                        .await
+                        .unwrap_or_else(|_| serde_json::json!({"status":"denied"}))
+                } else {
+                    serde_json::json!({"status":"absent"})
+                };
+                Response::success(&request.request_id, reply)
+            }
+            "content_probe" => {
+                let model = tiangong_plugin_sidecar::host_model::multimodal()
+                    .await
+                    .unwrap();
+                let inference=serde_json::from_value(serde_json::json!({"model":"", "messages":[{"role":"user","content":[{"text":"sample"}]}],"max_tokens":512})).unwrap();
+                let reply = model.complete(inference).await.unwrap();
+                Response::success(
+                    &request.request_id,
+                    serde_json::json!({"model":model.model_id,"blocks":reply.output_blocks}),
                 )
             }
             "model_probe" => {
@@ -156,5 +200,5 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let config = SidecarConfig::new("test-stdio");
-    run(config, || Ok(Arc::new(EchoService))).await
+    run(config, || Ok(Arc::new(EchoService::default()))).await
 }

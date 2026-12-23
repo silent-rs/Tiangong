@@ -49,8 +49,23 @@ pub enum WorkerCommand<'a> {
 /// 端口负责校验目标归属、工作区审批、投递及回报；同步提交不应阻塞等待 Worker 完成。
 /// 返回 None 表示未受理，不代表派工成功。
 pub trait WorkerPort: Send + Sync + 'static {
-    fn submit(&self, command: WorkerCommand<'_>) -> Option<ToolResult>;
+    /// 本地同步端口保留原接口；IPC 端口实现 submit_async。
+    fn submit(&self, _command: WorkerCommand<'_>) -> Option<ToolResult> {
+        None
+    }
+
+    /// Future 自持参数，不能借用会话或持有其锁等待 IPC。
+    fn submit_async(&self, command: WorkerCommand<'_>) -> WorkerFuture {
+        Box::pin(std::future::ready(self.submit(command)))
+    }
+
+    /// 受限端口只发布已接通的工具；真正授权由宿主逐次检查。
+    fn supports(&self, _tool: &str) -> bool {
+        true
+    }
 }
+
+pub type WorkerFuture = Pin<Box<dyn Future<Output = Option<ToolResult>> + Send>>;
 
 pub struct CoreManagerPlugin(Arc<dyn WorkerPort>);
 
@@ -132,7 +147,11 @@ static TOOLS: LazyLock<Vec<(ToolSpec, jsonschema::Validator)>> = LazyLock::new(|
 
 impl ToolSpecProvider for CoreManagerPlugin {
     fn tool_specs(&self) -> Vec<ToolSpec> {
-        TOOLS.iter().map(|(spec, _)| spec.clone()).collect()
+        TOOLS
+            .iter()
+            .filter(|(spec, _)| self.0.supports(&spec.name))
+            .map(|(spec, _)| spec.clone())
+            .collect()
     }
 }
 
@@ -214,15 +233,20 @@ impl ToolOverrideHandler for CoreManagerPlugin {
         session: &mut Session,
         _: &str,
     ) -> Pin<Box<dyn Future<Output = Option<ToolResult>> + Send>> {
-        let result = match WorkerCommand::parse(call, &session.id) {
-            Ok(None) => None,
-            Err(message) => Some(failure("argument_error", message)),
-            Ok(Some(command)) => Some(
-                self.0
-                    .submit(command)
-                    .unwrap_or_else(|| failure("environment_missing", "Worker 执行端未受理请求")),
-            ),
-        };
-        Box::pin(std::future::ready(result))
+        if !self.0.supports(&call.name) {
+            return Box::pin(std::future::ready(None));
+        }
+        match WorkerCommand::parse(call, &session.id) {
+            Ok(None) => Box::pin(std::future::ready(None)),
+            Err(message) => Box::pin(std::future::ready(Some(failure("argument_error", message)))),
+            Ok(Some(command)) => {
+                let submitted = self.0.submit_async(command);
+                Box::pin(async move {
+                    Some(submitted.await.unwrap_or_else(|| {
+                        failure("environment_missing", "Worker 执行端未受理请求")
+                    }))
+                })
+            }
+        }
     }
 }

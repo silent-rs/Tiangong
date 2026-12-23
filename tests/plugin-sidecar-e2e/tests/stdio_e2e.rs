@@ -488,3 +488,78 @@ fn host_model_stream_and_drop_cancel_over_real_stdio() {
         tiangong_plugin_runtime::test_support::can_terminate_child_processes(),
     );
 }
+
+#[test]
+fn manager_opt_in_and_model_call_share_stdio_without_confusing_permissions() {
+    use serde_json::{Value, json};
+    use tiangong_plugin_runtime::protocol::MANAGER_WORKSPACE;
+    #[derive(Debug)]
+    struct Peer;
+    impl tiangong_plugin_runtime::sidecar::SidecarEvents for Peer {
+        fn offers_manager_workspace(&self, plugin: &str) -> bool {
+            plugin == "test-stdio"
+        }
+        fn host_call(
+            &self,
+            plugin: &str,
+            _: &str,
+            method: &str,
+            payload: Value,
+        ) -> anyhow::Result<Value> {
+            assert_eq!(plugin, "test-stdio");
+            Ok(match method {
+                MANAGER_WORKSPACE => {
+                    assert_eq!(payload["task_fingerprint"], "原任务");
+                    assert!(payload.get("plugin_id").is_none());
+                    json!({"status":"pending","approval_id":"review"})
+                }
+                "model.list" if payload["capability"] == "multimodal" => {
+                    json!([{"id":"route:multimodal","name":"vision","model_id":"vision","is_default":true,"capabilities":["multimodal"]}])
+                }
+                "model.invoke" => {
+                    assert_eq!(payload["request"]["model"], "route:multimodal");
+                    assert_eq!(
+                        payload["request"]["messages"][0]["content"][0]["text"],
+                        "sample"
+                    );
+                    assert!(payload.get("base_url").is_none());
+                    json!({"accepted":true})
+                }
+                "model.next" => {
+                    json!({"done":true,"events":["MessageStart",{"OutputBlock":{"type":"file","data":"AA=="}},{"MessageEnd":{"stop_reason":"end_turn"}}]})
+                }
+                _ => anyhow::bail!("unexpected method"),
+            })
+        }
+    }
+    let plain = connection("no-manager");
+    let absent: Value = serde_json::from_str(
+        &plain
+            .invoke("manager_probe", r#"{"manager_workspace":true}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(absent["status"], "absent");
+    let (endpoint, log, data) = temp_paths("manager");
+    let cfg = SidecarConfig::new(
+        "test-stdio",
+        "0.0.0",
+        echo_sidecar_binary(),
+        endpoint,
+        log,
+        data,
+        std::env::temp_dir(),
+    )
+    .with_sidecar_events(Arc::new(Peer))
+    .with_lifecycle(SidecarLifecycle::Resident);
+    let conn = StdioSidecarConnection::new(cfg);
+    for _ in 0..2 {
+        let reply: Value =
+            serde_json::from_str(&conn.invoke("manager_probe", "{}").unwrap()).unwrap();
+        assert_eq!(reply["approval_id"], "review");
+    }
+    let reply: Value = serde_json::from_str(&conn.invoke("content_probe", "{}").unwrap()).unwrap();
+    assert_eq!(reply["model"], "vision");
+    assert_eq!(reply["blocks"], json!([{"type":"file","data":"AA=="}]));
+    assert_eq!(conn.active_request_count(), 0);
+}

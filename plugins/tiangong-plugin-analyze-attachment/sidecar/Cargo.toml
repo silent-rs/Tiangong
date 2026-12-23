@@ -3,7 +3,7 @@ name = "tiangong-plugin-analyze-attachment-sidecar"
 version = "0.2.3"
 edition = "2024"
 license = "Apache-2.0"
-description = "Analyze-Attachment 独立 sidecar（读取模型配置、构造多模态请求、调用 LLM）"
+description = "Analyze-Attachment 独立 sidecar（构造多模态请求、调用宿主模型）"
 publish = false
 
 [[bin]]
@@ -12,9 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 tiangong-plugin-analyze-attachment-protocol = { workspace = true }
-tiangong-plugin-sidecar = { workspace = true, features = ["model"] }
+tiangong-plugin-sidecar = { workspace = true, features = ["host-model"] }
 tiangong-llm = { workspace = true }
-tiangong-config = { workspace = true }
 tiangong-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

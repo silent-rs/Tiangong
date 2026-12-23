@@ -10804,7 +10804,6 @@ dependencies = [
  "scru128",
  "serde",
  "serde_json",
- "tiangong-config",
  "tiangong-llm",
  "tiangong-plugin-analyze-attachment-protocol",
  "tiangong-plugin-sidecar",
@@ -11042,8 +11041,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
- "tiangong-config",
- "tiangong-llm",
  "tiangong-media-archive",
  "tiangong-plugin-generate-image-openai-protocol",
  "tiangong-plugin-sidecar",
@@ -11293,11 +11290,11 @@ dependencies = [
  "serde_json",
  "serial_test",
  "tao",
- "tiangong-config",
+ "tiangong-core",
+ "tiangong-core-manager",
  "tiangong-llm",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

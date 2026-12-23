@@ -17,6 +17,8 @@ pub fn dock_notification(pid: u32, window: isize, stack: bool) -> std::ffi::CStr
 
 /// 通用 sidecar 协议版本。
 pub const PROTOCOL_VERSION: &str = "0.1.0";
+/// stdio 反向调用方法名与清单权限一致。
+pub const MANAGER_WORKSPACE: &str = "manager.workspace.request";
 /// 由运行时发起的健康检查操作。
 pub const HANDSHAKE_OPERATION: &str = "runtime.handshake";
 

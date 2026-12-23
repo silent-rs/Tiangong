@@ -301,6 +301,7 @@ fn sidecar_connection_inner(
     ))
     .with_sidecar_events(std::sync::Arc::new(
         crate::registry::RegistrySidecarEvents {
+            manager_generation: Default::default(),
             directory: installed.directory.clone(),
             version: installed.manifest.version.clone(),
             permissions: installed.manifest.permissions.clone(),

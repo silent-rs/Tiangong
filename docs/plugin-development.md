@@ -163,7 +163,7 @@ WASM Component
 tiangong-plugin-runtime ──────┴──> 以上两者
 ```
 
-- 插件 crate（`plugins/**`）只依赖 `tiangong-plugin-sidecar`，不得依赖 `tiangong-plugin-runtime`；需要自更新的插件另依赖 `tiangong-plugin-update`。需要读取用户模型配置的插件开启 `features = ["model"]`。
+- 插件 crate（`plugins/**`）只依赖 `tiangong-plugin-sidecar`，不得依赖 `tiangong-plugin-runtime`；需要自更新的插件另依赖 `tiangong-plugin-update`。需要推理时启用 `host-model`。旧的 Sidecar `model` 特性已移除，不能通过 SDK 获取宿主端点或凭据。
 - `tiangong-plugin-sidecar` 不得依赖 `tiangong-plugin-runtime` 或 `tiangong-plugin-update`：更新约定变化时只影响宿主与自更新插件，不牵动全部插件。
 - 新增双方共用的协议或常量时，按用途定义在 `tiangong-plugin-sidecar` 或 `tiangong-plugin-update`，Runtime 按原路径重新导出。
 - Plugin CI 按依赖选择插件：`tiangong-plugin-sidecar` 变化检查全部带 sidecar 的插件；`tiangong-plugin-update` 变化只检查依赖它的插件；`tiangong-plugin-runtime` 变化不触发插件检查。
@@ -265,6 +265,27 @@ example-plugin/
 
 不需要 sidecar 的插件应删除整个 `sidecar` 字段，并可将 `permissions` 留空。
 
+### 按需接收 Manager（Rust stdio）
+
+启用 `tiangong-plugin-sidecar` 的 `host-manager` 特性，声明 `sidecar.invoke` 和 `manager.workspace.request`。服务实现 `ManagerAware`，并在原有 `SidecarService` 实现中覆盖 `manager_receiver` 返回 `Some(self)`。后者默认返回 `None`，不要求其他插件改动。桌面宿主握手后的第一次可用请求触发一次同步注入，回调中只保存句柄，不等待 IPC：
+
+```rust
+use std::sync::OnceLock;
+use tiangong_plugin_sidecar::host_manager::{HostManager, ManagerAware};
+
+#[derive(Default)]
+struct Service { manager: OnceLock<HostManager> }
+impl ManagerAware for Service {
+    fn inject_manager(&self, manager: HostManager) {
+        let _ = self.manager.set(manager);
+    }
+}
+// 在 impl SidecarService for Service 中增加：
+// fn manager_receiver(&self) -> Option<&dyn ManagerAware> { Some(self) }
+```
+
+业务请求中用 `self.manager.get()` 检查可用性。可以调用 `manager.request_workspace_approval(path, task).await`，或将 `manager.plugin()` 放入插件自己创建的 Core 的 `.plugins(...)`。只提供 `core_manager__request_workspace_approval`，不开放派工、全局工作查询、控制或审批决定。传绝对路径及原始任务文本；`pending` 和 `approval_id` 表示已登记、尚未批准，`allowed` 表示此次检查已有授权，两者都不会启动任务。宿主从连接确定插件身份并逐次检查权限，不接受调用方传入的身份或决定。TCP、未注册 Manager 的宿主及旧宿主不会注入。
+
 ### 使用天工模型（原生 Provider v1）
 
 插件只需模型推理时，使用这套接口，**不要**申请 `model-config.read` 或复制密钥。普通插件和官方插件使用相同的模型权限；安装和进程启动仍遵守各自的验签、信任与沙箱规则。
@@ -289,6 +310,9 @@ let answer = model.bind("my-session")?.stream(messages)?.collect_text().await?;
 ```
 
 保存偏好时仅存不透明 `id`，不要把展示名、原始模型 ID 或密钥当引用。默认路由需重新跟随时再次 `resolve(None)`。指定项失效则提示重新选择，不自动替换。调用前可 `host_model::list().await?`。也可通过 `HostModelProvider` 的 `LlmProvider::stream` 或 `complete` 直接消费一次通用 `ProviderRequest`。Rust SDK 丢弃未完成流会自动发送取消。
+
+- 图片理解：`host_model::multimodal().await?` 由宿主按 Chat 路由、Lite 路由、注册名顺序选取可用的多模态模型，随后使用 `.client()` 或 `.bind(...)`。普通 `list()` 仍只返回对话目录。
+- 宿主只代理普通 `ProviderRequest`，不组装插件专用请求。用 `host_model::list()` 选择目录项后，可用 `model.complete(request).await?` 获取统一响应。`TextDelta` 表示文本，`OutputBlock` 保留供应商返回的结构化助手内容；Rust 收集后可从 `output_blocks` 读取。格式识别、内容转换、文件归档和未返回预期结果时的提示由插件负责。只支持专用接口的服务请由插件自行接入，不向宿主传入端点或认证头。
 
 纯 UI 插件使用 `bridge.call` 和上述两项模型权限，`@tiangong/plugin-sdk` 提供 `createHostModels(bridge)`：
 
