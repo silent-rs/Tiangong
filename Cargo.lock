@@ -10638,6 +10638,7 @@ version = "0.18.6"
 dependencies = [
  "base64 0.23.1",
  "chrono",
+ "jsonschema",
  "scru128",
  "serde",
  "serde_json",
