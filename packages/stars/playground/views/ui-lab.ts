@@ -77,10 +77,26 @@ export async function openUILab(root: HTMLElement, parent: StarsEngine) {
   original.box.id = 'lab-original';
   original.input.value = '来自宿主的草稿';
   get('left').append(original.box);
-  const host = await Stars.attach(root);
   let mode: Mode = 'original';
   let uninstall: (() => void) | undefined;
   let independent: HTMLTextAreaElement | undefined;
+  const host = await Stars.attach(root, {
+    components: {
+      composer(node, provider) {
+        const actions = provider as { send(text: string): void; change(text: string): void };
+        const control = composer(actions.send, actions.change);
+        independent = control.input;
+        node.append(control.box);
+        return {
+          update(state) {
+            const { text } = state as { text: string };
+            if (control.input.value !== text) control.input.value = text;
+          },
+          dispose() { independent = undefined; control.box.remove(); },
+        };
+      },
+    },
+  });
   host.engine.commands.registerHost('lab.observed', () => record('旁听 · 未阻止宿主发送', 'observe'));
   host.engine.commands.registerHost('lab.send', payload => {
     const text = typeof payload === 'string' ? payload : original.input.value;
@@ -114,20 +130,7 @@ export async function openUILab(root: HTMLElement, parent: StarsEngine) {
     if (next !== 'original') {
       uninstall = host.install({ id: 'ui-lab', trust: 'trusted', mounts: [{
         id: 'ui-lab.view', anchor: 'lab.panel', selector: '#lab-right', op: 'insert', position: 'append',
-        render: { kind: 'shadow', html: declaration(next), mountComponent(name, node, provider) {
-          if (name !== 'composer') throw Error('Unsupported component');
-          const actions = provider as { send(text: string): void; change(text: string): void };
-          const control = composer(actions.send, actions.change);
-          independent = control.input;
-          node.append(control.box);
-          return {
-            update(state) {
-              const { text } = state as { text: string };
-              if (control.input.value !== text) control.input.value = text;
-            },
-            dispose() { independent = undefined; control.box.remove(); },
-          };
-        } },
+        render: { kind: 'shadow', html: declaration(next) },
       }] });
     }
     record(`切换 · ${scenarios[next][0]}`);

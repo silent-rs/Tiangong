@@ -180,11 +180,6 @@ export type StarRenderSpec =
       };
       /** 采样当前挂载槽位对应的桌面原生窗口锚点几何。 */
       sampleTabAnchor?: () => Promise<unknown>;
-      /** Optional allowlisted host views. The host supplies UI only; the plugin owns the provider. */
-      mountComponent?: (name: string, target: HTMLElement, provider: unknown) => {
-        update: (state: unknown) => void;
-        dispose: () => void;
-      };
     }
   | {
       kind: 'element';
@@ -512,8 +507,15 @@ export type FaultFallbackRenderer = (
   actions: { retry: () => void; dismiss: () => void },
 ) => HTMLElement | null;
 
+export type HostComponent = (target: HTMLElement, provider: unknown) => {
+  update(state: unknown): void;
+  dispose(): void;
+};
+
 /** `StarsEngine` 构造选项。 */
 export interface StarsEngineOptions {
+  /** 仅当前 Host 的受信任 Shadow 视图可实例化的组件。 */
+  components?: Readonly<Record<string, HostComponent>>;
   /** Scoped runtime only. CSS key is generated internally, never a user selector. */
   hostScope?: { id: string; key: string };
   /** DOM 锚点属性名，默认 `data-star-anchor`。 */

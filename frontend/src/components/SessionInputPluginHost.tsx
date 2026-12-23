@@ -1,96 +1,27 @@
-import { useCallback, useEffect, useState } from 'react';
-import { api, type SlotContributionEntry } from '@/api/tauri';
+import { useMemo } from 'react';
+import { useSlotContributions, type LoadedSlotContribution } from '@/hooks/useSlotContributions';
 import { useStore } from '@/store/useStore';
 import { PluginSandbox } from './PluginSandbox';
 
-interface SessionInputPluginHostProps {
-  slot:
-    | 'session.input-action'
-    | 'session.before-input'
-    | 'session.after-input'
-    | 'session.input-status';
-}
-
-/** 会话输入区 Slot 宿主：挂载已安装插件声明的输入辅助贡献。 */
-export function SessionInputPluginHost({ slot }: SessionInputPluginHostProps) {
-  const [items, setItems] = useState<Array<SlotContributionEntry & { html: string }>>([]);
-  // 输入区贡献（如分支指示器）依赖当前会话工作区，与 extension.tab 宿主同源。
-  const activeSessionId = useStore((s) => s.activeSessionId);
-  const sessionCwd = useStore((s) => s.sessionCwd);
-  const workspaceDir = useStore((s) => s.workspaceDir);
-
-  const refresh = useCallback(async () => {
-    const contributions = await api.listSlotContributions(slot);
-    const loaded = await Promise.all(contributions.map(async (item) => ({
-      ...item,
-      html: item.source === 'manifest'
-        ? await api.pluginOpenEntry(item.plugin_id, item.contribution_id)
-        : await api.pluginOpenEntry(item.plugin_id, item.contribution_id),
-    })));
-    setItems(loaded);
-  }, [slot]);
-
-  useEffect(() => {
-    let disposed = false;
-    const reloadAll = () => {
-      void refresh().catch((error) => {
-        if (!disposed) console.warn(`[session-input-plugin] 加载 ${slot} 失败`, error);
-      });
+/** 主窗口组装普通会话的清单贡献，独立 Composer 不加载会话数据。 */
+export function useSessionContributions() {
+  const status = useSlotContributions('session.input-status');
+  const actions = useSlotContributions('session.input-action');
+  const before = useSlotContributions('session.before-input');
+  const after = useSlotContributions('session.after-input');
+  const [overlay] = useSlotContributions('session.input-overlay');
+  const sessionId = useStore(s => s.activeSessionId);
+  const workspace = useStore(s => s.sessionCwd || s.workspaceDir || null);
+  return useMemo(() => {
+    const render = (items: LoadedSlotContribution[], className?: string) => items.map(item => (
+      <PluginSandbox key={`${item.plugin_id}:${item.contribution_id}`} pluginId={item.plugin_id}
+        contributionId={item.contribution_id} sandbox={item.sandbox} html={item.html}
+        sessionId={sessionId} workspace={workspace} className={className} />
+    ));
+    return {
+      status: render(status, 'relative inline-flex h-5 shrink-0 items-center overflow-visible'),
+      actions: render(actions, 'h-8 w-8 shrink-0 overflow-hidden'),
+      before: render(before), after: render(after), overlay,
     };
-    const reloadPlugin = (event: Event) => {
-      const pluginId = (event as CustomEvent<{ pluginId?: string } | undefined>).detail?.pluginId;
-      if (!pluginId) {
-        reloadAll();
-        return;
-      }
-      void api.listSlotContributions(slot).then(async (contributions) => {
-        if (disposed) return;
-        const target = contributions.filter((item) => item.plugin_id === pluginId);
-        const loaded = await Promise.all(target.map(async (item) => ({
-          ...item,
-          html: item.source === 'manifest'
-            ? await api.pluginOpenEntry(item.plugin_id, item.contribution_id)
-            : await api.pluginOpenEntry(item.plugin_id, item.contribution_id),
-        })));
-        if (!disposed) {
-          setItems((current) => [
-            ...current.filter((item) => item.plugin_id !== pluginId),
-            ...loaded,
-          ]);
-        }
-      }).catch((error) => {
-        if (!disposed) console.warn(`[session-input-plugin] 刷新 ${pluginId} 失败`, error);
-      });
-    };
-    reloadAll();
-    window.addEventListener('tiangong:plugin-changed', reloadPlugin);
-    return () => {
-      disposed = true;
-      window.removeEventListener('tiangong:plugin-changed', reloadPlugin);
-    };
-  }, [refresh, slot]);
-
-  if (items.length === 0) return null;
-  return (
-    <>
-      {items.map((item) => (
-        <PluginSandbox
-          key={`${item.plugin_id}:${item.contribution_id}`}
-          pluginId={item.plugin_id}
-          contributionId={item.contribution_id}
-          sandbox={item.sandbox}
-          html={item.html}
-          sessionId={activeSessionId ?? null}
-          workspace={sessionCwd || workspaceDir || null}
-          className={
-            slot === 'session.input-action'
-              ? 'h-8 w-8 shrink-0 overflow-hidden'
-              : slot === 'session.input-status'
-                ? 'relative inline-flex h-5 shrink-0 items-center overflow-visible'
-                : undefined
-          }
-        />
-      ))}
-    </>
-  );
+  }, [status, actions, before, after, overlay, sessionId, workspace]);
 }

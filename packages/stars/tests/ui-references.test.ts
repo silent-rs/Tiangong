@@ -1,21 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Stars, type StarsHost, type ShadowRenderSpec } from '../src';
+import { Stars, type StarsHost, type HostComponent } from '../src';
 
 let host: StarsHost;
+const release = vi.fn();
+const editor: HostComponent = (node, provider) => {
+  node.innerHTML = '<button class="send"></button>';
+  const button = node.querySelector('button')!;
+  button.onclick = () => (provider as { send(text: string): void }).send(button.textContent!);
+  return { update(value) { button.textContent = String(value); }, dispose: release };
+};
 const q = (css: string) => document.querySelector<HTMLElement>(css)!;
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const original = '<section id="editor"><textarea></textarea><button class="send"><i></i></button></section>';
 const slot = '<slot name="input" ref="@editor"></slot>';
 const events = '<star-event target="input:.send" type="click" mode="redirect" command="test.send"></star-event>';
-function install(html: string, id = 'demo', mountComponent?: ShadowRenderSpec['mountComponent']) {
+function install(html: string, id = 'demo') {
   return host.install({ id, trust: 'trusted', mounts: [{
     id: `${id}.view`, anchor: 'demo.panel', selector: '#panel', op: 'insert', position: 'append',
-    render: { kind: 'shadow', html, mountComponent },
+    render: { kind: 'shadow', html },
   }] });
 }
 beforeEach(async () => {
   document.body.innerHTML = `<main>${original}<div id="panel"></div></main>`;
-  host = await Stars.attach('main', { targetAliases: { editor: '#editor' }, protectedSelectors: ['.locked'] });
+  release.mockClear();
+  host = await Stars.attach('main', { components: { editor }, targetAliases: { editor: '#editor' }, protectedSelectors: ['.locked'] });
 });
 afterEach(() => { host.dispose(); document.body.replaceChildren(); });
 
@@ -117,16 +125,12 @@ describe('根接入 UI 引用与事件路由', () => {
     expect(input.value).toBe('草稿');
   });
   it('独立实例的动作、状态、内部扩展和释放不影响宿主', () => {
-    const release = vi.fn(), send = vi.fn();
+    const send = vi.fn();
     host.engine.commands.registerHost('test.send', send);
     const stop = install(`<slot name="v" ref="@editor" mode="instance" on:send="test.send"></slot>
       <template target="v:.send" op="after"><b>新增</b></template>
-      <script>starsUI.bind('v', {}, '独立草稿');</script>`, 'demo', (_, node, provider) => {
-      node.innerHTML = '<button class="send"></button>';
-      const button = node.querySelector('button')!;
-      button.onclick = () => (provider as { send(text: string): void }).send(button.textContent!);
-      return { update(value) { button.textContent = String(value); }, dispose: release };
-    });
+      <script>starsUI.bind('v', {}, '独立草稿');</script>`);
+
     q('#panel button').click();
     q('#editor button').click();
     expect(send).toHaveBeenCalledTimes(1);
@@ -165,4 +169,22 @@ it('接管失败不重放宿主发送，撤销视图后下一次操作才交还�
   expect(host.engine.getFault('demo.view')).toBeTruthy();
   q('.send').click();
   expect(native).toHaveBeenCalledOnce();
+});
+
+it.each(['missing', 'constructor', '__proto__'])('根部未注册的组件 %s 不会实例化', async name => {
+  install(`<slot name="v" ref="@${name}" mode="instance"></slot><script>starsUI.bind('v', {}, 'draft');</script>`);
+  await tick();
+  expect(host.engine.getFault('demo.view')?.code).toBe('runtime-error');
+  expect(q('#panel [data-stars-component]')).toBeNull();
+  expect(release).not.toHaveBeenCalled();
+});
+
+it('同一绑定不能被两个实例接管，失败后只释放已创建的实例', async () => {
+  install(`<slot name="first" ref="@editor" mode="instance" bind="draft"></slot>
+    <slot name="second" ref="@editor" mode="instance" bind="draft"></slot>
+    <script>starsUI.bind('draft', {}, '一份草稿');</script>`);
+  await tick();
+  expect(host.engine.getFault('demo.view')?.code).toBe('runtime-error');
+  expect(q('#panel [data-stars-component]')).toBeNull();
+  expect(release).toHaveBeenCalledOnce();
 });

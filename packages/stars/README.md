@@ -67,7 +67,7 @@ host.enable('clock');
 - `ref` 支持 ID、CSS 选择器或 `@别名`。`target` 模式只建立原位引用；`project` 保留真实 DOM 和原业务状态，用占位、固定定位、滚动和尺寸同步进行**视觉投射**，卸载恢复。只适用于有尺寸、无特殊裁剪/变换祖先的可见区域，不克隆组件，不改变 DOM 顺序和焦点顺序。一个节点同时只接受一次投射。
 - `target="host:选择器"` 指向当前宿主，`self:` 指向自己的 Shadow，`input:` 在命名引用下定位。模板支持 `before/after/prepend/append/hide/replace`；可同时使用原有的引擎样式和图层算子。目标缺失或多匹配时暂停；子树、常见标识变化后重新定位。避免选择依赖插入位置变化的 `:last-child` 等表达式。插件声明在初次挂载时解析，变更声明请重新挂载。
 - `star-event` 使用注册的 `handler` 或已有的 `command`，命令仍经过 Bridge 授权；只传事件类型、按键、适用的表单值，不传 DOM 节点。`listen` 旁听；`before` 可同步调用 `event.cancel()`；`replace/redirect/prevent` 只执行优先级 `priority` 最大的一条（同级按注册顺序），失败不重放原操作。`after` 是延后的事件观察，**不表示后端成功**。`once` 限当前视图一次。键盘映射需指定 `key`，跳过组合输入、修饰键和长按重复。不能撤销更早的捕获事件或接管直接调用的业务函数。
-- `mode="instance"` 不是 DOM 克隆，使用宿主显式提供的 `render.mountComponent`。例如 `<slot name="input" ref="@chat.composer" mode="instance" bind="bot" on:send="demo.send"></slot>`：入口脚本同步调用 `starsUI.bind('bot', provider, initialState)`，后续通过 `starsUI.update('bot', state)` 刷新完整状态。`on:send` 把组件的 `send` 动作映射到已注册命令，传递动作参数，而非 DOM 事件。其余回调及状态遵守组件契约。每个实例使用独立绑定名。旧的 `mountComponent` API 保留。
+- `mode="instance"` 不是 DOM 克隆。宿主在根部一次注册：`Stars.attach(root, { components: { 'chat.composer': mountComposer } })`。工厂接收 `(node, provider)`，返回 `{ update(state), dispose() }`。只有当前 Host 注册的名称才可实例化，视图卸载时自动释放。例如 `<slot name="input" ref="@chat.composer" mode="instance" on:send="demo.send"></slot>`：入口脚本同步调用 `starsUI.bind('input', provider, initialState)`，后续通过 `starsUI.update('input', state)` 刷新完整状态。`on:send` 将动作参数转给已注册命令。绑定名默认为 Slot 名，不可在同一视图重复使用。
 - 限受信任视图，不向 iframe 提供宿主 DOM；拒绝跨 Host、受保护选择器、弹窗及敏感输入区。Shadow 是样式隔离，**不是不受信任代码的安全边界**。停用、故障或安全模式会释放映射和视图，退出安全模式后按原计划重新挂载。
 
 ## 本地开发与验证台（Home / Docs / Playground）

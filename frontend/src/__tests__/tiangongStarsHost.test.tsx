@@ -263,3 +263,36 @@ it('插件诊断命令保留锚点名，但不暴露其他标签的真实会话 
   expect(result).toMatchObject({ liveAnchors: anchors.map(({ anchor }) => ({ anchor })) });
   expect(JSON.stringify(result)).not.toContain('private-session');
 });
+
+it('主窗口组装会话贡献：切换会话更新上下文，不重读入口；停用后卸载', async () => {
+  const { useSessionContributions } = await import('@/components/SessionInputPluginHost');
+  const { resetSlotContributionCache } = await import('@/hooks/useSlotContributions');
+  const { useStore } = await import('@/store/useStore');
+  const initial = useStore.getState();
+  resetSlotContributionCache();
+  useStore.setState({ activeSessionId: 'first', sessionCwd: '/first' });
+  api.listSlotContributions.mockImplementation(async slot => slot === 'session.input-action' ? [{ ...entry, slot }] : []);
+  api.pluginOpenEntry.mockResolvedValue(`${local}<script>
+    onHostContextChange(ctx => pluginRoot.querySelector('span').textContent = JSON.stringify(ctx.data.session));
+  </script>`);
+  function MainWindow() {
+    const { actions } = useSessionContributions();
+    return <main>{actions}</main>;
+  }
+  const read = () => container.querySelector('main star-anchor')?.shadowRoot
+    ?.querySelector('[data-star-shadow-host]')?.shadowRoot?.querySelector('span')?.textContent;
+  try {
+    await act(async () => root.render(<TiangongStarsRoot><MainWindow /></TiangongStarsRoot>));
+    expect(JSON.parse(read()!)).toEqual({ id: 'first', workspace: '/first' });
+    await act(async () => { useStore.setState({ activeSessionId: 'second', sessionCwd: '/second' }); });
+    expect(JSON.parse(read()!)).toEqual({ id: 'second', workspace: '/second' });
+    expect(api.pluginOpenEntry).toHaveBeenCalledOnce();
+    api.listSlotContributions.mockResolvedValue([]);
+    await act(async () => { window.dispatchEvent(new Event('tiangong:plugin-changed')); });
+    expect(container.querySelector('main star-anchor')).toBeNull();
+  } finally {
+    await act(async () => root.render(null));
+    useStore.setState(initial, true);
+    resetSlotContributionCache();
+  }
+});

@@ -1,10 +1,9 @@
 import type { StarsEngine } from './engine';
-import type { RuntimeBridgeClient, StarRenderSpec } from '../types';
+import type { RuntimeBridgeClient } from '../types';
 import { boundary, owns } from '../host/scope';
 import { protectedUI, routeEvent, type UIHandler } from './ui-events';
 import { project } from './ui-projection';
 
-type Shadow = Extract<StarRenderSpec, { kind: 'shadow' }>;
 type Cleanup = () => void;
 const internal = 'star-mount-proxy,[data-stars-internal],[data-star-shadow-host],[data-stars-target-portal],[data-stars-popover-portal]';
 const watchers = new WeakMap<ParentNode, { observer: MutationObserver; clients: Set<Cleanup> }>();
@@ -59,7 +58,7 @@ function patch(node: HTMLElement, tag: HTMLTemplateElement, patches: WeakSet<Ele
 }
 
 /** Trusted Shadow only. No React imports, global DOM discovery, or evaluation of attribute values. */
-export function createUI(engine: StarsEngine, shadow: ShadowRoot, spec: Shadow, bridge: RuntimeBridgeClient,
+export function createUI(engine: StarsEngine, shadow: ShadowRoot, bridge: RuntimeBridgeClient,
   fail: (error: unknown) => void) {
   const root = engine.getTargetRoot();
   const cleanups: Cleanup[] = [];
@@ -125,7 +124,8 @@ export function createUI(engine: StarsEngine, shadow: ShadowRoot, spec: Shadow, 
   }
   function instance(slot: HTMLSlotElement, ref: string) {
     const binding = bindings.get(slot.getAttribute('bind') ?? slot.name);
-    if (!binding || !spec.mountComponent) throw Error(`Missing component or binding: ${ref}`);
+    const mount = engine.components.get(ref);
+    if (!binding || !mount || binding.update) throw Error(`Unknown component or missing/occupied binding: ${ref}`);
     const provider = { ...binding.provider } as Record<string, unknown>;
     for (const attr of slot.attributes) {
       if (!attr.name.startsWith('on:')) continue;
@@ -139,7 +139,7 @@ export function createUI(engine: StarsEngine, shadow: ShadowRoot, spec: Shadow, 
     node.dataset.starsComponent = ref;
     shadow.host.append(node);
     cleanups.push(() => node.remove());
-    const view = spec.mountComponent(ref, node, provider);
+    const view = mount(node, provider);
     cleanups.push(() => view.dispose());
     sources.set(slot.name, node);
     binding.update = value => view.update(value);

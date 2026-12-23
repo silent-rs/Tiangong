@@ -1,5 +1,5 @@
 // Pure views shared by ordinary conversations and opt-in plugin mounts. No session/store imports.
-import { useId, useMemo, type CSSProperties, forwardRef, type ComponentPropsWithoutRef, type ReactNode, type Ref } from 'react';
+import { useId, useMemo, useRef, type CSSProperties, type ComponentProps, type ReactNode, type Ref, type RefObject } from 'react';
 import { formatTps, round1 } from '@/utils/tps';
 import { Zap, Circle, Clock, Cpu, Brain, Paperclip, Square, Send, MessageSquarePlus } from 'lucide-react';
 import { MentionEditor, type MentionEditorHandle } from './MentionEditor';
@@ -10,27 +10,57 @@ export const MOD_KEY_LABEL = navigator.platform.toUpperCase().includes('MAC') ? 
 export const MODEL_DEFAULT_VALUE = '__default__';
 
 
-export const ComposerFrame = forwardRef<HTMLDivElement, {
-  children: ReactNode; contentRef?: Ref<HTMLDivElement>; hiddenFromAssistiveTech?: boolean;
-}>(function ComposerFrame({ children, contentRef, hiddenFromAssistiveTech }, ref) {
+interface ComposerProps {
+  toolbar: ToolbarProps;
+  editor: ComponentProps<typeof MentionEditor>;
+  actions: ComponentProps<typeof ComposerActions>;
+  area?: Pick<ComponentProps<'div'>, 'ref' | 'onDragOver' | 'onDragLeave' | 'onDrop'>;
+  panel?: ReactNode;
+  editorRef?: RefObject<MentionEditorHandle>;
+  containerRef?: Ref<HTMLDivElement>;
+  contentRef?: Ref<HTMLDivElement>;
+  editorContentRef?: Ref<HTMLDivElement>;
+  interactionVisible?: boolean;
+  overlayVisible?: boolean;
+  overlay?: ReactNode;
+  beforeInput?: ReactNode;
+  attachments?: ReactNode;
+  footer: ReactNode;
+}
+
+/** 普通会话与独立实例使用同一编辑器、键盘规则和操作区。业务可以先消费按键（补全、排队）。 */
+export function Composer(props: ComposerProps) {
+  const { toolbar, editor, actions, area, overlayVisible } = props;
+  const composing = useRef(false);
   return (
-    <div ref={ref} data-chat-composer className="relative isolate border-t bg-background px-4 py-2.5">
-      <div
-        ref={contentRef}
-        aria-hidden={hiddenFromAssistiveTech}
-        className="max-w-3xl mx-auto"
-      >
-        {children}
+    <div ref={props.containerRef} data-chat-composer className="relative isolate border-t bg-background px-4 py-2.5">
+      <div ref={props.contentRef} aria-hidden={props.interactionVisible} className="max-w-3xl mx-auto">
+        <ComposerToolbar {...toolbar} />
+        {props.beforeInput}
+        <div className="relative" {...area}>
+          {props.panel}
+          <div ref={props.editorContentRef} className={overlayVisible ? 'invisible' : undefined}>
+            {!overlayVisible && props.attachments}
+            <MentionEditor {...editor} ref={props.editorRef} disabled={actions.disabled}
+              className="min-h-[60px] max-h-[200px] resize-none pr-32 bg-muted/50 focus-visible:ring-ring"
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { setTimeout(() => { composing.current = false; }, 0); }}
+              onKeyDown={event => {
+                if (actions.disabled || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                editor.onKeyDown?.(event);
+                if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey) return;
+                event.preventDefault();
+                if (actions.canSend) actions.handleSend();
+              }} />
+            <ComposerActions {...actions} />
+          </div>
+          {props.overlay}
+        </div>
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">{props.footer}</div>
       </div>
     </div>
   );
-});
-
-export const ComposerEditor = forwardRef<MentionEditorHandle, ComponentPropsWithoutRef<typeof MentionEditor>>(
-  function ComposerEditor(props, ref) {
-    return <MentionEditor {...props} ref={ref} className="min-h-[60px] max-h-[200px] resize-none pr-32 bg-muted/50 focus-visible:ring-ring" />;
-  },
-);
+}
 
 interface ToolbarProps {
   children?: ReactNode;
@@ -47,15 +77,14 @@ interface ToolbarProps {
   modelDisplay?: string;
   onModelChange: (value: string) => void;
   onModelOpen?: () => void;
-  onAdd?: () => void;
   reasoningEffort: string;
   effortDisabled?: boolean;
   setReasoningEffort: (value: string) => void;
 }
-export function ComposerToolbar({
+function ComposerToolbar({
   children, liveDurationLabel, busy, status, runSummary, sessionModelRef, defaultModelLabel,
   modelOptions, modelSelectorDisabled, modelSelectorTitle, modelUnavailable, modelDisplay,
-  onModelChange, onModelOpen, onAdd, reasoningEffort, setReasoningEffort, effortDisabled,
+  onModelChange, onModelOpen, reasoningEffort, setReasoningEffort, effortDisabled,
 }: ToolbarProps) {
   // 普通会话与插件共用；保留目录顺序，不把跨供应商的同名模型合并。
   const modelGroups = useMemo(() => {
@@ -90,11 +119,7 @@ export function ComposerToolbar({
       </div>
       <div className="flex items-center gap-0.5 min-w-0">
         {children}
-        {modelGroups.length === 0 && onAdd ? (
-          <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs" disabled={modelSelectorDisabled} onClick={onAdd}>
-            <Cpu className="mr-1 h-3 w-3" />添加模型
-          </Button>
-        ) : <Select
+        <Select
           value={sessionModelRef ?? MODEL_DEFAULT_VALUE}
           onValueChange={(value) => { void onModelChange(value); }}
           onOpenChange={(open) => { if (open) void onModelOpen?.(); }}
@@ -108,7 +133,7 @@ export function ComposerToolbar({
             <SelectValue />
           </SelectTrigger>
           <SelectContent className="min-w-max">
-            {onAdd ? <SelectItem value={MODEL_DEFAULT_VALUE} className="text-xs">＋ 添加模型</SelectItem> : <SelectItem value={MODEL_DEFAULT_VALUE} className="text-xs">{defaultModelLabel}</SelectItem>}
+            <SelectItem value={MODEL_DEFAULT_VALUE} className="text-xs">{defaultModelLabel}</SelectItem>
             {modelGroups.map((group) => (
               <SelectGroup key={group.provider}>
                 <SelectLabel className="text-[11px] text-muted-foreground/70">
@@ -127,7 +152,7 @@ export function ComposerToolbar({
               </SelectItem>
             )}
           </SelectContent>
-        </Select>}
+        </Select>
         <Select disabled={effortDisabled} value={reasoningEffort} onValueChange={setReasoningEffort}>
           <SelectTrigger
             title="思考强度"
@@ -149,7 +174,7 @@ export function ComposerToolbar({
   );
 }
 
-export function ComposerActions({ children, isIdle, canSend, disabled, handleSend, handleCancel,
+function ComposerActions({ children, isIdle, canSend, disabled, handleSend, handleCancel,
   handleAttachFiles, attachTitle = '添加图片、音视频或文件', allowGuide = true,
 }: {
   children?: ReactNode; isIdle: boolean; canSend: boolean; disabled: boolean;
@@ -157,7 +182,7 @@ export function ComposerActions({ children, isIdle, canSend, disabled, handleSen
   attachTitle?: string; allowGuide?: boolean;
 }) {
   return (
-    <div className="absolute right-2 bottom-2 flex items-center gap-1">
+    <div data-composer-actions className="absolute right-2 bottom-2 flex items-center gap-1">
       {children}
       {handleAttachFiles && <Button
         onClick={handleAttachFiles}

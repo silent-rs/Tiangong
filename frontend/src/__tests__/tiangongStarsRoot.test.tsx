@@ -316,34 +316,24 @@ it('受信任插件按需挂载输入区：仅使用插件数据和操作，卸�
   }]);
   mocks.pluginOpenEntry.mockResolvedValueOnce(`
     <meta name="stars-ui" content="1" data-stars-selector="[data-demo]" data-stars-op="insert" data-stars-position="append">
-    <section><div id="target"></div></section>
+    <section id="target"><slot name="draft" ref="@chat.composer" mode="instance"></slot></section>
     <script>
       const target = pluginRoot.querySelector('#target');
-      const state = { text:'插件草稿', busy:false, disabled:false, model:'示例模型', models:['示例模型'], effort:'medium', usage:{total:123} };
-      const provider = {
-        change(text){ state.text = text; view.update(state); },
-        send(text){ target.dataset.sent = text; state.busy = true; view.update(state); },
+      const state = { text:'插件草稿', busy:false, disabled:false, model:'示例模型', models:[{key:'示例模型', label:'示例模型', provider:'本地'}], effort:'medium', usage:{total:123} };
+      const update = () => starsUI.update('draft', {...state});
+      starsUI.bind('draft', {
+        change(text){ state.text = text; update(); },
+        send(text){ target.dataset.sent = text; state.busy = true; update(); },
         cancel(){ target.dataset.cancelled = 'yes'; }, model(){}, effort(){}
-      };
-      try { mountComponent('chat.composer', document.body, provider); } catch { target.dataset.foreign = 'blocked'; }
-      try { mountComponent('unknown', target, provider); } catch { target.dataset.unknown = 'blocked'; }
-      const first = mountComponent('chat.composer', target, provider);
-      try { mountComponent('chat.composer', target, provider); } catch { target.dataset.duplicate = 'blocked'; }
-      first.dispose();
-      first.dispose();
-      const view = mountComponent('chat.composer', target, provider);
-      view.update(state);
-      first.update({ ...state, text: '旧绑定' });
-      target.late = () => view.update(state);
+      }, state);
+      target.late = update;
     </script>`);
   await act(async () => {
     root!.render(<TiangongStarsRoot><main><textarea defaultValue="普通草稿" /><div data-demo /></main></TiangongStarsRoot>);
   });
   const host = container!.querySelector<HTMLElement>('[data-star-shadow-host]')!;
   const target = host.shadowRoot!.querySelector<HTMLElement & { late(): void }>('#target')!;
-  expect(target.dataset.foreign).toBe('blocked');
-  expect(target.dataset.unknown).toBe('blocked');
-  expect(target.dataset.duplicate).toBe('blocked');
+  expect([...getTiangongStarsRuntime().engine.components.keys()]).toEqual(['chat.composer']);
   expect(target.querySelectorAll('slot')).toHaveLength(1);
   expect(host.querySelectorAll('[data-stars-component]')).toHaveLength(1);
   const component = host.querySelector<HTMLElement>('[data-stars-component="chat.composer"]')!;
@@ -365,12 +355,12 @@ it('受信任插件按需挂载输入区：仅使用插件数据和操作，卸�
 
 
 it('共享输入区按提供方分组，同名模型按独立 key 回传', async () => {
-  const { mountSharedComponent } = await import('@/plugin-host/sharedComponents');
+  const { mountComposer } = await import('@/plugin-host/sharedComponents');
   Element.prototype.scrollIntoView ??= () => {};
   const node = document.createElement('div');
   document.body.append(node);
   const model = vi.fn();
-  const binding = mountSharedComponent('chat.composer', node, {
+  const binding = mountComposer(node, {
     change: vi.fn(), send: vi.fn(), cancel: vi.fn(), model, effort: vi.fn(),
   });
   try {

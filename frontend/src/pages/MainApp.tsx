@@ -21,6 +21,7 @@ import {
 import { ExtensionMatrix } from '@/components/ExtensionMatrix';
 import { InteractionPluginHost } from '@/components/InteractionPluginHost';
 import { isStarsComposerBlocked, subscribeStarsComposerBlocked } from '@/plugin-host/tiangongStars';
+import { useSessionContributions } from '@/components/SessionInputPluginHost';
 import { InputOverlayPluginHost } from '@/components/InputOverlayPluginHost';
 import { useToast } from '@/components/Toast';
 import { ensureDesktopNotificationPermission } from '@/utils/desktopNotification';
@@ -105,6 +106,7 @@ export function MainApp() {
     isStarsComposerBlocked,
     () => false,
   );
+  const { overlay, ...inputContent } = useSessionContributions();
   const effectiveInteractionVisible = interactionVisible || starsComposerBlocked;
   const [inputOverlayVisible, setInputOverlayVisible] = useState(false);
   const [inputOverlayHint, setInputOverlayHint] = useState<string | null>(null);
@@ -790,11 +792,13 @@ export function MainApp() {
                   <LazyMessageList />
                 </div>
                 <LazyMessageInput
+                  content={inputContent}
                   interactionVisible={effectiveInteractionVisible}
                   inputOverlayVisible={inputOverlayVisible}
                   inputOverlayHint={inputOverlayHint}
                   inputOverlay={(
                     <InputOverlayPluginHost
+                      handler={overlay}
                       suppressed={effectiveInteractionVisible}
                       onVisibilityChange={handleInputOverlayVisibility}
                     />

@@ -2,10 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { StarAnchorElement } from 'stars-ui';
 import { api } from '@/api/tauri';
 import { useStore } from '@/store/useStore';
-import { useSlotContributions } from '@/hooks/useSlotContributions';
+import type { LoadedSlotContribution } from '@/hooks/useSlotContributions';
 import { PluginSandbox } from './PluginSandbox';
 
 interface InputOverlayPluginHostProps {
+  handler?: LoadedSlotContribution;
   /** 征询交互显示时让位：覆盖层隐藏但插件实例保持挂载。 */
   suppressed?: boolean;
   /** 显隐变化；visible 时附带插件申请的底栏提示文案。 */
@@ -22,11 +23,9 @@ interface InputOverlayPluginHostProps {
  * 记录；切换会话即回到该会话自己的状态，不解析插件业务。
  */
 export function InputOverlayPluginHost({
-  suppressed = false,
+  handler, suppressed = false,
   onVisibilityChange,
 }: InputOverlayPluginHostProps) {
-  const items = useSlotContributions('session.input-overlay');
-  const handler = items[0] ?? null;
   const activeSessionId = useStore((s) => s.activeSessionId);
   const newConversationId = useStore((s) => s.newConversationId);
   const currentSessionId = activeSessionId ?? newConversationId ?? null;

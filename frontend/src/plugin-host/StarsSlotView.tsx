@@ -8,7 +8,6 @@ import { bindTabPresentation, tabPresentationKey } from '@/components/tabPresent
 import { visibleTabRect } from '@/components/tabAnchor';
 import type { TabAnchor, TabPresentationHandler } from '../../../plugins/sdk/src/index';
 import { entryResourceResolver } from './tiangongBridgeAdapter';
-import { mountSharedComponent } from './sharedComponents';
 import { registerPluginBeforeClose } from './pluginBeforeClose';
 
 export type StarsMetaOp = 'insert' | 'replace' | 'layer';
@@ -182,7 +181,6 @@ export function buildStarsMountSpec(options: BuildStarsMountOptions): StarMount 
     isShadowHost
       ? {
           kind: 'shadow' as const,
-          mountComponent: mountSharedComponent,
           html,
           resolveResource: entryResourceResolver(pluginId, contributionId, options.instanceId),
           registerBeforeClose: options.instanceId

@@ -2,7 +2,7 @@ import { useState, KeyboardEvent, ClipboardEvent, DragEvent, useEffect, useLayou
 import type { ReactNode, SetStateAction } from 'react';
 import { selectCurrentInputCacheKey, selectCurrentInputCache, useStore } from '@/store/useStore';
 import { type MentionEditorHandle } from './MentionEditor';
-import { ComposerStats, ComposerActions, ComposerToolbar, ComposerEditor, ComposerFrame, MODEL_DEFAULT_VALUE, MOD_KEY_LABEL } from './ComposerParts';
+import { Composer, ComposerStats, MODEL_DEFAULT_VALUE, MOD_KEY_LABEL } from './ComposerParts';
 import { Paperclip, FolderOpen, Keyboard, ShieldCheck, ShieldOff, X, Unlock, AlertTriangle } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
@@ -29,7 +29,6 @@ import { mentionMarkFor, registerMentionMarks } from '@/utils/mentionMarks';
 import { selectDisplayGroups, selectableCandidates, isScanningPlaceholder, truncateMiddle } from '@/utils/mentionGroups';
 import { formatDuration } from './message/utils';
 import { useLiveSessionId, useLiveTps } from '@/hooks/useLiveTps';
-import { SessionInputPluginHost } from './SessionInputPluginHost';
 import { InputQueueBar } from './InputQueueBar';
 
 /** 输入框底栏的「速度 + token 用量」合并区域：同一行、一块区域。
@@ -99,9 +98,10 @@ const SLASH_COMMANDS: MentionCandidate[] = [  {
 ];
 
 export interface MessageInputProps {
+  content?: { status?: ReactNode; actions?: ReactNode; before?: ReactNode; after?: ReactNode };
   /** 征询交互覆盖整个输入区时为 true：输入区整体不可交互。 */
   interactionVisible?: boolean;
-  /** 输入覆盖层（`session.input-overlay`）接管编辑框时为 true：仅编辑框区域让位，
+  /** 输入覆盖层接管编辑框时为 true：仅编辑框区域让位，
    *  上方运行状态 / 模型选择与下方目录 / 用量信息保持可用。 */
   inputOverlayVisible?: boolean;
   /** 输入覆盖层宿主节点，渲染在编辑框区域内并与其同尺寸。 */
@@ -112,6 +112,7 @@ export interface MessageInputProps {
 }
 
 export function MessageInput({
+  content,
   interactionVisible = false,
   inputOverlayVisible = false,
   inputOverlay,
@@ -149,7 +150,6 @@ export function MessageInput({
   const setSessionCwd = useStore((state) => state.setSessionCwd);
   const reasoningEffort = useStore((state) => state.reasoningEffort);
   const setReasoningEffort = useStore((state) => state.setReasoningEffort);
-  const isComposingRef = useRef(false);
   const editorRef = useRef<MentionEditorHandle>(null);
   const inputAreaRef = useRef<HTMLDivElement>(null);
   const interactionContentRef = useRef<HTMLDivElement>(null);
@@ -176,40 +176,18 @@ export function MessageInput({
   trustModeRef.current = trustMode;
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
+  // 征询锁定整个输入区，编辑覆盖层只锁定编辑器（不能锁定覆盖层本身）。
   useLayoutEffect(() => {
-    const content = interactionContentRef.current;
-    if (!content) return;
-    if (interactionVisible) {
-      content.setAttribute('inert', '');
-      setMentionOpen(false);
-      setIsDraggingFiles(false);
-      const activeElement = document.activeElement;
-      if (activeElement instanceof HTMLElement && content.contains(activeElement)) {
-        activeElement.blur();
-      }
-    } else {
-      content.removeAttribute('inert');
-    }
-    return () => content.removeAttribute('inert');
-  }, [interactionVisible]);
-
-  // 输入覆盖层只接管编辑框：编辑框与按钮区置为 inert，覆盖层本身不受影响。
-  useLayoutEffect(() => {
-    const content = editorContentRef.current;
-    if (!content) return;
-    if (inputOverlayVisible) {
-      content.setAttribute('inert', '');
-      setMentionOpen(false);
-      setIsDraggingFiles(false);
-      const activeElement = document.activeElement;
-      if (activeElement instanceof HTMLElement && content.contains(activeElement)) {
-        activeElement.blur();
-      }
-    } else {
-      content.removeAttribute('inert');
-    }
-    return () => content.removeAttribute('inert');
-  }, [inputOverlayVisible]);
+    const frame = interactionContentRef.current;
+    const editor = editorContentRef.current;
+    frame?.toggleAttribute('inert', interactionVisible);
+    editor?.toggleAttribute('inert', inputOverlayVisible);
+    if (!interactionVisible && !inputOverlayVisible) return;
+    setMentionOpen(false);
+    setIsDraggingFiles(false);
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && (interactionVisible ? frame : editor)?.contains(active)) active.blur();
+  }, [interactionVisible, inputOverlayVisible]);
 
   // 外部请求聚焦输入框（如失败轮次的「补充说明后继续」）：只把焦点交回编辑器，
   // 不改草稿、不发送——补充说明沿用现有消息发送路径。
@@ -363,10 +341,7 @@ export function MessageInput({
   };
 
   // 当前会话是否空闲
-  const currentSessionStatus = isNewConversation
-    ? 'idle'
-    : currentSessionRunStatus || runStatus;
-  const isIdle = currentSessionStatus === 'idle';
+  const isIdle = currentRunStatus === 'idle';
   const editorBlocked = interactionVisible || inputOverlayVisible;
   const canSend = !editorBlocked
     && !isSending
@@ -841,21 +816,15 @@ export function MessageInput({
       closeMentionPanel();
       return;
     }
-    const isPlainEnter = e.key === 'Enter' && !e.shiftKey && !isComposingRef.current && !e.nativeEvent.isComposing && e.keyCode !== 229;
+    if (e.key !== 'Enter' || e.shiftKey) return;
     const selectedCommand = filteredCandidates[mentionIndex];
-    if (mentionOpen && completionMode === 'slash' && isPlainEnter && selectedCommand) {
+    if (mentionOpen && completionMode === 'slash' && selectedCommand) {
       e.preventDefault();
       selectCandidate(selectedCommand);
-      return;
-    }
-    if (e.key === 'Enter' && !e.shiftKey && !isComposingRef.current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+    } else if (!isIdle && !e.metaKey && !e.ctrlKey) {
+      // 普通回车排队，Cmd/Ctrl+Enter 仍由共享输入区立即发送。
       e.preventDefault();
-      // Cmd/Ctrl+Enter 立即投递（空闲发送、执行中引导）；执行中普通 Enter 排入队列。
-      if ((e.metaKey || e.ctrlKey) || isIdle) {
-        handleSend();
-      } else {
-        void handleEnqueue();
-      }
+      void handleEnqueue();
     }
   };
 
@@ -1034,58 +1003,125 @@ export function MessageInput({
   }, [onHeightChange]);
 
   return (
-    <ComposerFrame ref={containerRef} contentRef={interactionContentRef} hiddenFromAssistiveTech={interactionVisible}>
-        <div>
-            {/* 输入框上方：运行状态 + 思考强度 */}
-            <ComposerToolbar
-              liveDurationLabel={liveDurationLabel} busy={currentRunStatus !== 'idle'} runSummary={runSummary}
-              sessionModelRef={sessionModelRef} defaultModelLabel={defaultModelLabel} modelOptions={modelOptions}
-              modelSelectorDisabled={modelSelectorDisabled} modelSelectorTitle={modelSelectorTitle}
-              modelUnavailable={modelUnavailable} modelDisplay={modelDisplay}
-              onModelChange={handleSessionModelChange} onModelOpen={refreshModelOptions}
-              reasoningEffort={reasoningEffort} setReasoningEffort={setReasoningEffort}
-            >
-              {!compact && <SessionInputPluginHost slot="session.input-status" />}
-            </ComposerToolbar>
-            <SessionInputPluginHost slot="session.before-input" />
-            <InputQueueBar cacheKey={cacheKey} isIdle={isIdle} />
-            <div
-              ref={inputAreaRef}
-              className="relative"
-              onDragOver={handleDragOver}
-              onDragLeave={handleDragLeave}
-              onDrop={handleDrop}
-            >
-              {/* @提及补全面板：过滤词由面板内独立搜索框承载，不复用消息输入框 */}
-              {mentionOpen && (
-                <div
-                  ref={mentionRef}
-                  className="mention-completion-menu absolute bottom-full left-0 z-50 mb-1 max-h-80 w-[min(36rem,calc(100vw-2rem))] overflow-y-auto overflow-x-hidden rounded-md border bg-popover shadow-lg"
-                >
-                  {/* 吸顶：面板内容可滚动，搜索框必须始终可见（否则滚到长列表
-                      中部后就看不到当前过滤词，也不敢改） */}
-                  {completionMode === 'mention' && (
-                    <div className="sticky top-0 z-10 border-b bg-popover px-3 py-1.5">
-                      <input
-                        ref={mentionSearchRef}
-                        type="text"
-                        value={mentionFilter}
-                        onChange={(e) => { setMentionFilter(e.target.value); setMentionIndex(0); }}
-                        onKeyDown={handleMentionSearchKeyDown}
-                        placeholder="搜索技能 / 工具 / Agent / 文件…"
-                        aria-label="提及候选过滤"
-                        className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-                      />
-                    </div>
+    <Composer
+      containerRef={containerRef} contentRef={interactionContentRef} interactionVisible={interactionVisible}
+      editorRef={editorRef} editorContentRef={editorContentRef} overlayVisible={inputOverlayVisible}
+      overlay={<>
+        {isDraggingFiles && !inputOverlayVisible && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-md border border-dashed border-primary bg-background/80 text-sm text-primary">
+            松开添加文件
+          </div>
+        )}
+        {inputOverlay}
+      </>}
+      toolbar={{
+        liveDurationLabel, busy: !isIdle, runSummary, sessionModelRef, defaultModelLabel, modelOptions,
+        modelSelectorDisabled, modelSelectorTitle, modelUnavailable, modelDisplay,
+        onModelChange: handleSessionModelChange, onModelOpen: refreshModelOptions, reasoningEffort, setReasoningEffort,
+        children: !compact && content?.status,
+      }}
+      beforeInput={<>
+        {content?.before}
+        <InputQueueBar cacheKey={cacheKey} isIdle={isIdle} />
+      </>}
+      area={{ ref: inputAreaRef, onDragOver: handleDragOver, onDragLeave: handleDragLeave, onDrop: handleDrop }}
+      panel={mentionOpen && (
+        <div
+          ref={mentionRef}
+          className="mention-completion-menu absolute bottom-full left-0 z-50 mb-1 max-h-80 w-[min(36rem,calc(100vw-2rem))] overflow-y-auto overflow-x-hidden rounded-md border bg-popover shadow-lg"
+        >
+          {/* 吸顶：面板内容可滚动，搜索框必须始终可见（否则滚到长列表
+              中部后就看不到当前过滤词，也不敢改） */}
+          {completionMode === 'mention' && (
+            <div className="sticky top-0 z-10 border-b bg-popover px-3 py-1.5">
+              <input
+                ref={mentionSearchRef}
+                type="text"
+                value={mentionFilter}
+                onChange={(e) => { setMentionFilter(e.target.value); setMentionIndex(0); }}
+                onKeyDown={handleMentionSearchKeyDown}
+                placeholder="搜索技能 / 工具 / Agent / 文件…"
+                aria-label="提及候选过滤"
+                className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+              />
+            </div>
+          )}
+          {filteredCandidates.length === 0 ? (
+            <div className="px-3 py-3 text-center text-sm text-muted-foreground">
+              无匹配 · Enter 或 Esc 关闭
+            </div>
+          ) : completionMode === 'slash' ? (
+            // slash 命令：平铺渲染。标签完整显示（不截断），
+            // 描述允许换行，并用 title 提供 hover 全文提示。
+            filteredCandidates.map((c, i) => (
+              <button
+                key={c.value}
+                ref={(el) => { candidateRefs.current[i] = el; }}
+                className={`flex w-full items-start gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent ${
+                  i === mentionIndex ? 'bg-accent' : ''
+                }`}
+                onMouseDown={(e) => { e.preventDefault(); selectCandidate(c); }}
+                onMouseEnter={() => setMentionIndex(i)}
+              >
+                <Keyboard className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <span className="max-w-full whitespace-normal break-words font-medium">
+                    {c.label}
+                  </span>
+                  {c.hint && (
+                    <span
+                      className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground"
+                      title={c.hint}
+                    >
+                      {truncateMiddle(c.hint)}
+                    </span>
                   )}
-                  {filteredCandidates.length === 0 ? (
-                    <div className="px-3 py-3 text-center text-sm text-muted-foreground">
-                      无匹配 · Enter 或 Esc 关闭
-                    </div>
-                  ) : completionMode === 'slash' ? (
-                    // slash 命令：平铺渲染。标签完整显示（不截断），
-                    // 描述允许换行，并用 title 提供 hover 全文提示。
-                    filteredCandidates.map((c, i) => (
+                </div>
+              </button>
+            ))
+          ) : (
+            // mention：按组渲染（组标题 + 组内候选）
+            (() => {
+              let flatIndex = 0;
+              return filteredGroups.map((group) => (
+                <div key={group.kind}>
+                  <div className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {MENTION_GROUP_TITLES[group.kind] ?? group.label}
+                  </div>
+                  {group.candidates.map((c) => {
+                    // 索引建立中的占位候选：不可选中、不参与键盘导航，
+                    // 只作为提示行展示（避免把空结果误显示成"无匹配"）。
+                    if (isScanningPlaceholder(c)) {
+                      return (
+                        <div
+                          key={`${group.kind}-scanning`}
+                          className="flex w-full items-start gap-2 px-3 py-1.5 text-left text-sm text-muted-foreground"
+                        >
+                          <span
+                            className="mt-0.5 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-sm border text-[10px] font-semibold leading-none"
+                            aria-hidden="true"
+                          >
+                            {c.mark?.trim() || '…'}
+                          </span>
+                          <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span className="max-w-full whitespace-normal break-words font-medium">
+                              {c.label}
+                            </span>
+                            {c.hint && (
+                              <span
+                                className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground"
+                                title={c.hint}
+                              >
+                                {truncateMiddle(c.hint)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+                    const i = flatIndex++;
+                    const mark = c.mark?.trim() || mentionMarkFor(c.kind, c.value);
+                    return (
                       <button
                         key={c.value}
                         ref={(el) => { candidateRefs.current[i] = el; }}
@@ -1095,12 +1131,31 @@ export function MessageInput({
                         onMouseDown={(e) => { e.preventDefault(); selectCandidate(c); }}
                         onMouseEnter={() => setMentionIndex(i)}
                       >
-                        <Keyboard className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        {/* 标记字符与气泡 chip 同源（插件提供）；未提供标记时不显示 */}
+                        {mark && (
+                          <span
+                            className={`mt-0.5 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-sm border text-[10px] font-semibold leading-none ${MENTION_KIND_BADGE_CLASS[c.kind] ?? MENTION_KIND_BADGE_CLASS.plugin}`}
+                            aria-hidden="true"
+                          >
+                            {mark}
+                          </span>
+                        )}
                         <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          {/* 主体完整显示：不截断，放不下就换行——截断后
+                              用户无法确认选中的是哪一个 */}
                           <span className="max-w-full whitespace-normal break-words font-medium">
                             {c.label}
                           </span>
+                          {c.kind === 'skill' && c.value.includes('@') && (
+                            <span className="whitespace-nowrap text-xs text-muted-foreground">
+                              {c.value.replace(/^@/, '')}
+                            </span>
+                          )}
                           {c.hint && (
+                            // 头尾截断：保留主体与收尾信息，中间省略；
+                            // 单行不换行，全文靠 title 的 hover 提示读。
+                            // truncate 是兜底：主轴被 label/技能名挤占时，
+                            // 由 CSS 裁掉并补省略号，绝不允许冲出面板边界。
                             <span
                               className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground"
                               title={c.hint}
@@ -1110,267 +1165,151 @@ export function MessageInput({
                           )}
                         </div>
                       </button>
-                    ))
-                  ) : (
-                    // mention：按组渲染（组标题 + 组内候选）
-                    (() => {
-                      let flatIndex = 0;
-                      return filteredGroups.map((group) => (
-                        <div key={group.kind}>
-                          <div className="px-3 pt-1.5 pb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                            {MENTION_GROUP_TITLES[group.kind] ?? group.label}
-                          </div>
-                          {group.candidates.map((c) => {
-                            // 索引建立中的占位候选：不可选中、不参与键盘导航，
-                            // 只作为提示行展示（避免把空结果误显示成"无匹配"）。
-                            if (isScanningPlaceholder(c)) {
-                              return (
-                                <div
-                                  key={`${group.kind}-scanning`}
-                                  className="flex w-full items-start gap-2 px-3 py-1.5 text-left text-sm text-muted-foreground"
-                                >
-                                  <span
-                                    className="mt-0.5 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-sm border text-[10px] font-semibold leading-none"
-                                    aria-hidden="true"
-                                  >
-                                    {c.mark?.trim() || '…'}
-                                  </span>
-                                  <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                    <span className="max-w-full whitespace-normal break-words font-medium">
-                                      {c.label}
-                                    </span>
-                                    {c.hint && (
-                                      <span
-                                        className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground"
-                                        title={c.hint}
-                                      >
-                                        {truncateMiddle(c.hint)}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              );
-                            }
-                            const i = flatIndex++;
-                            const mark = c.mark?.trim() || mentionMarkFor(c.kind, c.value);
-                            return (
-                              <button
-                                key={c.value}
-                                ref={(el) => { candidateRefs.current[i] = el; }}
-                                className={`flex w-full items-start gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent ${
-                                  i === mentionIndex ? 'bg-accent' : ''
-                                }`}
-                                onMouseDown={(e) => { e.preventDefault(); selectCandidate(c); }}
-                                onMouseEnter={() => setMentionIndex(i)}
-                              >
-                                {/* 标记字符与气泡 chip 同源（插件提供）；未提供标记时不显示 */}
-                                {mark && (
-                                  <span
-                                    className={`mt-0.5 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-sm border text-[10px] font-semibold leading-none ${MENTION_KIND_BADGE_CLASS[c.kind] ?? MENTION_KIND_BADGE_CLASS.plugin}`}
-                                    aria-hidden="true"
-                                  >
-                                    {mark}
-                                  </span>
-                                )}
-                                <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                  {/* 主体完整显示：不截断，放不下就换行——截断后
-                                      用户无法确认选中的是哪一个 */}
-                                  <span className="max-w-full whitespace-normal break-words font-medium">
-                                    {c.label}
-                                  </span>
-                                  {c.kind === 'skill' && c.value.includes('@') && (
-                                    <span className="whitespace-nowrap text-xs text-muted-foreground">
-                                      {c.value.replace(/^@/, '')}
-                                    </span>
-                                  )}
-                                  {c.hint && (
-                                    // 头尾截断：保留主体与收尾信息，中间省略；
-                                    // 单行不换行，全文靠 title 的 hover 提示读。
-                                    // truncate 是兜底：主轴被 label/技能名挤占时，
-                                    // 由 CSS 裁掉并补省略号，绝不允许冲出面板边界。
-                                    <span
-                                      className="min-w-0 flex-1 truncate text-xs leading-4 text-muted-foreground"
-                                      title={c.hint}
-                                    >
-                                      {truncateMiddle(c.hint)}
-                                    </span>
-                                  )}
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ));
-                    })()
-                  )}
+                    );
+                  })}
                 </div>
-              )}
-
-              {/* 编辑框内容：输入覆盖层显示时整体 inert 且不可见（不设定位，按钮区仍相对
-                  外层定位）。覆盖层期间草稿仍可能带附件（如语音消息发送事务中），附件
-                  行不渲染：否则会撑高输入区，移除按钮（-top 偏移）还会探出覆盖层。 */}
-              <div ref={editorContentRef} className={inputOverlayVisible ? 'invisible' : undefined}>
-              {attachments.length > 0 && !inputOverlayVisible && (
-                <div className="mb-2 flex flex-wrap items-center gap-2">
-                  {attachments.map(item => (
-                    item.kind === 'image' ? (
-                      <span
-                        key={(item.original_name ?? '') + item.source.slice(0, 40)}
-                        className="relative inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md border bg-muted/40"
-                        title={item.original_name ?? item.source}
-                      >
-                        <img
-                          src={resolveAttachmentUrl(item.source)}
-                          alt={item.original_name ?? '附件'}
-                          className="h-10 w-10 rounded object-cover"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => removeAttachment(item.source)}
-                          className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border bg-background text-muted-foreground hover:text-foreground"
-                          title="移除附件"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      </span>
-                    ) : (
-                      <span
-                        key={(item.original_name ?? '') + item.source.slice(0, 40)}
-                        className="relative inline-flex h-11 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 text-xs"
-                        title={item.original_name ?? item.source}
-                      >
-                        <Paperclip className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">
-                          {(item.original_name ?? item.source).length > 3
-                            ? (item.original_name ?? item.source).slice(0, 3) + '…'
-                            : (item.original_name ?? item.source)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => removeAttachment(item.source)}
-                          className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border bg-background text-muted-foreground hover:text-foreground"
-                          title="移除附件"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      </span>
-                    )
-                  ))}
-                </div>
-              )}
-
-              <ComposerEditor
-                ref={editorRef}
-                value={inputContent}
-                onChange={handleInputChange}
-                onKeyDown={handleKeyDown}
-                onPaste={handlePaste}
-                onCompositionStart={() => { isComposingRef.current = true; }}
-                onCompositionEnd={() => {
-                  setTimeout(() => { isComposingRef.current = false; }, 0);
-                }}
-                onBlur={(e) => {
-                  // 焦点移进面板（搜索框/候选按钮）不关闭；移到别处才关。
-                  const next = e.relatedTarget as Node | null;
-                  if (next && mentionRef.current?.contains(next)) return;
-                  setTimeout(() => setMentionOpen(false), 150);
-                }}
-                disabled={!cacheKey}
-                placeholder={
-                  isIdle
-                    ? '输入消息... (Enter 发送，@ 引用 Skill/MCP)'
-                    : `追加指示... (Enter 排队，${MOD_KEY_LABEL} 立即引导)`
-                }
-              />
-              {isDraggingFiles && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-md border border-dashed border-primary bg-background/80 text-sm text-primary">
-                  松开添加文件
-                </div>
-              )}
-              {/* 按钮区域 */}
-              <ComposerActions isIdle={isIdle} canSend={canSend} disabled={!cacheKey}
-                handleSend={handleSend} handleCancel={handleCancel} handleAttachFiles={handleAttachFiles}>
-                <SessionInputPluginHost slot="session.input-action" />
-                {isRemoteHost() && (
-                  <input
-                    ref={remoteFileInputRef}
-                    type="file"
-                    multiple
-                    hidden
-                    accept="image/*,audio/*,video/*,.pdf,.docx,.xlsx,.pptx,.txt,.md,.json,.csv"
-                    onChange={(e) => { void handleRemoteFiles(e); }}
-                  />
-                )}
-              </ComposerActions>
-              </div>
-              {inputOverlay}
-            </div>
-            <div className="mt-1.5 flex items-center justify-between gap-2">
-              <SessionInputPluginHost slot="session.after-input" />
-              <div className="ml-auto flex flex-1 items-center justify-between text-xs text-muted-foreground">
-                <div className="flex items-center gap-3 min-w-0">
-                  <button
-                    onClick={handleChangeCwd}
-                    disabled={!isIdle || isRemoteHost() || (!!hasConversation && !sessionCwd)}
-                    className={`flex items-center gap-1 hover:text-foreground transition-colors disabled:opacity-50 disabled:cursor-default disabled:hover:text-muted-foreground shrink-0 ${compact ? '' : 'truncate max-w-[300px]'}`}
-                    title={openableCwd ? `点击打开目录：${openableCwd}` : hasConversation ? '当前对话未设置目录' : sessionCwd || '点击设置对话目录'}
-                  >
-                    <FolderOpen className="w-3 h-3 shrink-0" />
-                    {!compact && <span className="truncate">{displayCwd || '设置对话目录'}</span>}
-                  </button>
-                </div>
-              <div className="ml-auto flex items-center gap-2 shrink-0">
-                <TokenStatsBlock compact={compact} />
-                {sandboxState?.status === 'failed' && !isRemoteHost() && (
-                  <button
-                    onClick={() => setPendingSettingsTab('sandbox')}
-                    className="flex items-center gap-1 text-amber-500 transition-colors hover:text-amber-400"
-                    title={
-                      sandboxState.failure
-                        ? `沙箱程序无效：${sandboxState.failure}。插件工具暂不可用，点击前往设置修复`
-                        : '沙箱程序无效，插件工具暂不可用，点击前往设置修复'
-                    }
-                  >
-                    <AlertTriangle className="w-3 h-3" />
-                    <span>沙箱无效</span>
-                  </button>
-                )}
-                {sandboxDisabled === true && !isRemoteHost() && (
-                  <button
-                    onClick={() => setPendingSettingsTab('sandbox')}
-                    className="flex items-center gap-1 text-red-500 transition-colors hover:text-red-400"
-                    title="按需进程沙箱已关闭：终端、命令及其他按需 Sidecar 以完整用户权限启动，点击前往设置重新开启"
-                  >
-                    <Unlock className="w-3 h-3" />
-                    <span>沙箱关</span>
-                  </button>
-                )}
+              ));
+            })()
+          )}
+        </div>
+      )}
+      attachments={attachments.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          {attachments.map(item => (
+            item.kind === 'image' ? (
+              <span
+                key={(item.original_name ?? '') + item.source.slice(0, 40)}
+                className="relative inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md border bg-muted/40"
+                title={item.original_name ?? item.source}
+              >
+                <img
+                  src={resolveAttachmentUrl(item.source)}
+                  alt={item.original_name ?? '附件'}
+                  className="h-10 w-10 rounded object-cover"
+                />
                 <button
-                  onClick={toggleTrustMode}
-                  className={`flex items-center gap-1 transition-colors ${
-                    trustMode === 'supervised'
-                      ? 'text-amber-500 hover:text-amber-400'
-                      : 'hover:text-foreground'
-                  }`}
-                  title={trustMode === 'supervised' ? '监督模式（高风险操作需确认）' : '完全信任模式（自动执行）'}
+                  type="button"
+                  onClick={() => removeAttachment(item.source)}
+                  className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border bg-background text-muted-foreground hover:text-foreground"
+                  title="移除附件"
                 >
-                  {trustMode === 'supervised' ? (
-                    <><ShieldCheck className="w-3 h-3" /><span>监督</span></>
-                  ) : (
-                    <><ShieldOff className="w-3 h-3" /><span>信任</span></>
-                  )}
+                  <X className="h-2.5 w-2.5" />
                 </button>
-                <span>
-                  {inputOverlayVisible && inputOverlayHint
-                    ? inputOverlayHint
-                    : isIdle
-                      ? 'Enter 发送 · Shift+Enter 换行'
-                      : `Enter 排队 · ${MOD_KEY_LABEL} 立即引导 · Shift+Enter 换行`}
+              </span>
+            ) : (
+              <span
+                key={(item.original_name ?? '') + item.source.slice(0, 40)}
+                className="relative inline-flex h-11 shrink-0 items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 text-xs"
+                title={item.original_name ?? item.source}
+              >
+                <Paperclip className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  {(item.original_name ?? item.source).length > 3
+                    ? (item.original_name ?? item.source).slice(0, 3) + '…'
+                    : (item.original_name ?? item.source)}
                 </span>
-              </div>
-              </div>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => removeAttachment(item.source)}
+                  className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border bg-background text-muted-foreground hover:text-foreground"
+                  title="移除附件"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            )
+          ))}
+        </div>
+      )}
+      editor={{
+        value: inputContent, onChange: handleInputChange, onKeyDown: handleKeyDown, onPaste: handlePaste,
+        onBlur(e) {
+          if (mentionRef.current?.contains(e.relatedTarget as Node | null)) return;
+          setTimeout(() => setMentionOpen(false), 150);
+        },
+        placeholder: isIdle ? '输入消息... (Enter 发送，@ 引用 Skill/MCP)' : `追加指示... (Enter 排队，${MOD_KEY_LABEL} 立即引导)`,
+      }}
+      actions={{
+        isIdle, canSend, disabled: !cacheKey, handleSend, handleCancel, handleAttachFiles,
+        children: <>
+          {content?.actions}
+          {isRemoteHost() && (
+            <input
+              ref={remoteFileInputRef}
+              type="file"
+              multiple
+              hidden
+              accept="image/*,audio/*,video/*,.pdf,.docx,.xlsx,.pptx,.txt,.md,.json,.csv"
+              onChange={(e) => { void handleRemoteFiles(e); }}
+            />
+          )}
+        </>,
+      }}
+      footer={<>
+        {content?.after}
+        <div className="ml-auto flex flex-1 items-center justify-between text-xs text-muted-foreground">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              onClick={handleChangeCwd}
+              disabled={!isIdle || isRemoteHost() || (!!hasConversation && !sessionCwd)}
+              className={`flex items-center gap-1 hover:text-foreground transition-colors disabled:opacity-50 disabled:cursor-default disabled:hover:text-muted-foreground shrink-0 ${compact ? '' : 'truncate max-w-[300px]'}`}
+              title={openableCwd ? `点击打开目录：${openableCwd}` : hasConversation ? '当前对话未设置目录' : sessionCwd || '点击设置对话目录'}
+            >
+              <FolderOpen className="w-3 h-3 shrink-0" />
+              {!compact && <span className="truncate">{displayCwd || '设置对话目录'}</span>}
+            </button>
           </div>
-    </ComposerFrame>
+        <div className="ml-auto flex items-center gap-2 shrink-0">
+          <TokenStatsBlock compact={compact} />
+          {sandboxState?.status === 'failed' && !isRemoteHost() && (
+            <button
+              onClick={() => setPendingSettingsTab('sandbox')}
+              className="flex items-center gap-1 text-amber-500 transition-colors hover:text-amber-400"
+              title={
+                sandboxState.failure
+                  ? `沙箱程序无效：${sandboxState.failure}。插件工具暂不可用，点击前往设置修复`
+                  : '沙箱程序无效，插件工具暂不可用，点击前往设置修复'
+              }
+            >
+              <AlertTriangle className="w-3 h-3" />
+              <span>沙箱无效</span>
+            </button>
+          )}
+          {sandboxDisabled === true && !isRemoteHost() && (
+            <button
+              onClick={() => setPendingSettingsTab('sandbox')}
+              className="flex items-center gap-1 text-red-500 transition-colors hover:text-red-400"
+              title="按需进程沙箱已关闭：终端、命令及其他按需 Sidecar 以完整用户权限启动，点击前往设置重新开启"
+            >
+              <Unlock className="w-3 h-3" />
+              <span>沙箱关</span>
+            </button>
+          )}
+          <button
+            onClick={toggleTrustMode}
+            className={`flex items-center gap-1 transition-colors ${
+              trustMode === 'supervised'
+                ? 'text-amber-500 hover:text-amber-400'
+                : 'hover:text-foreground'
+            }`}
+            title={trustMode === 'supervised' ? '监督模式（高风险操作需确认）' : '完全信任模式（自动执行）'}
+          >
+            {trustMode === 'supervised' ? (
+              <><ShieldCheck className="w-3 h-3" /><span>监督</span></>
+            ) : (
+              <><ShieldOff className="w-3 h-3" /><span>信任</span></>
+            )}
+          </button>
+          <span>
+            {inputOverlayVisible && inputOverlayHint
+              ? inputOverlayHint
+              : isIdle
+                ? 'Enter 发送 · Shift+Enter 换行'
+                : `Enter 排队 · ${MOD_KEY_LABEL} 立即引导 · Shift+Enter 换行`}
+          </span>
+        </div>
+        </div>
+      </>}
+    />
   );
 }

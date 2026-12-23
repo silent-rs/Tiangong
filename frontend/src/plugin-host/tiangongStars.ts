@@ -7,6 +7,7 @@ import {
   type StarsEngine,
 } from 'stars-ui';
 import { createContext } from 'react';
+import { mountComposer } from './sharedComponents';
 import { createStarsContributions } from './starsContributions';
 import { collectHostTokens } from '@/components/pluginHostContext';
 import { createTiangongBridgeAdapter } from './tiangongBridgeAdapter';
@@ -160,6 +161,7 @@ export async function attachTiangongStars(
     name: `tiangong-${role}`,
     signal,
     rootAnchor: 'app.root',
+    components: { 'chat.composer': mountComposer },
     targetAliases: TIANGONG_TARGET_ALIASES,
     protectedSelectors: TIANGONG_PROTECTED_SELECTORS,
     // 只认 React 交给宿主的实际节点，HTML Meta、同名锚点和 DOM 属性不能自行授权。

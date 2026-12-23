@@ -20,6 +20,22 @@ export interface ReactRootLike {
   unmount(): void;
 }
 
+/** 框架视图与受控组件共用根生命周期；不要向独立组件注入插件桥接上下文。 */
+export function mountReactView<View>(container: Element, create: (el: Element) => {
+  render(view: View): void; unmount(): void;
+}) {
+  const root = create(container);
+  let disposed = false;
+  return {
+    update(view: View) { if (!disposed) root.render(view); },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      root.unmount();
+    },
+  };
+}
+
 export interface ReactAdapterRuntime {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown;
   createRoot(container: Element): ReactRootLike;
@@ -52,20 +68,10 @@ export function createReactAdapter<ComponentType = unknown>(
   const base = createFrameworkAdapter<ComponentType>({
     rootAttr: 'data-star-react-root',
     mount(container, Component, props) {
-      const root = runtime.createRoot(container);
-      root.render(runtime.createElement(Component, props));
-      return {
-        update(nextProps) {
-          root.render(runtime.createElement(Component, nextProps));
-        },
-        unmount() {
-          try {
-            root.unmount();
-          } catch {
-            // ignore unmount race
-          }
-        },
-      };
+      const view = mountReactView(container, el => runtime.createRoot(el));
+      const update = (next: Record<string, unknown>) => view.update(runtime.createElement(Component, next));
+      update(props);
+      return { update, unmount: view.dispose };
     },
   });
 

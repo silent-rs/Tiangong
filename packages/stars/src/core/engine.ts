@@ -1,5 +1,6 @@
 import type {
   AnchorContext,
+  HostComponent,
   BridgeAdapter,
   BridgeCallContext,
   CommandDescriptor,
@@ -87,6 +88,7 @@ export interface ManagedRuntimeBridgeClient extends RuntimeBridgeClient {
  */
 export class StarsEngine {
   readonly hostId?: string;
+  readonly components: ReadonlyMap<string, HostComponent>;
   readonly scopeKey?: string;
   readonly singleTargets = new Set<string>();
   readonly anchorAttribute: string;
@@ -136,6 +138,7 @@ export class StarsEngine {
 
   constructor(options: StarsEngineOptions = {}) {
     this.hostId = options.hostScope?.id;
+    this.components = new Map(Object.entries(options.components ?? {}));
     this.scopeKey = options.hostScope?.key;
     this.anchorAttribute = options.anchorAttribute ?? 'data-star-anchor';
     this.rootAnchor = options.rootAnchor ?? 'app.root';
