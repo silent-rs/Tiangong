@@ -1,19 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Stars, type StarsHost, type HostComponent } from '../src';
+import { Stars, type StarsHost } from '../src';
 
 let host: StarsHost;
-const release = vi.fn();
-const editor: HostComponent = (node, provider) => {
-  node.innerHTML = '<button class="send"></button>';
-  const button = node.querySelector('button')!;
-  button.onclick = () => (provider as { send(text: string): void }).send(button.textContent!);
-  return { update(value) { button.textContent = String(value); }, dispose: release };
-};
 const q = (css: string) => document.querySelector<HTMLElement>(css)!;
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const original = '<section id="editor"><textarea></textarea><button class="send"><i></i></button></section>';
-const slot = '<slot name="input" ref="@editor"></slot>';
-const events = '<star-event target="input:.send" type="click" mode="redirect" command="test.send"></star-event>';
+const events = '<star-event target="host:#editor .send" type="click" op="redirect" command="test.send"></star-event>';
 function install(html: string, id = 'demo') {
   return host.install({ id, trust: 'trusted', mounts: [{
     id: `${id}.view`, anchor: 'demo.panel', selector: '#panel', op: 'insert', position: 'append',
@@ -22,8 +14,7 @@ function install(html: string, id = 'demo') {
 }
 beforeEach(async () => {
   document.body.innerHTML = `<main>${original}<div id="panel"></div></main>`;
-  release.mockClear();
-  host = await Stars.attach('main', { components: { editor }, targetAliases: { editor: '#editor' }, protectedSelectors: ['.locked'] });
+  host = await Stars.attach('main', { targetAliases: { editor: '#editor' }, protectedSelectors: ['.locked'] });
 });
 afterEach(() => { host.dispose(); document.body.replaceChildren(); });
 
@@ -32,7 +23,7 @@ describe('根接入 UI 引用与事件路由', () => {
     const send = vi.fn(), native = vi.fn();
     host.engine.commands.registerHost('test.send', send);
     q('main').onclick = native;
-    const stop = install(slot + events + '<template target="input:.send" op="before"><b>附加</b></template>');
+    const stop = install(events + '<template target="host:#editor .send" op="before"><b>附加</b></template>');
     q('i').click();
     expect([send.mock.calls.length, native.mock.calls.length]).toEqual([1, 0]);
     q('#editor').outerHTML = original;
@@ -55,7 +46,7 @@ describe('根接入 UI 引用与事件路由', () => {
   it('只接管普通 Enter，保留输入法、换行、快捷键和禁用态', () => {
     const send = vi.fn();
     host.engine.commands.registerHost('test.send', send);
-    install(slot + '<star-event target="input:textarea" type="keydown" key="Enter" mode="replace" command="test.send"></star-event>');
+    install('<star-event target="host:#editor textarea" type="keydown" key="Enter" op="replace" command="test.send"></star-event>');
     const enter = (opts: KeyboardEventInit) => q('textarea').dispatchEvent(new KeyboardEvent('keydown', {
       bubbles: true, cancelable: true, key: 'Enter', ...opts,
     }));
@@ -68,11 +59,11 @@ describe('根接入 UI 引用与事件路由', () => {
   it('高优先级独占，卸载后回到下一条；before 可同步取消，after 不在卸载后执行', async () => {
     const order: string[] = [];
     for (const action of ['low', 'high', 'after']) host.engine.commands.registerHost(`test.${action}`, () => order.push(action));
-    const click = (mode: string, action: string, priority: number) =>
-      `<star-event target="host:.send" type="click" mode="${mode}" command="test.${action}" priority="${priority}"></star-event>`;
+    const click = (op: string, action: string, priority: number) =>
+      `<star-event target="host:.send" type="click" op="${op}" command="test.${action}" priority="${priority}"></star-event>`;
     install(click('replace', 'low', 1) + click('after', 'after', 0));
     const high = install(click('replace', 'high', 5), 'second');
-    const block = install(`<star-event target="host:.send" type="click" mode="before" handler="stop"></star-event>
+    const block = install(`<star-event target="host:.send" type="click" op="before" handler="stop"></star-event>
       <script>starsUI.handlers({stop: event => event.cancel()})</script>`, 'third');
     q('i').click();
     expect(order).toEqual([]);
@@ -88,7 +79,7 @@ describe('根接入 UI 引用与事件路由', () => {
   it('多匹配暂停，拒绝越过子 Host、密码及受保护区域', async () => {
     const send = vi.fn();
     host.engine.commands.registerHost('test.send', send);
-    install(slot + events);
+    install(events.replace('#editor .send', '@editor'));
     q('#editor').className = 'locked';
     q('i').click();
     q('#editor').className = '';
@@ -113,7 +104,7 @@ describe('根接入 UI 引用与事件路由', () => {
     const originalParent = node.parentElement;
     const input = q('textarea') as HTMLTextAreaElement;
     input.value = '草稿';
-    const stop = install('<slot name="input" mode="project" ref="#editor"></slot><template target="input:.send" op="hide"></template>');
+    const stop = install('<div id="dock"></div><template target="host:#editor" op="project" to="self:#dock"></template><template target="host:#editor .send" op="hide"></template>');
     expect(node.style.position).toBe('fixed');
     expect(q('.send').style.display).toBe('none');
     expect(node.parentElement).toBe(originalParent);
@@ -124,29 +115,12 @@ describe('根接入 UI 引用与事件路由', () => {
     expect(q('.send').style.display).toBe('');
     expect(input.value).toBe('草稿');
   });
-  it('独立实例的动作、状态、内部扩展和释放不影响宿主', () => {
-    const send = vi.fn();
-    host.engine.commands.registerHost('test.send', send);
-    const stop = install(`<slot name="v" ref="@editor" mode="instance" on:send="test.send"></slot>
-      <template target="v:.send" op="after"><b>新增</b></template>
-      <script>starsUI.bind('v', {}, '独立草稿');</script>`);
-
-    q('#panel button').click();
-    q('#editor button').click();
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0][0]).toBe('独立草稿');
-    expect(q('#editor b')).toBeNull();
-    expect(q('#panel b')).not.toBeNull();
-    stop();
-    expect(release).toHaveBeenCalledOnce();
-  });
 });
-
 it('同名替换不递归命中自己，once 在宿主重绘后也不复活', async () => {
   const send = vi.fn();
   host.engine.commands.registerHost('test.send', send);
-  const stop = install(slot + `<template target="input:.send" op="replace"><button class="send">替代</button></template>
-    <star-event target="input:.send" type="click" mode="replace" once command="test.send"></star-event>`);
+  const stop = install(`<template target="host:#editor .send" op="replace"><button class="send">替代</button></template>
+    <star-event target="host:#editor .send" type="click" op="replace" once command="test.send"></star-event>`);
   await tick();
   expect(document.querySelectorAll('#editor .send')).toHaveLength(2);
   q('#editor [data-stars-internal] button').click();
@@ -162,7 +136,7 @@ it('接管失败不重放宿主发送，撤销视图后下一次操作才交还�
   const native = vi.fn();
   q('.send').onclick = native;
   host.engine.commands.registerHost('test.send', () => { throw Error('发送失败'); });
-  install(slot + events);
+  install(events);
   q('.send').click();
   await tick();
   expect(native).not.toHaveBeenCalled();
@@ -171,20 +145,62 @@ it('接管失败不重放宿主发送，撤销视图后下一次操作才交还�
   expect(native).toHaveBeenCalledOnce();
 });
 
-it.each(['missing', 'constructor', '__proto__'])('根部未注册的组件 %s 不会实例化', async name => {
-  install(`<slot name="v" ref="@${name}" mode="instance"></slot><script>starsUI.bind('v', {}, 'draft');</script>`);
+it.each([
+  '<slot name="host" ref="#editor"></slot>',
+  '<slot name="self" ref="#editor"></slot>',
+  '<slot name="a" ref="#editor"></slot><slot name="a" ref="#editor"></slot>',
+  '<slot name="a" mode="target" ref="#editor"></slot>',
+  '<star-event target="host:.send" type="click" mode="replace" command="test.send"></star-event>',
+  '<star-event target="unknown:.send" type="click" op="replace" command="test.send"></star-event>',
+  '<template target="self:#editor" op="project" to="self:#dock"></template>',
+])('拒绝无效作用域或旧声明，不降级成旁听或修改原件：%s', async markup => {
+  const send = vi.fn(), native = vi.fn();
+  host.engine.commands.registerHost('test.send', send);
+  q('.send').onclick = native;
+  install(events + markup);
   await tick();
   expect(host.engine.getFault('demo.view')?.code).toBe('runtime-error');
-  expect(q('#panel [data-stars-component]')).toBeNull();
-  expect(release).not.toHaveBeenCalled();
+  q('.send').click();
+  expect(native).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
 });
 
-it('同一绑定不能被两个实例接管，失败后只释放已创建的实例', async () => {
-  install(`<slot name="first" ref="@editor" mode="instance" bind="draft"></slot>
-    <slot name="second" ref="@editor" mode="instance" bind="draft"></slot>
-    <script>starsUI.bind('draft', {}, '一份草稿');</script>`);
+it('投射等待唯一的目标；移除、重建目标及卸载时归还原件', async () => {
+  const source = q('#editor');
+  const stop = install('<template target="host:#editor" op="project" to="self:div"></template>');
+  const shadow = q('[data-star-shadow-host]').shadowRoot!;
+  expect(source.style.position).toBe('');
+  const dock = document.createElement('div');
+  shadow.append(dock);
   await tick();
-  expect(host.engine.getFault('demo.view')?.code).toBe('runtime-error');
-  expect(q('#panel [data-stars-component]')).toBeNull();
-  expect(release).toHaveBeenCalledOnce();
+  expect(source.style.position).toBe('fixed');
+  expect(dock.childElementCount).toBe(1);
+  dock.remove();
+  await tick();
+  expect(source.style.position).toBe('');
+  expect(dock.childElementCount).toBe(0);
+  shadow.append(document.createElement('div'));
+  await tick();
+  expect(source.style.position).toBe('fixed');
+  stop();
+  expect(source.style.position).toBe('');
+  expect(q('[data-stars-internal="placeholder"]')).toBeNull();
+});
+
+it('原位插入的同名按钮仅由所属插件处理，不触发另一个插件的祖先路由', async () => {
+  const inserted = vi.fn(), observed = vi.fn();
+  host.engine.commands.registerHost('test.inserted', inserted);
+  host.engine.commands.registerHost('test.observed', observed);
+  install('<star-event target="host:#editor" type="click" command="test.observed"></star-event>');
+  const stop = install(`<template target="host:.send" op="before"><button class="send">新增</button></template>
+    <star-event target="host:.send" type="click" op="replace" command="test.inserted"></star-event>`, 'extra');
+  await tick();
+  q('[data-stars-internal="patch"] button').click();
+  expect(inserted).toHaveBeenCalledOnce();
+  expect(observed).not.toHaveBeenCalled();
+  q('i').click();
+  expect(observed).toHaveBeenCalledOnce();
+  expect(inserted).toHaveBeenCalledOnce();
+  stop();
+  expect(document.querySelectorAll('.send')).toHaveLength(1);
 });

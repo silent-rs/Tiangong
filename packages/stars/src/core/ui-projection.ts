@@ -1,8 +1,8 @@
 // A live DOM node stays under its original owner. Only the measured presentation changes.
 const projected = new WeakSet<HTMLElement>();
-export function project(source: HTMLElement, slot: HTMLSlotElement) {
+export function project(source: HTMLElement, dockTarget: HTMLElement) {
   if (projected.has(source)) throw Error('Stars projection already active');
-  if (source.contains(slot.getRootNode() instanceof ShadowRoot ? (slot.getRootNode() as ShadowRoot).host : slot)) {
+  if (source.contains(dockTarget.getRootNode() instanceof ShadowRoot ? (dockTarget.getRootNode() as ShadowRoot).host : dockTarget)) {
     throw Error('Recursive Stars projection');
   }
   projected.add(source);
@@ -16,8 +16,10 @@ export function project(source: HTMLElement, slot: HTMLSlotElement) {
   placeholder.setAttribute('aria-hidden', 'true');
   placeholder.style.height = `${source.getBoundingClientRect().height}px`;
   const dock = document.createElement('div');
+  // Keep our measuring element out of selectors such as self:div.
+  dock.dataset.starsInternal = 'dock';
   dock.style.minHeight = placeholder.style.height;
-  slot.append(dock);
+  dockTarget.append(dock);
   source.before(placeholder);
   function sync() {
     const rect = dock.getBoundingClientRect();

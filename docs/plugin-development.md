@@ -939,25 +939,33 @@ Hook 回报支持四种状态，按正文开头的状态词识别：`任务完�
 - 附加信息默认折叠，收起状态下预览开头少量文字。
 - 卡片上的复制按钮始终复制**完整原始消息**（含前缀与全部标记）。
 
-## 繁星：按需复用已有输入区
+## 繁星：用独立 DOM 副本提供输入区
 
-受信任的 Shadow 贡献可通过命名 Slot 声明独立输入区。天工在窗口根部 `Stars.attach` 时只注册一次 `chat.composer`。插件自行管理草稿与发送，不读取普通会话的 Store、工作区或附件。iframe 不提供此能力。
+受信任的 Shadow 视图可以用 `<slot name="input" ref="@chat.composer">` 引用当前窗口的会话编辑器。`@chat.composer` 是宿主 DOM 别名，不是 React 组件。繁星将带 `role="textbox"` 的可编辑区重建为空白 `textarea`，不带入宿主草稿、提及节点、模型选择器、已有插件或事件。找不到唯一来源时只显示插槽的后备内容。iframe 不提供此能力。
 
 ```html
-<slot name="input" ref="@chat.composer" mode="instance"></slot>
-<template target="input:[data-composer-actions]" op="prepend">
-  <button type="button" class="phrase">快捷短语</button>
-</template>
-<star-event target="input:.phrase" type="click" mode="replace" handler="phrase"></star-event>
+<slot name="input" ref="@chat.composer">等待会话输入框</slot>
+<star-bind target="input:textarea" field="text"></star-bind>
+<star-bind target="input:textarea" field="label" property="label"></star-bind>
+<button type="button" id="phrase">快捷短语</button>
+<button type="button" id="send">发送</button>
+<output aria-live="polite"></output>
+<star-event target="self:#phrase" type="click" op="replace" handler="phrase"></star-event>
+<star-event target="self:#send" type="click" op="replace" handler="send"></star-event>
+<star-event target="input:textarea" type="keydown" key="Enter" op="replace" handler="send"></star-event>
 <script>
-  const state = { text: '', busy: false, disabled: false, models: [], model: '', effort: 'medium' };
-  const update = patch => starsUI.update('input', { ...Object.assign(state, patch) });
-  starsUI.bind('input', {
-    change: text => update({ text }), model: model => update({ model }), effort: effort => update({ effort }),
-    send: text => sendToMyBackend(text), cancel: () => cancelMyRequest(),
-  }, state);
-  starsUI.handlers({ phrase: () => update({ text: '请整理本次会话的重点。' }) });
+  starsUI.update('input', { text: '', label: '插件消息' });
+  starsUI.handlers({
+    phrase: () => starsUI.update('input', { text: '请整理本次会话的重点。' }),
+    send() {
+      if (!starsUI.query('input:textarea')) return;
+      const text = starsUI.read('input').text.trim();
+      if (text) starsUI.query('self:output').textContent = '本地演示：' + text;
+    },
+  });
 </script>
 ```
 
-示例的发送和取消由插件实现。`models` 使用 `{ key, label, provider }[]`，按提供方分组，选中回调返回唯一的 `key`；对接 `model.list` 时使用 `item.id`，不要用显示名或凭据。可选状态有 `usage: {total, tps}`、`status`、`modelLocked`，可选回调有 `attach`（配合 `attachTitle`）、`escape`。额外按钮和行为由插件的模板及事件声明提供，视图卸载时由繁星自动释放。
+点击与普通 Enter 走同一个插件处理器，Shift+Enter、输入法组合和快捷键不被接管。示例只回显文本；实际发送由插件通过已授权的桥接操作实现。`input:` 只操作该副本，`self:` 只操作本视图。只有显式的 `host:` 目标才会对原件执行布局或事件操作。卸载会释放声明式映射；宿主重绘时保留绑定字段，卸载后重装不会继承旧草稿。
+
+旧实验版的 Slot `mode`、组件注册和 Provider 绑定不再使用；事件用 `op`。投射原件、替换控件和隔离限制见[繁星使用说明](../packages/stars/README.md#dom-引用布局与事件)。

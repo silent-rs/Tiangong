@@ -22,6 +22,10 @@ export default {
     },
   },
   build: {
+    rollupOptions: { input: {
+      main: path.resolve(rootDir, 'playground/index.html'),
+      template: path.resolve(rootDir, 'playground/template.html'),
+    } },
     outDir: path.resolve(rootDir, 'dist-playground'),
     emptyOutDir: true,
   },

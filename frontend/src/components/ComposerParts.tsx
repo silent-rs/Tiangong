@@ -1,4 +1,3 @@
-// Pure views shared by ordinary conversations and opt-in plugin mounts. No session/store imports.
 import { useId, useMemo, useRef, type CSSProperties, type ComponentProps, type ReactNode, type Ref, type RefObject } from 'react';
 import { formatTps, round1 } from '@/utils/tps';
 import { Zap, Circle, Clock, Cpu, Brain, Paperclip, Square, Send, MessageSquarePlus } from 'lucide-react';
@@ -28,7 +27,7 @@ interface ComposerProps {
   footer: ReactNode;
 }
 
-/** 普通会话与独立实例使用同一编辑器、键盘规则和操作区。业务可以先消费按键（补全、排队）。 */
+/** 普通会话输入区。业务可以先消费按键（补全、排队）。 */
 export function Composer(props: ComposerProps) {
   const { toolbar, editor, actions, area, overlayVisible } = props;
   const composing = useRef(false);
@@ -66,7 +65,6 @@ interface ToolbarProps {
   children?: ReactNode;
   liveDurationLabel?: string;
   busy: boolean;
-  status?: string;
   runSummary?: string | null;
   sessionModelRef: string | null;
   defaultModelLabel?: string;
@@ -78,15 +76,14 @@ interface ToolbarProps {
   onModelChange: (value: string) => void;
   onModelOpen?: () => void;
   reasoningEffort: string;
-  effortDisabled?: boolean;
   setReasoningEffort: (value: string) => void;
 }
 function ComposerToolbar({
-  children, liveDurationLabel, busy, status, runSummary, sessionModelRef, defaultModelLabel,
+  children, liveDurationLabel, busy, runSummary, sessionModelRef, defaultModelLabel,
   modelOptions, modelSelectorDisabled, modelSelectorTitle, modelUnavailable, modelDisplay,
-  onModelChange, onModelOpen, reasoningEffort, setReasoningEffort, effortDisabled,
+  onModelChange, onModelOpen, reasoningEffort, setReasoningEffort,
 }: ToolbarProps) {
-  // 普通会话与插件共用；保留目录顺序，不把跨供应商的同名模型合并。
+  // 保留目录顺序，不把跨供应商的同名模型合并。
   const modelGroups = useMemo(() => {
     const groups = new Map<string, typeof modelOptions>();
     for (const option of modelOptions) {
@@ -105,7 +102,7 @@ function ComposerToolbar({
             {liveDurationLabel}
           </span>
         )}
-        {status ? <span className="truncate">{status}</span> : busy ? (
+        {busy ? (
           <span className="flex items-center gap-1 text-yellow-500 truncate" title={runSummary || '执行中'}>
             <Circle className="w-1.5 h-1.5 animate-pulse shrink-0" />
             <span className="truncate">{runSummary && runSummary.length > 30 ? runSummary.slice(0, 30) + '...' : (runSummary || '执行中')}</span>
@@ -153,7 +150,7 @@ function ComposerToolbar({
             )}
           </SelectContent>
         </Select>
-        <Select disabled={effortDisabled} value={reasoningEffort} onValueChange={setReasoningEffort}>
+        <Select value={reasoningEffort} onValueChange={setReasoningEffort}>
           <SelectTrigger
             title="思考强度"
             className="h-6 w-auto gap-1 rounded-md border-none bg-transparent px-1.5 text-xs text-muted-foreground shadow-none transition-colors hover:bg-accent hover:text-foreground focus:outline-none focus:ring-0 focus:ring-offset-0"
@@ -175,25 +172,25 @@ function ComposerToolbar({
 }
 
 function ComposerActions({ children, isIdle, canSend, disabled, handleSend, handleCancel,
-  handleAttachFiles, attachTitle = '添加图片、音视频或文件', allowGuide = true,
+  handleAttachFiles,
 }: {
   children?: ReactNode; isIdle: boolean; canSend: boolean; disabled: boolean;
-  handleSend: () => void; handleCancel: () => void; handleAttachFiles?: () => void;
-  attachTitle?: string; allowGuide?: boolean;
+  handleSend: () => void; handleCancel: () => void; handleAttachFiles: () => void;
 }) {
   return (
     <div data-composer-actions className="absolute right-2 bottom-2 flex items-center gap-1">
       {children}
-      {handleAttachFiles && <Button
+      <Button
+        data-attach-files
         onClick={handleAttachFiles}
         disabled={disabled}
         size="icon"
         variant="ghost"
         className="h-8 w-8 rounded-md text-muted-foreground hover:text-foreground"
-        title={attachTitle}
+        title="添加图片、音视频或文件"
       >
         <Paperclip className="w-4 h-4" />
-      </Button>}
+      </Button>
       {!isIdle && (
         <Button
           onClick={handleCancel}
@@ -205,7 +202,7 @@ function ComposerActions({ children, isIdle, canSend, disabled, handleSend, hand
           <Square className="w-4 h-4" />
         </Button>
       )}
-      {(isIdle || allowGuide) && <Button
+      <Button
         onClick={handleSend}
         disabled={!canSend}
         size="icon"
@@ -223,7 +220,7 @@ function ComposerActions({ children, isIdle, canSend, disabled, handleSend, hand
         ) : (
           <MessageSquarePlus className="w-4 h-4" />
         )}
-      </Button>}
+      </Button>
     </div>
   );
 }

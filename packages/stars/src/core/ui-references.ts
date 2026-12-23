@@ -1,23 +1,24 @@
 import type { StarsEngine } from './engine';
 import type { RuntimeBridgeClient } from '../types';
 import { boundary, owns } from '../host/scope';
-import { protectedUI, routeEvent, type UIHandler } from './ui-events';
+import { internal, protectedUI, routeEvent, type UIHandler } from './ui-events';
 import { project } from './ui-projection';
+import { templateSlot } from './ui-template';
 
 type Cleanup = () => void;
-const internal = 'star-mount-proxy,[data-stars-internal],[data-star-shadow-host],[data-stars-target-portal],[data-stars-popover-portal]';
-const watchers = new WeakMap<ParentNode, { observer: MutationObserver; clients: Set<Cleanup> }>();
-function watch(root: ParentNode, refresh: Cleanup) {
+type Refresh = (records?: MutationRecord[]) => void;
+const watchers = new WeakMap<ParentNode, { observer: MutationObserver; clients: Set<Refresh> }>();
+function watch(root: ParentNode, refresh: Refresh) {
   let entry = watchers.get(root);
   if (!entry) {
-    const clients = new Set<Cleanup>();
+    const clients = new Set<Refresh>();
     const observer = new MutationObserver(records => {
       if (records.some(r => r.type === 'attributes' || [...r.addedNodes, ...r.removedNodes].some(n => n instanceof Element))) {
-        for (const client of clients) client();
+        for (const client of clients) client(records);
       }
     });
     observer.observe(root, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ['id', 'class', 'role', 'type', 'data-stars-root', 'data-star-protected'] });
+      attributeFilter: ['hidden', 'contenteditable', 'autocomplete', 'for', 'id', 'class', 'role', 'type', 'data-stars-root', 'data-star-protected'] });
     watchers.set(root, entry = { clients, observer });
   }
   entry.clients.add(refresh);
@@ -62,59 +63,43 @@ export function createUI(engine: StarsEngine, shadow: ShadowRoot, bridge: Runtim
   fail: (error: unknown) => void) {
   const root = engine.getTargetRoot();
   const cleanups: Cleanup[] = [];
-  const refreshers: Cleanup[] = [];
-  const sources = new Map<string, HTMLElement>();
+  const refreshers: Refresh[] = [];
   const handlers = new Map<string, UIHandler>();
-  const bindings = new Map<string, { provider: object; state: unknown; update?: (state: unknown) => void }>();
+  const patches = new WeakSet<Element>();
+  const copies = new Map<string, ReturnType<typeof templateSlot>>();
   let closed = false;
   const active = () => !closed && !engine.isSafeMode() && shadow.host.isConnected;
-  const api = {
-    handlers(actions: Record<string, UIHandler>) {
-      for (const [name, action] of Object.entries(actions)) handlers.set(name, action);
-    },
-    bind(name: string, provider: object, state: unknown) {
-      if (bindings.has(name)) throw Error(`Duplicate binding: ${name}`);
-      bindings.set(name, { provider, state });
-    },
-    update(name: string, state: unknown) {
-      if (closed) return;
-      const binding = bindings.get(name);
-      if (!binding) throw Error(`Unknown binding: ${name}`);
-      binding.state = state;
-      binding.update?.(state);
-    },
-  };
-  const patches = new WeakSet<Element>();
-  function resolve(scope: ParentNode, selector: string, external: boolean, includePatches = false) {
+  const scope = (name: string) => name === 'host' ? root : name === 'self' ? shadow : copies.get(name)?.tree;
+
+  // Only explicit host: addresses can modify the original. A ref is a read-only source.
+  function resolve(parent: ParentNode, selector: string, includePatches = false) {
     const css = selector.startsWith('@') ? engine.getTargetAlias(selector.slice(1)) : selector;
     if (!css) return null;
-    const nodes = [...scope.querySelectorAll(css)].filter((node): node is HTMLElement => {
-      if (!(node instanceof HTMLElement) || !owns(engine, node)) return false;
-      const wrapper = node.closest('[data-stars-internal="patch"]');
-      if (wrapper) return includePatches && patches.has(wrapper);
-      return !external || !node.closest(internal);
-    });
-    const ownPatch = includePatches ? nodes.filter(node => node.closest('[data-stars-internal="patch"]')) : [];
-    const candidates = ownPatch.length ? ownPatch : nodes;
+    const nodes: HTMLElement[] = [], inserted: HTMLElement[] = [];
+    for (const node of parent.querySelectorAll(css)) {
+      if (!(node instanceof HTMLElement) || !owns(engine, node)) continue;
+      const wrapper = node.closest(internal);
+      if (!wrapper) nodes.push(node);
+      else if (includePatches && patches.has(wrapper)) inserted.push(node);
+    }
+    const candidates = inserted.length ? inserted : nodes;
     const node = candidates[0];
     if (candidates.length !== 1 || protectedUI(engine, node, true) || node.querySelector(boundary)) return null;
     return node;
   }
   function target(address: string, includePatches = false) {
     const split = address.indexOf(':');
-    const name = split < 0 ? address : address.slice(0, split);
-    const selector = address.slice(split + 1);
-    const scope = name === 'host' ? root : name === 'self' ? shadow : sources.get(name);
-    if (!scope) return null;
-    if (split < 0) return scope instanceof HTMLElement && scope !== root ? scope : null;
-    return resolve(scope, selector, name === 'host', includePatches);
+    if (split < 1) return null;
+    const parent = scope(address.slice(0, split));
+    return parent ? resolve(parent, address.slice(split + 1), includePatches) : null;
   }
-  function track(find: () => HTMLElement | null, apply: (node: HTMLElement) => Cleanup) {
+  function track(find: () => HTMLElement | null, apply: (node: HTMLElement) => Cleanup,
+    changed?: (node: HTMLElement, records: MutationRecord[]) => boolean) {
     let current: HTMLElement | null = null;
     let undo: Cleanup | undefined;
-    refreshers.push(() => {
+    refreshers.push(records => {
       const next = find();
-      if (next === current) return;
+      if (next === current && !(next && changed?.(next, records ?? []))) return;
       undo?.();
       undo = undefined;
       current = next;
@@ -122,63 +107,72 @@ export function createUI(engine: StarsEngine, shadow: ShadowRoot, bridge: Runtim
     });
     cleanups.push(() => undo?.());
   }
-  function instance(slot: HTMLSlotElement, ref: string) {
-    const binding = bindings.get(slot.getAttribute('bind') ?? slot.name);
-    const mount = engine.components.get(ref);
-    if (!binding || !mount || binding.update) throw Error(`Unknown component or missing/occupied binding: ${ref}`);
-    const provider = { ...binding.provider } as Record<string, unknown>;
-    for (const attr of slot.attributes) {
-      if (!attr.name.startsWith('on:')) continue;
-      const action = attr.name.slice(3);
-      provider[action] = (value: unknown) => {
-        if (active()) void bridge.execute(attr.value, value).catch(fail);
-      };
+  for (const slot of shadow.querySelectorAll<HTMLSlotElement>('slot[ref]')) {
+    const name = slot.name;
+    if (slot.hasAttribute('mode') || !name || name.includes(':') || ['host', 'self'].includes(name) || copies.has(name)) {
+      throw Error(`Invalid UI slot: ${name}; use a unique name and ref without mode`);
     }
-    const node = document.createElement('div');
-    node.slot = slot.name;
-    node.dataset.starsComponent = ref;
-    shadow.host.append(node);
-    cleanups.push(() => node.remove());
-    const view = mount(node, provider);
-    cleanups.push(() => view.dispose());
-    sources.set(slot.name, node);
-    binding.update = value => view.update(value);
-    view.update(binding.state);
+    const fields = [...shadow.querySelectorAll('star-bind[target]')].filter(tag =>
+      tag.getAttribute('target')!.startsWith(`${name}:`));
+    const copy = templateSlot(slot, engine, fields);
+    copies.set(name, copy);
+    cleanups.push(copy.dispose);
+    const ref = slot.getAttribute('ref')!.replace(/^host:/, '');
+    track(() => root && resolve(root, ref), node => {
+      copy.attach(node);
+      return copy.reset;
+    }, (node, records) => records.some(record => {
+      const el = record.target;
+      if (!(el instanceof Element) || !node.contains(el) || el.closest(internal)) return false;
+      if (record.type === 'attributes') return true;
+      // Editing a host textbox must not rebuild the plugin's input or steal its focus.
+      return !el.closest('[contenteditable][role="textbox"]') &&
+        [...record.addedNodes, ...record.removedNodes].some(n => n instanceof Element && !n.matches(internal));
+    }));
   }
-  function refresh() {
+  function getCopy(name: string) {
+    const copy = copies.get(name);
+    if (!copy) throw Error(`Unknown slot: ${name}`);
+    return copy;
+  }
+  const api = {
+    read(name: string) { return closed ? {} : getCopy(name).read(); },
+    update(name: string, state: unknown) { if (!closed) getCopy(name).update(state); },
+    query(address: string) { return active() ? target(address, true) : null; },
+    handlers(actions: Record<string, UIHandler>) {
+      if (!closed) for (const [name, action] of Object.entries(actions)) handlers.set(name, action);
+    },
+  };
+  function refresh(records?: MutationRecord[]) {
     if (!active()) return;
-    try { for (const sync of refreshers) sync(); }
+    try { for (const sync of refreshers) sync(records); }
     catch (error) { dispose(); fail(error); }
   }
   function start() {
     if (!root || closed) return;
-    const slots = shadow.querySelectorAll<HTMLSlotElement>('slot[ref]');
-    const templates = shadow.querySelectorAll<HTMLTemplateElement>('template[target][op]');
-    const events = shadow.querySelectorAll('star-event[target]');
-    if (!(slots.length || templates.length || events.length)) return;
-    const names = new Set<string>(['host', 'self']);
-    for (const slot of slots) {
-      const name = slot.name;
-      const mode = slot.getAttribute('mode') ?? 'target';
-      const ref = slot.getAttribute('ref')!.replace(/^host:/, '');
-      if (!name || names.has(name) || !['target', 'project', 'instance'].includes(mode)) throw Error(`Invalid UI slot: ${name}`);
-      names.add(name);
-      if (mode === 'instance') instance(slot, ref.replace(/^@/, ''));
-      else track(() => resolve(root, ref, true), node => {
-        const release = mode === 'project' ? project(node, slot) : undefined;
-        sources.set(name, node);
-        slot.dataset.resolved = 'true';
-        return () => { release?.(); sources.delete(name); delete slot.dataset.resolved; };
-      });
-    }
-    for (const tag of templates) track(() => target(tag.getAttribute('target')!), node => patch(node, tag, patches));
-    for (const tag of events) {
+    for (const tag of shadow.querySelectorAll<HTMLTemplateElement>('template[target][op]')) {
       const address = tag.getAttribute('target')!;
+      if (tag.getAttribute('op') !== 'project') {
+        track(() => target(address), node => patch(node, tag, patches));
+        continue;
+      }
+      const to = tag.getAttribute('to') ?? '';
+      if (!address.startsWith('host:') || !to.startsWith('self:')) throw Error('Projection requires host: → self:');
+      let dock: HTMLElement | null = null;
+      track(() => target(address), node => {
+        dock = target(to);
+        return dock ? project(node, dock) : () => {};
+      }, () => dock !== target(to));
+    }
+    for (const tag of shadow.querySelectorAll('star-event[target]')) {
+      const address = tag.getAttribute('target')!;
+      const eventRoot = scope(address.split(':', 1)[0]);
+      if (!eventRoot || !address.includes(':')) throw Error(`Unknown event scope: ${address}`);
       const handler = handlers.get(tag.getAttribute('handler') ?? '');
       const command = tag.getAttribute('command');
-      if (!handler && !command && tag.getAttribute('mode') !== 'prevent') throw Error(`Missing handler: ${address}`);
-      const route = routeEvent(engine, address.startsWith('self:') ? shadow : root, tag, {
-        active, fail: error => { if (active()) fail(error); },
+      if (!handler && !command && tag.getAttribute('op') !== 'prevent') throw Error(`Missing handler: ${address}`);
+      const route = routeEvent(engine, eventRoot, tag, {
+        active, patches, fail: error => { if (active()) fail(error); },
         invoke: info => command ? bridge.execute(command, { type: info.type, key: info.key, value: info.value }) : handler?.(info),
       });
       cleanups.push(route.dispose);
@@ -187,6 +181,7 @@ export function createUI(engine: StarsEngine, shadow: ShadowRoot, bridge: Runtim
     refresh();
     if (closed || !refreshers.length) return;
     cleanups.push(watch(root, refresh), watch(shadow, refresh));
+    for (const copy of copies.values()) cleanups.push(watch(copy.tree, refresh));
   }
   function dispose() {
     if (closed) return;
@@ -194,8 +189,7 @@ export function createUI(engine: StarsEngine, shadow: ShadowRoot, bridge: Runtim
     for (const stop of cleanups.reverse()) {
       try { stop(); } catch (error) { console.warn('[stars:ui] cleanup', error); }
     }
-    sources.clear();
-    bindings.clear();
+    copies.clear();
     handlers.clear();
   }
   return { api, start, dispose };
