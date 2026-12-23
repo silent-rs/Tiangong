@@ -634,18 +634,17 @@ mod tests {
         assert_eq!(body["model"], "upstream");
         assert_eq!(body["tools"][0]["function"]["name"], "example");
         server.reset().await;
-        let block = json!({"type":"file","data":"AA=="});
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"attachment"},block]},"finish_reason":"stop"}],
+            "choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],
             "private":"not forwarded"
         }))).mount(&server).await;
-        call(&id, "a", "model.invoke", request("block", "key:chat")).unwrap();
-        let result = drain(&id, "block").await;
+        call(&id, "a", "model.invoke", request("complete", "key:chat")).unwrap();
+        let result = drain(&id, "complete").await;
         assert!(
             result["events"]
                 .as_array()
                 .unwrap()
-                .contains(&json!({"OutputBlock":block}))
+                .contains(&json!({"TextDelta":"Hello"}))
         );
         assert!(!result.to_string().contains("not forwarded"));
         server.reset().await;

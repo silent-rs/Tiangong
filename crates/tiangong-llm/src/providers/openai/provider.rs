@@ -70,14 +70,9 @@ impl LlmProvider for OpenAiResponsesProvider {
                         provider: "openai",
                         message: err.to_string(),
                     })?;
-                let mut events = crate::stream::complete_response_events(response);
-                let blocks = value["output"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(super::stream::content_events);
-                events.splice(1..1, blocks);
-                return Ok(Box::pin(stream::iter(events)));
+                return Ok(Box::pin(stream::iter(
+                    crate::stream::complete_response_events(response),
+                )));
             }
             super::client::ResponsesStreamResponse::Sse(stream) => stream,
         };
@@ -207,7 +202,7 @@ mod tests {
                 "status": "completed",
                 "model": "gpt-5.6-sol",
                 "output": [
-                    { "type": "message", "content": [{ "type": "output_text", "text": "一次性完整回复" }, {"type":"output_file","data":"AA=="}] },
+                    { "type": "message", "content": [{ "type": "output_text", "text": "一次性完整回复" }] },
                     { "type": "function_call", "call_id": "call_tool", "name": "read_file", "arguments": "{\"path\":\"TODO.md\"}" }
                 ],
                 "usage": { "input_tokens": 3, "output_tokens": 5, "total_tokens": 8 }
@@ -241,20 +236,14 @@ mod tests {
         let mut response_stream = provider.stream(request).await.unwrap();
         let mut text = String::new();
         let mut tool_calls = 0;
-        let mut blocks = Vec::new();
         while let Some(event) = response_stream.next().await {
             match event.expect("流事件应无错误") {
                 ProviderStreamEvent::TextDelta(delta) => text.push_str(&delta),
                 ProviderStreamEvent::ToolCallMetadata { .. } => tool_calls += 1,
-                ProviderStreamEvent::OutputBlock(block) => blocks.push(block),
                 _ => {}
             }
         }
         assert_eq!(text, "一次性完整回复");
-        assert_eq!(
-            blocks,
-            vec![serde_json::json!({"type":"output_file","data":"AA=="})]
-        );
         assert_eq!(tool_calls, 1);
         server.verify().await;
     }

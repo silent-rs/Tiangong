@@ -33,8 +33,6 @@ pub enum ProviderStreamEvent {
     ReasoningDelta(String),
     ReasoningSignatureDelta(String),
     TextDelta(String),
-    /// 结构化助手输出。仅承载内容块，不包含响应信封、请求头或推理过程。
-    OutputBlock(serde_json::Value),
     MessageEnd {
         stop_reason: Option<crate::response::StopReason>,
     },

@@ -89,12 +89,9 @@ impl LlmProvider for OpenAiChatCompletionsProvider {
                         provider: "openai",
                         message: err.to_string(),
                     })?;
-                let mut events = crate::stream::complete_response_events(response);
-                events.splice(
-                    1..1,
-                    super::stream::content_events(&value["choices"][0]["message"]),
-                );
-                Ok(Box::pin(stream::iter(events)))
+                Ok(Box::pin(stream::iter(
+                    crate::stream::complete_response_events(response),
+                )))
             }
         }
     }

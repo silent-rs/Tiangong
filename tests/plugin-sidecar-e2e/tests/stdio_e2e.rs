@@ -490,7 +490,7 @@ fn host_model_stream_and_drop_cancel_over_real_stdio() {
 }
 
 #[test]
-fn multimodal_output_blocks_over_real_stdio() {
+fn multimodal_input_returns_text_over_real_stdio() {
     use serde_json::{Value, json};
     #[derive(Debug)]
     struct Peer;
@@ -513,11 +513,15 @@ fn multimodal_output_blocks_over_real_stdio() {
                         payload["request"]["messages"][0]["content"][0]["text"],
                         "sample"
                     );
+                    assert_eq!(
+                        payload["request"]["messages"][0]["content"][1]["image"],
+                        json!({"mime_type": "image/png", "data": "AA=="})
+                    );
                     assert!(payload.get("base_url").is_none());
                     json!({"accepted":true})
                 }
                 "model.next" => {
-                    json!({"done":true,"events":["MessageStart",{"OutputBlock":{"type":"file","data":"AA=="}},{"MessageEnd":{"stop_reason":"end_turn"}}]})
+                    json!({"done":true,"events":["MessageStart",{"TextDelta":"caption"},{"MessageEnd":{"stop_reason":"end_turn"}}]})
                 }
                 _ => anyhow::bail!("unexpected method"),
             })
@@ -538,6 +542,6 @@ fn multimodal_output_blocks_over_real_stdio() {
     let conn = StdioSidecarConnection::new(cfg);
     let reply: Value = serde_json::from_str(&conn.invoke("content_probe", "{}").unwrap()).unwrap();
     assert_eq!(reply["model"], "vision");
-    assert_eq!(reply["blocks"], json!([{"type":"file","data":"AA=="}]));
+    assert_eq!(reply["content"], json!([{"text":"caption"}]));
     assert_eq!(conn.active_request_count(), 0);
 }

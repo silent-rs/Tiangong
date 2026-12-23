@@ -480,7 +480,6 @@ export interface ProviderRequest {
 }
 
 export type ProviderStreamEvent = 'MessageStart' | { TextDelta: string } | { ReasoningDelta: string }
-  | { OutputBlock: Record<string, unknown> }
   | { RedactedThinking: string } | { ReasoningSignatureDelta: string }
   | { ToolCallMetadata: { key: number; id: string; name: string } }
   | { ToolArgumentsDelta: { key: number; fragment: string } }

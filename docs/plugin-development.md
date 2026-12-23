@@ -291,7 +291,7 @@ let answer = model.bind("my-session")?.stream(messages)?.collect_text().await?;
 保存偏好时仅存不透明 `id`，不要把展示名、原始模型 ID 或密钥当引用。默认路由需重新跟随时再次 `resolve(None)`。指定项失效则提示重新选择，不自动替换。调用前可 `host_model::list().await?`。也可通过 `HostModelProvider` 的 `LlmProvider::stream` 或 `complete` 直接消费一次通用 `ProviderRequest`。Rust SDK 丢弃未完成流会自动发送取消。
 
 - 图片理解：`host_model::multimodal().await?` 由宿主按 Chat 路由、Lite 路由、注册名顺序选取可用的多模态模型，随后使用 `.client()` 或 `.bind(...)`。普通 `list()` 仍只返回对话目录。
-- 宿主只代理普通 `ProviderRequest`，不组装插件专用请求。用 `host_model::list()` 选择目录项后，可用 `model.complete(request).await?` 获取统一响应。`TextDelta` 表示文本，`OutputBlock` 保留供应商返回的结构化助手内容；Rust 收集后可从 `output_blocks` 读取。格式识别、内容转换、文件归档和未返回预期结果时的提示由插件负责。只支持专用接口的服务请由插件自行接入，不向宿主传入端点或认证头。
+- 宿主只代理普通 `ProviderRequest`。选定模型后，可用 `model.complete(request).await?` 获取统一响应。多模态输入可用于看图，但宿主不转发原生图片、音频或文件输出。需要生成媒体时，由插件自行接入相应服务、解析结果并归档，不向宿主传入端点或认证头。
 
 纯 UI 插件使用 `bridge.call` 和上述两项模型权限，`@tiangong/plugin-sdk` 提供 `createHostModels(bridge)`：
 

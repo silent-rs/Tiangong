@@ -19,34 +19,6 @@ struct PendingToolCall {
     arguments: String,
 }
 
-/// Chat 的 content 可以是字符串或分块数组。不要把扩展内容序列化成可见文本。
-pub(super) fn content_events(
-    message: &Value,
-) -> Vec<Result<ProviderStreamEvent, crate::error::LlmError>> {
-    let mut events = Vec::new();
-    for part in message["content"].as_array().into_iter().flatten() {
-        if let Some(text) = part["text"].as_str()
-            && matches!(part["type"].as_str(), Some("text" | "output_text"))
-        {
-            events.push(Ok(ProviderStreamEvent::TextDelta(text.to_owned())));
-        } else if matches!(
-            part["type"].as_str(),
-            Some("image_url" | "image" | "output_image" | "file" | "audio")
-        ) {
-            events.push(Ok(ProviderStreamEvent::OutputBlock(part.clone())));
-        }
-    }
-    for part in message["images"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| p.is_object())
-    {
-        events.push(Ok(ProviderStreamEvent::OutputBlock(part.clone())));
-    }
-    events
-}
-
 impl OpenAiStreamDecoder {
     pub(super) fn parse_payload(
         &mut self,
@@ -98,7 +70,6 @@ impl OpenAiStreamDecoder {
                     continue;
                 }
                 let delta = choice.get("delta").unwrap_or(&Value::Null);
-                events.extend(content_events(delta));
                 if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
                     && !reasoning.is_empty()
                 {
@@ -213,27 +184,6 @@ mod tests {
             .into_iter()
             .map(Result::unwrap)
             .collect()
-    }
-
-    #[test]
-    fn mixed_assistant_output_stays_separate_from_text_and_tools() {
-        let mut decoder = OpenAiStreamDecoder::default();
-        let block = serde_json::json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}});
-        for delta in [
-            serde_json::json!({"content":[{"type":"text","text":"ok"},block]}),
-            serde_json::json!({"content":"ok","images":[block]}),
-        ] {
-            let events = unwrap_events(
-                &mut decoder,
-                serde_json::json!({"choices":[{"delta":delta}]}),
-            );
-            let mut collected = crate::collect::ResponseAccumulator::default();
-            for event in events {
-                collected.push(event);
-            }
-            assert_eq!(collected.text, "ok");
-            assert_eq!(collected.finish().output_blocks, vec![block.clone()]);
-        }
     }
 
     #[test]
