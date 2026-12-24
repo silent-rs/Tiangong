@@ -227,9 +227,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
       };
       let key = modelName.trim();
       if (cfg.models[key]) key = `${name}-${key}`;
-      // ChatGPT 全系原生支持图片理解：同时注册多模态能力。
-      const capabilities = isOAuth ? ['chat', 'multimodal'] : ['chat'];
-      const entry: ModelEntryView = { provider: name, model: modelName.trim(), capabilities, options: {} };
+      const entry: ModelEntryView = { provider: name, model: modelName.trim(), options: {} };
       // 上下文窗口：ChatGPT 以模型目录声明为准；否则按映射表补默认值，失败不阻塞保存。
       const serverWindow = isOAuth ? modelWindows[modelName.trim()] : undefined;
       if (serverWindow) {
@@ -260,7 +258,7 @@ export function FirstRunModelSetup({ open, onOpenChange }: Props) {
           <DialogTitle>配置对话模型</DialogTitle>
           <DialogDescription>
             尚未配置主对话模型，暂时无法发起对话。填写下方信息即可完成配置；
-            更多能力路由可稍后在「设置 → 模型配置」中调整。
+            模型路由可稍后在「设置 → 模型配置」中调整。
           </DialogDescription>
         </DialogHeader>
 

@@ -318,7 +318,7 @@ async fn serve(options: WebConfigOptions, assets: WebAssets) -> Result<()> {
     let local = listener.local_addr()?;
     let remote = !local.ip().is_loopback();
     let dir = tiangong_config::io::storage_root();
-    // 插件运行时（WASM 配置注入、模型能力过滤）读取进程级配置单例。
+    // 初始化 Web 配置入口的进程级配置单例。
     tiangong_config::registry::init();
     let preload_dir = dir.clone();
     let loaded = tokio::task::spawn_blocking(move || {

@@ -254,35 +254,12 @@ impl RuntimeKind {
     }
 }
 
-/// 获取当前已配置的模型能力列表（snake_case），供过滤判断。
-fn configured_model_capabilities() -> Vec<String> {
-    let models = tiangong_config::registry::models();
-    tiangong_llm::ModelCapability::all()
-        .iter()
-        .filter(|cap| models.resolve_for_capability(**cap).is_some())
-        .map(|cap| cap.key().to_string())
-        .collect()
-}
-
 /// 判断插件是否可在当前入口注册为 Core 工具。
 ///
 /// 返回 `Some(reason)` 表示不可注册（reason 为跳过原因，供日志/管理页展示）。
-fn check_plugin_availability(
-    manifest: &PluginManifest,
-    runtime: RuntimeKind,
-    configured: &[String],
-) -> Option<String> {
-    // 入口过滤
-    if !manifest.available_at(runtime.key()) {
-        return Some(format!("当前入口 {} 不在插件声明的入口列表", runtime.key()));
-    }
-    // 必需模型能力过滤
-    let configured_strs: Vec<&str> = configured.iter().map(String::as_str).collect();
-    let missing = manifest.missing_capabilities(&configured_strs);
-    if !missing.is_empty() {
-        return Some(format!("缺少必需模型能力：{}", missing.join(", ")));
-    }
-    None
+fn check_plugin_availability(manifest: &PluginManifest, runtime: RuntimeKind) -> Option<String> {
+    (!manifest.available_at(runtime.key()))
+        .then(|| format!("当前入口 {} 不在插件声明的入口列表", runtime.key()))
 }
 
 #[derive(Clone)]
@@ -367,7 +344,7 @@ pub struct PluginStatus {
     pub has_sidecar: bool,
     pub sidecar_running: bool,
     pub last_error: Option<String>,
-    /// 插件未注册为可调用工具的原因（如缺少模型能力、入口不匹配）。
+    /// 插件未注册为可调用工具的原因（如入口不匹配）。
     /// None 表示插件当前可调用；Some 表示不可调用及原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,

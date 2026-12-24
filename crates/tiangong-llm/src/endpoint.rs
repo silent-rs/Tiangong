@@ -66,7 +66,7 @@ impl Default for ModelEndpoint {
 impl ModelEndpoint {
     /// 从 [`crate::models_config::ResolvedModel`] 构造（路由解析结果 → 扁平端点）。
     ///
-    /// 供 plugin 从 `ModelsConfig::resolve_for_capability` 的结果构造端点，
+    /// 供 plugin 从 `ModelsConfig::resolve_slot` 的结果构造端点，
     /// 不依赖 `LlmConfig` 的端点字段。
     pub fn from_resolved(resolved: crate::models_config::ResolvedModel) -> Self {
         Self {
@@ -113,7 +113,7 @@ impl ModelEndpoint {
     /// 转为 [`crate::models_config::ResolvedModel`]，供 media facade 等需要路由解析结果的调用方使用。
     ///
     /// `ModelEndpoint` 与 `ResolvedModel` 字段一一对应（仅 `provider` 缺失，置空），
-    /// 避免插件每次调用都走 `ModelsConfig::resolve_for_capability` 的完整路由解析。
+    /// 避免插件每次调用都走 `ModelsConfig::resolve_slot` 的完整路由解析。
     pub fn to_resolved(&self) -> crate::models_config::ResolvedModel {
         crate::models_config::ResolvedModel {
             headers: self.headers.clone(),

@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tiangong_llm::models_config::{ModelCapability, ModelsConfig};
+use tiangong_llm::models_config::ModelsConfig;
 use tiangong_llm::{ModelEndpoint, ProviderProtocol, SingleProviderClient};
 use tiangong_plugin_runtime::registry::{self, RuntimeKind};
 
-use crate::view::{ModelCapabilityInfo, ModelsConfigView, ServerConfigView};
+use crate::view::{ModelsConfigView, ServerConfigView};
 
 /// 插件配置页可用的桥接命名空间（与桌面 PluginIframe 一致；配置页没有会话，
 /// 不提供终端等依赖会话的宿主能力）。`sidecar.` 仍需插件声明
@@ -325,19 +325,6 @@ pub(crate) async fn dispatch(ctx: &WebConfigContext, command: &str, args: Value)
             let current = tiangong_config::load_tiangong_config_from_dir(&dir);
             tiangong_config::registry::update_models(&current, config.to_core())?;
             Ok(Value::Null)
-        }
-        "get_model_capabilities" => {
-            let caps: Vec<ModelCapabilityInfo> = ModelCapability::all()
-                .iter()
-                .map(|c| ModelCapabilityInfo {
-                    key: serde_json::to_value(c)
-                        .ok()
-                        .and_then(|key| key.as_str().map(str::to_string))
-                        .unwrap_or_default(),
-                    display_name: c.display_name().to_string(),
-                })
-                .collect();
-            to_json(caps)
         }
         "fetch_provider_models" | "fetch_provider_model_infos" => {
             let req: FetchModelsArgs = parse(args)?;

@@ -390,7 +390,6 @@ fn refresh_verified_sidecar_clears_only_runtime_error() {
         sidecar: None,
         permissions: vec![],
         entrypoints: None,
-        model_requirements: None,
         storage_access: false,
         capabilities: None,
         ui: None,

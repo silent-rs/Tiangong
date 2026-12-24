@@ -162,20 +162,6 @@ pub fn show_host_notification(app: &AppHandle, title: &str, body: &str) {
     let _ = show_desktop_notification(app, title.to_string(), body.to_string(), "tiangong-server");
 }
 
-fn parse_model_capability(
-    capability: &str,
-) -> Result<tiangong_llm::models_config::ModelCapability, String> {
-    tiangong_llm::models_config::ModelCapability::from_key(capability)
-        .ok_or_else(|| format!("不支持的能力类型：{capability}"))
-}
-
-fn has_capability_in_state(
-    core_state: &tiangong_app_state::app_state::TiangongState,
-    capability: tiangong_llm::models_config::ModelCapability,
-) -> bool {
-    core_state.config.models.has_capability(capability)
-}
-
 // ============================================================================
 // 会话管理
 // ============================================================================
@@ -2266,7 +2252,7 @@ pub async fn get_session_model(
 /// 会话可切换的 Chat 模型列表与路由默认模型引用。
 #[derive(serde::Serialize)]
 pub struct SessionChatModelsView {
-    /// 仅 Chat 能力的模型项（含所属服务提供方，供前端按提供方分组）。
+    /// 已注册的模型项（含所属服务提供方，供前端按提供方分组）。
     pub models: Vec<SessionChatModelItem>,
     /// 路由 Chat 槽位当前指向的注册表 key（未配置或不在注册表时 None）。
     pub default_ref: Option<String>,
@@ -2288,14 +2274,13 @@ pub struct SessionChatModelItem {
 pub async fn list_session_chat_models(
     state: State<'_, TiangongApp>,
 ) -> Result<SessionChatModelsView, String> {
-    use tiangong_llm::models_config::{ModelCapability, RoutingSlot};
+    use tiangong_llm::models_config::RoutingSlot;
     let models = state
         .with_state_read(|core_state| Ok(core_state.config.models.clone()))
         .await?;
     let mut chat_models: Vec<SessionChatModelItem> = models
         .models
         .iter()
-        .filter(|(_, entry)| entry.capabilities.contains(&ModelCapability::Chat))
         .map(|(key, entry)| SessionChatModelItem {
             key: key.clone(),
             label: entry.model.clone(),
@@ -2484,49 +2469,6 @@ pub async fn query_provider_balance(
 #[tauri::command]
 pub async fn list_workers(state: State<'_, TiangongApp>) -> Result<Vec<serde_json::Value>, String> {
     state.with_state_read(|_core_state| Ok(Vec::new())).await
-}
-
-/// 统一的能力可用性查询（基于配置快速检测）
-///
-/// 已移除的旧能力键（图片/视频/语音）按未配置处理，不报错，兼容旧版调用方。
-#[tauri::command]
-pub async fn has_model_capability(
-    capability: String,
-    state: State<'_, TiangongApp>,
-) -> Result<bool, String> {
-    if tiangong_llm::models_config::REMOVED_CAPABILITY_KEYS.contains(&capability.as_str()) {
-        return Ok(false);
-    }
-    let capability = parse_model_capability(&capability)?;
-    state
-        .with_state_read(|core_state| Ok(has_capability_in_state(core_state, capability)))
-        .await
-}
-
-/// 获取所有能力的当前配置状态
-#[tauri::command]
-pub async fn get_available_capabilities(
-    state: State<'_, TiangongApp>,
-) -> Result<Vec<CapabilityAvailabilityInfo>, String> {
-    use tiangong_llm::models_config::ModelCapability;
-
-    state
-        .with_state_read(|core_state| {
-            Ok(ModelCapability::all()
-                .iter()
-                .map(|capability| CapabilityAvailabilityInfo {
-                    key: capability.key().to_string(),
-                    display_name: capability.display_name().to_string(),
-                    enabled: has_capability_in_state(core_state, *capability),
-                    routed_model: core_state
-                        .config
-                        .models
-                        .routed_model(*capability)
-                        .map(str::to_string),
-                })
-                .collect())
-        })
-        .await
 }
 
 /// App 装配通用插件，Manager 解析上下文并收集；不创建会话 Core。
@@ -3533,24 +3475,6 @@ pub async fn prewarm_workspace_index(root: String) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// 获取所有可用的模型能力列表
-#[tauri::command]
-pub async fn get_model_capabilities() -> Result<Vec<ModelCapabilityInfo>, String> {
-    use tiangong_llm::models_config::ModelCapability;
-
-    let caps = ModelCapability::all()
-        .iter()
-        .map(|c| {
-            let key = serde_json::to_value(c).unwrap_or_default();
-            ModelCapabilityInfo {
-                key: key.as_str().unwrap_or_default().to_string(),
-                display_name: c.display_name().to_string(),
-            }
-        })
-        .collect();
-    Ok(caps)
 }
 
 /// 获取模型列表

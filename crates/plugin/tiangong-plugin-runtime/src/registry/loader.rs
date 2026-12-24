@@ -8,12 +8,11 @@ use crate::transport::connections::{
 };
 
 /// 当前应进入 Core 的插件 id 列表（按 `load_installed_plugins` 同一套
-/// 可用性过滤与排序：入口声明、`model_requirements` 能力、prompt 置顶）。
+/// 可用性过滤与排序：入口声明、prompt 置顶）。
 ///
 /// 供宿主的差量插件视图使用（`RuntimePluginSource`）：先取 id 集合做
 /// 增删判定，再对新增 id 调 [`load_core_plugin`] 创建适配器。
 pub fn core_plugin_ids(_storage_root: &Path, runtime: RuntimeKind) -> Vec<String> {
-    let configured = configured_model_capabilities();
     let mut plugin_ids = {
         let Ok(plugins) = loaded_plugins().lock() else {
             return Vec::new();
@@ -21,9 +20,7 @@ pub fn core_plugin_ids(_storage_root: &Path, runtime: RuntimeKind) -> Vec<String
         plugins
             .values()
             .filter_map(|loaded| {
-                if let Some(reason) =
-                    check_plugin_availability(&loaded.manifest, runtime, &configured)
-                {
+                if let Some(reason) = check_plugin_availability(&loaded.manifest, runtime) {
                     tracing::info!(
                         plugin_id = %loaded.manifest.id,
                         reason,
@@ -50,7 +47,6 @@ pub fn core_plugin_ids(_storage_root: &Path, runtime: RuntimeKind) -> Vec<String
 /// 保留给需要直接拿到单个适配器的测试与工具场景。
 ///
 /// `runtime` 用于按入口过滤：插件声明了 `entrypoints` 但不含当前入口时不注册。
-/// 同时按 `model_requirements` 过滤：必需模型能力未配置时不注册工具（插件保持已安装）。
 pub fn load_installed_plugins(
     _storage_root: &Path,
     runtime: RuntimeKind,
@@ -71,7 +67,6 @@ pub fn load_installed_plugins(
 ///
 /// `runtime` 用于判断插件是否可在当前入口注册工具，填充 `unavailable_reason`。
 pub fn list_plugins(_storage_root: &Path, runtime: RuntimeKind) -> Vec<PluginStatus> {
-    let configured = configured_model_capabilities();
     let Ok(plugins) = loaded_plugins().lock() else {
         return Vec::new();
     };
@@ -92,7 +87,7 @@ pub fn list_plugins(_storage_root: &Path, runtime: RuntimeKind) -> Vec<PluginSta
             );
             PluginStatus {
                 unavailable_reason: if loaded.enabled {
-                    check_plugin_availability(manifest, runtime, &configured)
+                    check_plugin_availability(manifest, runtime)
                 } else {
                     None
                 },
@@ -1128,10 +1123,9 @@ pub(crate) fn list_plugin_status_without_preload(
         .is_some_and(|connection| connection.has_runtime_endpoint());
     let last_error = load_error.or(runtime_error);
     let state = plugin_state(enabled, last_error.as_deref());
-    let configured = configured_model_capabilities();
     Some(PluginStatus {
         unavailable_reason: if enabled {
-            check_plugin_availability(manifest, RuntimeKind::Desktop, &configured)
+            check_plugin_availability(manifest, RuntimeKind::Desktop)
         } else {
             None
         },
@@ -1156,7 +1150,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_access_reports_declared_permissions_not_model_requirements() {
+    fn legacy_model_requirements_neither_block_registration_nor_grant_access() {
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2, "id": "example", "version": "0.1.0",
+            "entrypoints": ["desktop"],
+            "mention": {"hint": "example"},
+            "model_requirements": [{"kind": "tts", "required": true}]
+        }))
+        .unwrap();
+        manifest.validate().unwrap();
+        assert!(check_plugin_availability(&manifest, RuntimeKind::Desktop).is_none());
+        assert!(check_plugin_availability(&manifest, RuntimeKind::Cli).is_some());
+        assert!(PluginModelAccess::declared(&manifest).is_none());
+        assert!(
+            serde_json::to_value(&manifest)
+                .unwrap()
+                .get("model_requirements")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn model_access_reports_declared_permissions() {
         for (permissions, expected) in [
             (vec![], None),
             (vec!["model.list"], Some("catalog")),
@@ -1166,8 +1181,7 @@ mod tests {
         ] {
             let manifest = serde_json::from_value(serde_json::json!({
                 "schema_version": 2, "id": "example", "version": "0.1.0",
-                "permissions": permissions,
-                "model_requirements": [{"kind": "chat", "required": false}]
+                "permissions": permissions
             }))
             .unwrap();
             let access = serde_json::to_value(PluginModelAccess::declared(&manifest)).unwrap();

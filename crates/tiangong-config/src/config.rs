@@ -323,9 +323,7 @@ mod tests {
     #[test]
     fn 默认端点携带上下文窗口而核心配置只保留通用兜底() {
         use tiangong_llm::model::ProviderProtocol;
-        use tiangong_llm::models_config::{
-            ModelCapability, ModelEntry, ProviderConfig, RoutingSlot,
-        };
+        use tiangong_llm::models_config::{ModelEntry, ProviderConfig, RoutingSlot};
 
         let mut config = TiangongConfig::default();
         config.models.providers.insert(
@@ -343,7 +341,6 @@ mod tests {
             ModelEntry {
                 provider: "provider".to_string(),
                 model: "chat-model".to_string(),
-                capabilities: vec![ModelCapability::Chat],
                 options: serde_json::json!({}),
                 context_window: Some(131_072),
             },

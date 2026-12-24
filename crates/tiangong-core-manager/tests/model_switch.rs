@@ -37,8 +37,7 @@ fn seed_models(dir: &tempfile::TempDir, base_url: &str, default_key: &str) {
         "models": {
             "model-a": {
                 "provider": "p",
-                "model": "model-a",
-                "capabilities": ["chat"]
+                "model": "model-a"
             },
             "model-b": {
                 "provider": "p",
@@ -245,7 +244,7 @@ async fn 无可整理历史时零模型调用直接切换() {
 }
 
 #[test]
-fn 目标模型不存在或不支持对话时解析失败() {
+fn 缺失模型报错且旧能力字段不影响显式选择() {
     let dir = tempfile::tempdir().unwrap();
     seed_models(&dir, "http://unused.invalid", "model-a");
     let manager = manager_at(&dir);
@@ -255,10 +254,8 @@ fn 目标模型不存在或不支持对话时解析失败() {
         .expect_err("不存在的模型应报错");
     assert!(missing.contains("已不在配置中"), "{missing}");
 
-    let not_chat = manager
-        .resolve_turn_model(Some("embed-only"))
-        .expect_err("非 Chat 模型应报错");
-    assert!(not_chat.contains("不支持对话"), "{not_chat}");
+    let selected = manager.resolve_turn_model(Some("embed-only")).unwrap();
+    assert_eq!(selected.key.model, "embed-only");
 }
 
 #[test]

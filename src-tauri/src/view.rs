@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use tiangong_llm::models_config::{ModelEntry, RoutingSlot};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenStatsView {
@@ -308,23 +309,6 @@ pub struct ServerConfigView {
     pub status: String,
 }
 
-/// 模型能力（前端使用）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelCapabilityInfo {
-    pub key: String,
-    pub display_name: String,
-}
-
-/// 能力可用性状态（基于当前配置快速检测）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CapabilityAvailabilityInfo {
-    pub key: String,
-    pub display_name: String,
-    pub enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routed_model: Option<String>,
-}
-
 /// Provider 连接配置（前端使用）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfigView {
@@ -336,24 +320,12 @@ pub struct ProviderConfigView {
     pub protocol: String,
 }
 
-/// 单个模型配置（前端使用）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelEntryView {
-    pub provider: String,
-    pub model: String,
-    pub capabilities: Vec<String>,
-    pub options: serde_json::Value,
-    /// 模型上下文窗口（仅 Chat/Multimodal 适用，None 表示用映射默认）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<usize>,
-}
-
 /// 模型配置（前端使用）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsConfigView {
     pub providers: HashMap<String, ProviderConfigView>,
-    pub models: HashMap<String, ModelEntryView>,
-    pub routing: HashMap<String, ModelEntryView>,
+    pub models: HashMap<String, ModelEntry>,
+    pub routing: HashMap<RoutingSlot, ModelEntry>,
 }
 
 impl ModelsConfigView {
@@ -375,62 +347,15 @@ impl ModelsConfigView {
             })
             .collect();
 
-        let models = config
-            .models
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    ModelEntryView {
-                        provider: v.provider.clone(),
-                        model: v.model.clone(),
-                        capabilities: v
-                            .capabilities
-                            .iter()
-                            .map(|c| serde_json::to_value(c).unwrap_or_default())
-                            .map(|v| v.as_str().unwrap_or_default().to_string())
-                            .collect(),
-                        options: v.options.clone(),
-                        context_window: v.context_window,
-                    },
-                )
-            })
-            .collect();
-
-        let routing = config
-            .routing
-            .iter()
-            .map(|(k, v)| {
-                let key = serde_json::to_value(k).unwrap_or_default();
-                (
-                    key.as_str().unwrap_or_default().to_string(),
-                    ModelEntryView {
-                        provider: v.provider.clone(),
-                        model: v.model.clone(),
-                        capabilities: v
-                            .capabilities
-                            .iter()
-                            .map(|c| serde_json::to_value(c).unwrap_or_default())
-                            .map(|v| v.as_str().unwrap_or_default().to_string())
-                            .collect(),
-                        options: v.options.clone(),
-                        context_window: v.context_window,
-                    },
-                )
-            })
-            .collect();
-
         Self {
             providers,
-            models,
-            routing,
+            models: config.models.clone(),
+            routing: config.routing.clone(),
         }
     }
 
     pub fn to_core(&self) -> tiangong_llm::models_config::ModelsConfig {
-        use tiangong_llm::models_config::{
-            ModelCapability, ModelEntry, ModelsConfig, ProviderConfig, RoutingSlot,
-        };
+        use tiangong_llm::models_config::{ModelsConfig, ProviderConfig};
 
         let providers = self
             .providers
@@ -449,62 +374,10 @@ impl ModelsConfigView {
             })
             .collect();
 
-        let models = self
-            .models
-            .iter()
-            .map(|(k, v)| {
-                let capabilities: Vec<ModelCapability> = v
-                    .capabilities
-                    .iter()
-                    .filter_map(|c| {
-                        let json_str = format!("\"{}\"", c);
-                        serde_json::from_str(&json_str).ok()
-                    })
-                    .collect();
-                (
-                    k.clone(),
-                    ModelEntry {
-                        provider: v.provider.clone(),
-                        model: v.model.clone(),
-                        capabilities,
-                        options: v.options.clone(),
-                        context_window: v.context_window,
-                    },
-                )
-            })
-            .collect();
-
-        let routing = self
-            .routing
-            .iter()
-            .filter_map(|(k, v)| {
-                let json_str = format!("\"{}\"", k);
-                let slot: RoutingSlot = serde_json::from_str(&json_str).ok()?;
-                let capabilities: Vec<ModelCapability> = v
-                    .capabilities
-                    .iter()
-                    .filter_map(|c| {
-                        let json_str = format!("\"{}\"", c);
-                        serde_json::from_str(&json_str).ok()
-                    })
-                    .collect();
-                Some((
-                    slot,
-                    ModelEntry {
-                        provider: v.provider.clone(),
-                        model: v.model.clone(),
-                        capabilities,
-                        options: v.options.clone(),
-                        context_window: v.context_window,
-                    },
-                ))
-            })
-            .collect();
-
         ModelsConfig {
             providers,
-            models,
-            routing,
+            models: self.models.clone(),
+            routing: self.routing.clone(),
         }
     }
 }

@@ -43,7 +43,7 @@ pub use config::{
     MemoryEmbeddingSource, MemoryLlmSelection, MemoryLlmSource, MemoryLocalTier,
     MemoryRemoteEndpoint, MemoryRemoteSelection, MemoryRerankSource, default_memory_config_path,
     disable_memory, disable_memory_at, enable_memory, enable_memory_at, is_memory_disabled,
-    legacy_models_handoff_path, memory_disabled_marker_path,
+    memory_disabled_marker_path,
 };
 pub use election::{
     LeaderInfo, LeaderState, ManagedMemory, ProcessType, leader_info_path, leader_lock_path,

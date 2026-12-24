@@ -549,13 +549,13 @@ async fn dispatch_plugin_request(
 }
 
 fn memory_ui_bootstrap() -> Result<serde_json::Value> {
-    use tiangong_llm::models_config::{ModelCapability, RoutingSlot};
+    use tiangong_llm::models_config::RoutingSlot;
 
     let models = tiangong_config::io::load_models_config_at(&crate::paths::storage_root());
     let config = crate::MemoryConfig::load_or_default();
     let selection = crate::MemoryConfigSelection::from_memory(&config);
 
-    // LLM 快速选择候选：先 lite/chat 路由，再具备 chat 能力的注册模型。
+    // LLM 快速选择候选：先 lite/chat 路由，再列出注册模型。
     let mut model_entries = [RoutingSlot::Lite, RoutingSlot::Chat]
         .into_iter()
         .filter_map(|slot| {
@@ -564,7 +564,6 @@ fn memory_ui_bootstrap() -> Result<serde_json::Value> {
                 key: slot.key().to_string(),
                 provider: resolved.provider,
                 model: resolved.model,
-                capabilities: vec!["chat".to_string()],
                 kind: "route".to_string(),
             })
         })
@@ -572,16 +571,10 @@ fn memory_ui_bootstrap() -> Result<serde_json::Value> {
     let mut registered = models
         .models
         .iter()
-        .filter(|(_, entry)| entry.capabilities.contains(&ModelCapability::Chat))
         .map(|(key, entry)| plugin_ui::MemoryUiModel {
             key: key.clone(),
             provider: entry.provider.clone(),
             model: entry.model.clone(),
-            capabilities: entry
-                .capabilities
-                .iter()
-                .map(|capability| capability.key().to_string())
-                .collect(),
             kind: "model".to_string(),
         })
         .collect::<Vec<_>>();

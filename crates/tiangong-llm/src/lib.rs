@@ -38,10 +38,7 @@ pub use embedding::{
 };
 pub use endpoint::ModelEndpoint;
 pub use model::{ProviderModelInfo, ProviderProtocol};
-pub use models_config::{
-    ModelCapability, ModelEntry, ModelsConfig, ProviderConfig, ProviderReferences, ResolvedModel,
-    RoutingSlot,
-};
+pub use models_config::{ModelEntry, ModelsConfig, ProviderConfig, ResolvedModel, RoutingSlot};
 pub use provider_client::{
     InvalidToolCall, ModelClient, ModelRequest, ModelResponse, ModelStreamChunk, OnRetryCallback,
     SingleProviderClient,
