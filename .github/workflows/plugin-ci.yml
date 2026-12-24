@@ -26,10 +26,14 @@ jobs:
     outputs:
       plugins: ${{ steps.resolve.outputs.plugins }}
       sidecars: ${{ steps.resolve.outputs.sidecars }}
+      sdk_runners: ${{ steps.resolve.outputs.sdk_runners }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Test plugin matrix selection
+        run: bash scripts/ci/test_plugin_scope.sh
 
       - name: Resolve affected plugins
         id: resolve
@@ -64,59 +68,9 @@ jobs:
             fi
           fi
 
-          check_all=false
-          sdk_changed=false
-          sidecar_shared_changed=false
-          update_shared_changed=false
-          llm_shared_changed=false
-          fallback_all=false
-          scoped_change=false
-          if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            check_all=true
-          fi
-          for file in "${files[@]}"; do
-            case "$file" in
-              .cargo/*)
-                check_all=true
-                ;;
-              plugins/sdk/*)
-                sdk_changed=true
-                ;;
-              tests/plugin-sidecar-e2e/*)
-                # 宿主与 sidecar 对接的端到端测试由 App CI 覆盖，不影响插件 Sidecar 共享库。
-                ;;
-              crates/plugin/tiangong-plugin-sidecar/Cargo.toml|crates/plugin/tiangong-plugin-sidecar/src/*)
-                # 插件共享运行库：全部带 sidecar 的插件都要重新检查。
-                sidecar_shared_changed=true
-                ;;
-              crates/plugin/tiangong-plugin-update/*)
-                # 发布/更新约定：只选中 sidecar 声明依赖它的插件（如 memory 自更新）。
-                update_shared_changed=true
-                ;;
-              crates/tiangong-llm/*)
-                # memory 通过 core 和 consolidator 依赖 tiangong-llm。
-                # LLM crate 变更会波及插件闭包的编译与链接：#767
-                # 曾因该路径不在本矩阵触发范围内，BoringSSL/SQLCipher 符号冲突
-                # 在 CI 盲区破坏 memory sidecar 链接、直到发布才被发现。
-                llm_shared_changed=true
-                ;;
-              crates/plugin/tiangong-plugin-runtime/*)
-                # 宿主 Runtime：插件不依赖它（见依赖方向护栏测试），不触发插件检查。
-                ;;
-              Cargo.toml|Cargo.lock|.github/workflows/plugin-ci.yml|xtask/*)
-                fallback_all=true
-                ;;
-            esac
-            case "$file" in
-              frontend/*|src/*|src-tauri/*|crates/*|plugins/*)
-                scoped_change=true
-                ;;
-            esac
-          done
-
-          if [[ "$fallback_all" == "true" && "$scoped_change" != "true" ]]; then
-            check_all=true
-          fi
+          source scripts/ci/plugin_scope.sh
+          resolve_plugin_scope "$EVENT_NAME" "${files[@]}"
+          echo "sdk_runners=$sdk_runners" >> "$GITHUB_OUTPUT"
 
           metadata="$(cargo metadata --no-deps --format-version 1 --locked)"
           plugin_matrix='[]'
@@ -223,14 +177,7 @@ jobs:
               uses_llm=true
             fi
             sidecar_selected=false
-            if [[ "$has_sidecar" == "true" ]] \
-              && [[ "$direct_change" == "true" || "$sidecar_shared_changed" == "true" ]]; then
-              sidecar_selected=true
-            fi
-            if [[ "$update_shared_changed" == "true" && "$uses_update" == "true" ]]; then
-              sidecar_selected=true
-            fi
-            if [[ "$llm_shared_changed" == "true" && "$uses_llm" == "true" ]]; then
+            if [[ "$has_sidecar" == true ]] && select_business_sidecar "$direct_change" "$uses_update" "$uses_llm"; then
               sidecar_selected=true
             fi
             if [[ "$plugin_selected" != "true" && "$sidecar_selected" != "true" ]]; then
@@ -567,6 +514,47 @@ jobs:
             test -f "$PLUGIN_ROOT/$entry"
           done < <(jq -er '.ui.contributions[].entry' "$PLUGIN_MANIFEST")
 
+  sidecar-sdk:
+    name: Sidecar SDK (${{ matrix.runner }})
+    needs: plan
+    if: needs.plan.outputs.sdk_runners != '[]' && needs.plan.outputs.sdk_runners != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.sdk_runners) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sidecar-sdk-${{ matrix.runner }}
+
+      # 独立编译，避免 E2E 的 feature 合并掩盖 SDK 在默认配置下的错误。
+      - name: Test standalone Sidecar SDK
+        run: cargo test --locked -p tiangong-plugin-sidecar --lib --no-default-features
+
+      - name: Test host feature combinations
+        if: runner.os == 'Linux'
+        run: |
+          sdk=tiangong-plugin-sidecar
+          cargo test --locked -p "$sdk" --lib --no-default-features --features host-model
+          # 主线尚未引入 host-manager 时，不能让工作流依赖后续功能分支。
+          features="$(cargo metadata --locked --no-deps --format-version 1 | jq -cer --arg sdk "$sdk" '.packages[] | select(.name == $sdk) | .features')"
+          if jq -e 'has("host-manager")' <<< "$features" >/dev/null; then
+            cargo test --locked -p "$sdk" --lib --no-default-features --features host-manager
+            cargo test --locked -p "$sdk" --lib --no-default-features --features host-manager,host-model
+          fi
+
+      - name: Test macOS docking
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p tiangong-plugin-sidecar --lib --no-default-features --features docking
+
+      # 只跑专用 test-stdio-sidecar 真实子进程；同 crate 的正式插件安装测试由 App CI 负责。
+      - name: Test SDK and Runtime over stdio
+        run: cargo test --locked -p tiangong-plugin-sidecar-e2e --test stdio_e2e -- --test-threads=1
+
   sidecar:
     name: Sidecar (${{ matrix.sidecar.plugin }} / ${{ matrix.sidecar.platform }})
     needs: plan
@@ -660,7 +648,7 @@ jobs:
 
   result:
     name: Plugin CI
-    needs: [plan, plugin, sidecar]
+    needs: [plan, plugin, sidecar, sidecar-sdk]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -668,9 +656,14 @@ jobs:
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
           PLUGIN_RESULT: ${{ needs.plugin.result }}
+          SDK_RESULT: ${{ needs.sidecar-sdk.result }}
+          SDK_RUNNERS: ${{ needs.plan.outputs.sdk_runners }}
           SIDECAR_RESULT: ${{ needs.sidecar.result }}
         run: |
           if [[ "$PLAN_RESULT" != "success" ]]; then
+            exit 1
+          fi
+          if [[ -z "$SDK_RUNNERS" || ( "$SDK_RUNNERS" != "[]" && "$SDK_RESULT" != success ) ]]; then
             exit 1
           fi
           for result in "$PLUGIN_RESULT" "$SIDECAR_RESULT"; do
