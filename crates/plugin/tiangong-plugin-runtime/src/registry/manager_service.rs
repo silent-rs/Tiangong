@@ -85,7 +85,6 @@ mod tests {
         let result = peer.host_call(&id, "connection", "manager.workspace.request", payload);
         assert!(result.is_err());
         assert!(events.try_recv().is_err());
-        assert!(manager.approval().pending_approvals().is_empty());
         assert!(manager.work().snapshot().is_empty());
         let update =
             |f: fn(&mut LoadedPlugin)| f(loaded_plugins().lock().unwrap().get_mut(&id).unwrap());

@@ -74,7 +74,6 @@ struct ManagerInner {
     models: Arc<tiangong_llm::LocalModelService>,
     session: crate::session::SessionManager,
     work: crate::work::WorkManager,
-    approval: crate::approval::ApprovalManager,
     events: crate::events::Events,
     resource: crate::resource::ResourceManager,
     config: tiangong_core::config::core::CoreConfigProvider,
@@ -98,12 +97,8 @@ impl CoreManager {
                 models: Arc::new(tiangong_llm::LocalModelService::new(move || {
                     tiangong_config::io::load_models_config_at(&model_root)
                 })),
-                session: crate::session::SessionManager::new(
-                    storage_root.clone(),
-                    events.publisher(),
-                ),
+                session: crate::session::SessionManager::new(storage_root, events.publisher()),
                 work: crate::work::WorkManager::new(events.publisher()),
-                approval: crate::approval::ApprovalManager::new(storage_root, events.publisher()),
                 events,
                 resource: Default::default(),
                 config,
@@ -116,9 +111,6 @@ impl CoreManager {
 
     pub fn session(&self) -> &crate::session::SessionManager {
         &self.inner.session
-    }
-    pub fn approval(&self) -> &crate::approval::ApprovalManager {
-        &self.inner.approval
     }
     pub fn resource(&self) -> &crate::resource::ResourceManager {
         &self.inner.resource

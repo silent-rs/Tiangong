@@ -1,7 +1,7 @@
 //! 每个管理器只有一个广播通道。订阅者只能接收通知，不能通过事件授予权限。
 //! 先订阅再查询快照；Lagged 后重新查询，不把广播当作持久化日志。
 pub mod execution_router;
-use crate::{approval::Approval, work::WorkState};
+use crate::work::WorkState;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -18,7 +18,6 @@ pub enum CoreManagerEvent {
         execution_id: Option<String>,
         state: WorkState,
     },
-    Approval(Approval),
 }
 
 pub struct Events {

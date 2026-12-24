@@ -241,7 +241,6 @@ impl CoreManager {
                     break;
                 };
                 let manager = CoreManager { inner };
-                manager.approval().expire_pending();
                 manager.sweep_idle_cores().await;
             }
         });
