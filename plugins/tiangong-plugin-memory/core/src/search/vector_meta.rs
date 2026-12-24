@@ -5,7 +5,6 @@
 //!
 //! - 切换到新指纹时新建表并在后台回填，回填完成前不走语义召回；
 //! - 保留上一代表，切回原模型时直接复用、无需重算；
-//! - 旧版无元数据的 `memory_vectors` 表在首次打开时按当前配置接管。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,11 +14,6 @@ use serde::{Deserialize, Serialize};
 
 /// 元数据文件名（位于 lancedb 目录内）。
 pub(crate) const META_FILE: &str = "index_meta.json";
-/// 旧版固定表名。
-pub(crate) const LEGACY_TABLE_NAME: &str = "memory_vectors";
-/// 旧版表来源模型未知时使用的占位模型名（指纹与任何真实模型都不同）。
-pub(crate) const LEGACY_UNKNOWN_MODEL: &str = "legacy-unknown";
-
 /// 生成向量的模型身份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VectorIdentity {

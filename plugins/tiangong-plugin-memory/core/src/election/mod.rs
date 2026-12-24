@@ -193,11 +193,6 @@ pub fn read_leader_info() -> Result<Option<LeaderInfo>> {
     read_leader_info_from_path(&leader_info_path())
 }
 
-/// 读取指定路径的 leader 信息（迁移前检查旧数据目录是否仍被占用）。
-pub(crate) fn read_leader_info_at(path: &Path) -> Result<Option<LeaderInfo>> {
-    read_leader_info_from_path(&path.to_path_buf())
-}
-
 fn read_leader_info_from_path(path: &PathBuf) -> Result<Option<LeaderInfo>> {
     if !path.exists() {
         return Ok(None);
@@ -237,7 +232,7 @@ fn process_is_alive(pid: u32) -> bool {
     }
     // 只有 ESRCH 表示进程不存在。沙箱（Seatbelt 等）内探测非子进程会得到
     // EPERM：进程存在但无权发信号，必须视为存活，否则会在旧 Leader 仍在
-    // 写库时误判其已退出（迁移复制半成品、两个 Leader 同时写库）。
+    // 写库时误判其已退出（两个 Leader 同时写库）。
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 

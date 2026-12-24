@@ -31,9 +31,7 @@ scru128 = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 libc = { workspace = true }
-rusqlite = { workspace = true, features = [
-    "bundled-sqlcipher-vendored-openssl",
-] }
+rusqlite = { workspace = true, features = ["bundled"] }
 sha2 = { workspace = true }
 hex = { workspace = true }
 url = { workspace = true }

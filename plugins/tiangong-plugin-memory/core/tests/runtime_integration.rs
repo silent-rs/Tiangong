@@ -72,6 +72,22 @@ fn setup_workspace() -> (TempDir, TempDir, PathBuf, String) {
     (home, workspace, workspace_path, workspace_id)
 }
 
+#[test]
+#[serial]
+fn startup_uses_current_database_without_importing_old_storage() {
+    let (home, _workspace, path, _) = setup_workspace();
+    let _env = EnvGuard::enter(home.path(), &path);
+    let root = home.path().join(".tiangong");
+    let old = root.join("memory/metadata.db");
+    write_file(&old, "legacy data");
+    tiangong_memory::init_blocking().unwrap();
+    let current = root.join("data/memory");
+    assert!(current.join("metadata.db").is_file());
+    assert_eq!(fs::read_to_string(old).unwrap(), "legacy data");
+    assert!(!current.join(".legacy-migrated").exists());
+    assert!(!current.join(".legacy-resynced").exists());
+}
+
 struct MockMemoryLlmServer {
     base_url: String,
     shutdown_tx: Option<mpsc::Sender<()>>,

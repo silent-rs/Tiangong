@@ -6,7 +6,6 @@ use rusqlite::Connection;
 /// 初始化数据库 Schema（幂等，IF NOT EXISTS）
 pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
-    super::migration::migrate_schema_columns(conn)?;
     Ok(())
 }
 
@@ -30,6 +29,7 @@ CREATE TABLE IF NOT EXISTS memory_nodes (
     updated_at    TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_nodes_memory_type ON memory_nodes(memory_type);
 CREATE INDEX IF NOT EXISTS idx_nodes_scope ON memory_nodes(scope_type, scope_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON memory_nodes(kind);
 CREATE INDEX IF NOT EXISTS idx_nodes_status ON memory_nodes(status);
@@ -82,18 +82,4 @@ CREATE TABLE IF NOT EXISTS evidence (
     evidence_path TEXT NOT NULL,
     byte_size     INTEGER NOT NULL DEFAULT 0
 );
-
--- ⚠️ 迁移过渡表，所有用户完成迁移后可删除
-CREATE TABLE IF NOT EXISTS memory_vectors (
-    node_id    TEXT PRIMARY KEY REFERENCES memory_nodes(id),
-    title      TEXT NOT NULL,
-    summary    TEXT NOT NULL,
-    kind       TEXT NOT NULL,
-    importance REAL NOT NULL DEFAULT 0.5,
-    dimension  INTEGER NOT NULL,
-    vector     TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_vectors_dimension ON memory_vectors(dimension);
 "#;
