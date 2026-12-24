@@ -23,7 +23,6 @@ pub struct HostModel {
     #[serde(default)]
     pub uses_oauth: bool,
     pub is_default: bool,
-    pub capabilities: Vec<String>,
     pub context_window: Option<usize>,
 }
 /// 宿主目录已由 `resolve` 异步获取。起轮只绑定不透明引用，不在同步入口等待 IPC。
@@ -71,15 +70,7 @@ impl HostModel {
                 model: self.model_id.clone(),
             }
         };
-        tiangong_llm::ModelSelection::new(
-            key,
-            Some(self.id.clone()),
-            self.context_window,
-            self.capabilities
-                .iter()
-                .filter_map(|c| tiangong_llm::ModelCapability::from_key(c))
-                .collect(),
-        )
+        tiangong_llm::ModelSelection::new(key, Some(self.id.clone()), self.context_window)
     }
     /// 只替换为受信目录引用，沿用普通请求、身份复核、取消和流收集。
     pub async fn complete(

@@ -81,12 +81,6 @@
       }
     ]
   },
-  "model_requirements": [
-    {
-      "kind": "chat",
-      "required": false
-    }
-  ],
   "tool_titles": {
     "recall_memory": "回忆记忆"
   }

@@ -19,7 +19,7 @@ import { classifyUpdateError, shouldRetryWithGithub, updateErrorHint, UPDATE_REL
 import { api } from '@/api/tauri';
 import { isWebHost } from '@/api/host';
 import { startWindowDrag } from '@/lib/windowDrag';
-import type { ServerConfig, ModelsConfigView, ProviderConfigView, ModelEntryView, ModelCapabilityInfo, ProviderModelInfo, TrashedSession, SandboxPolicyView, TokenUsageBucketStats } from '@/api/tauri';
+import type { ServerConfig, ModelsConfigView, ProviderConfigView, ModelEntryView, ProviderModelInfo, TrashedSession, SandboxPolicyView, TokenUsageBucketStats } from '@/api/tauri';
 import { useStore } from '@/store/useStore';
 import { useToast } from './Toast';
 import { WebhookPanel } from './automation/WebhookPanel';
@@ -517,7 +517,6 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
     models: {},
     routing: {},
   });
-  const [capabilities, setCapabilities] = useState<ModelCapabilityInfo[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const { showError } = useToast();
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -525,10 +524,7 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
   const loadConfig = async () => {
     setIsLoading(true);
     try {
-      const [cfg, caps] = await Promise.all([
-        api.getModelsConfig(),
-        api.getModelCapabilities(),
-      ]);
+      const cfg = await api.getModelsConfig();
       // Ensure default providers are always present
       const mergedProviders = { ...cfg.providers };
       for (const [name, providerConfig] of Object.entries(DEFAULT_PROVIDERS)) {
@@ -537,7 +533,6 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
         }
       }
       setModelsConfig({ ...cfg, providers: mergedProviders });
-      setCapabilities(caps);
     } catch (error) {
       console.error('加载配置失败:', error);
       showError('加载失败', '无法加载模型配置，请重试');
@@ -636,7 +631,7 @@ export function LLMSettings({ onSaveStatusChange }: { onSaveStatusChange: (statu
 
       {/* 内容区域 */}
       <div className="flex-1 min-h-0 overflow-hidden">
-        <ProviderModelsView config={modelsConfig} onChange={handleChange} capabilities={capabilities} />
+        <ProviderModelsView config={modelsConfig} onChange={handleChange} />
       </div>
 
       {/* 模型路由 Modal */}
@@ -673,10 +668,6 @@ const LOCKED_PROVIDERS = new Set(['DeepSeek']);
 
 /** 以账号登录鉴权、无需 API Key 的协议。 */
 const isOAuthProtocol = (protocol?: string) => isChatGptOAuthProtocol(protocol);
-
-/** 新注册模型的默认能力：ChatGPT 全系原生支持图片理解，同时具备对话与多模态能力。 */
-const defaultCapabilitiesFor = (protocol?: string): string[] =>
-  isChatGptOAuthProtocol(protocol) ? ['chat', 'multimodal'] : ['chat'];
 
 interface UrlPreset {
   label: string;
@@ -763,20 +754,12 @@ function ProviderBalanceSection({ providerName }: { providerName: string }) {
 // 供应商与模型 — 分栏视图
 // ---------------------------------------------------------------------------
 
-// 原生支持图片理解、配置时默认自动勾选多模态能力的模型名前缀（用户可手动取消勾选）
-const VISION_DEFAULT_MODEL_PREFIXES = ['deepseek-flash', 'glm-5.3-flash'];
-
-// 模型编辑时可勾选的能力：仅对话与多模态
-const EDITABLE_CAPABILITIES = ['chat', 'multimodal'];
-
 function ProviderModelsView({
   config,
   onChange,
-  capabilities,
 }: {
   config: ModelsConfigView;
   onChange: (c: ModelsConfigView) => void;
-  capabilities: ModelCapabilityInfo[];
 }) {
   const providerKeys = Object.keys(config.providers);
   const defaultKeys = Object.keys(DEFAULT_PROVIDERS).filter((k) => providerKeys.includes(k));
@@ -798,7 +781,7 @@ function ProviderModelsView({
   const [modelModalMode, setModelModalMode] = useState<'add' | 'edit' | null>(null);
   const [editingModelKey, setEditingModelKey] = useState('');
   const [modelDraft, setModelDraft] = useState<ModelEntryView>({
-    provider: '', model: '', capabilities: [], options: {}, context_window: undefined,
+    provider: '', model: '', options: {}, context_window: undefined,
   });
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [isFetchingModels, setIsFetchingModels] = useState(false);
@@ -862,7 +845,7 @@ function ProviderModelsView({
   // ---- Model handlers ----
   const openAddModel = () => {
     setModelModalMode('add');
-    setModelDraft({ provider: activeProvider, model: '', capabilities: [], options: {}, context_window: undefined });
+    setModelDraft({ provider: activeProvider, model: '', options: {}, context_window: undefined });
     setAvailableModels([]);
   };
 
@@ -906,11 +889,10 @@ function ProviderModelsView({
     onChange(next);
   };
 
-  // 模型名变化时，若 context_window 未设且有 chat/multimodal 能力，查映射默认值填入
+  // 模型名变化时，若 context_window 未设，查映射默认值填入
   useEffect(() => {
     const model = modelDraft.model.trim();
-    const hasCtxCapability = modelDraft.capabilities.includes('chat') || modelDraft.capabilities.includes('multimodal');
-    if (!model || !hasCtxCapability || modelDraft.context_window !== undefined) return;
+    if (!model || modelDraft.context_window !== undefined) return;
     let cancelled = false;
     api.resolveModelContextWindow(model).then((defaultCtx) => {
       if (!cancelled && defaultCtx > 0) {
@@ -918,33 +900,7 @@ function ProviderModelsView({
       }
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [modelDraft.model, modelDraft.capabilities, modelDraft.context_window]);
-
-  // 模型名变为命中默认视觉前缀时自动补勾多模态。
-  // 仅在模型名实际变化时触发：编辑已有模型（首次加载）保留原有选择，
-  // 用户手动取消勾选后也不会被重复补回。
-  const prevModelNameRef = useRef<string | null>(null);
-  useEffect(() => {
-    const model = modelDraft.model.trim();
-    const prev = prevModelNameRef.current;
-    prevModelNameRef.current = model;
-    if (prev === null || prev === model) return;
-    if (!model || modelDraft.capabilities.includes('multimodal')) return;
-    if (!VISION_DEFAULT_MODEL_PREFIXES.some((prefix) => model.startsWith(prefix))) return;
-    setModelDraft((prevDraft) =>
-      prevDraft.capabilities.includes('multimodal')
-        ? prevDraft
-        : { ...prevDraft, capabilities: [...prevDraft.capabilities, 'multimodal'] },
-    );
-  }, [modelDraft.model]);
-
-  const toggleCapability = (cap: string) => {
-    if (modelDraft.capabilities.includes(cap)) {
-      setModelDraft({ ...modelDraft, capabilities: modelDraft.capabilities.filter((c) => c !== cap) });
-    } else {
-      setModelDraft({ ...modelDraft, capabilities: [...modelDraft.capabilities, cap] });
-    }
-  };
+  }, [modelDraft.model, modelDraft.context_window]);
 
   const fetchModelsForProvider = async (providerKey: string) => {
     const provider = config.providers[providerKey];
@@ -965,7 +921,7 @@ function ProviderModelsView({
     }
   };
 
-  // 拉取供应商模型并自动注册（DeepSeek 填 key 后 / ChatGPT 登录后；ChatGPT 同步能力与上下文窗口）。
+  // 拉取供应商模型并自动注册（DeepSeek 填 key 后 / ChatGPT 登录后；ChatGPT 同步上下文窗口）。
   const autoRegisterModels = async (providerKey: string, isCancelled: () => boolean = () => false) => {
     const provider = config.providers[providerKey];
     if (!provider?.base_url || (!provider?.api_key && !isOAuthProtocol(provider?.protocol))) return;
@@ -978,12 +934,11 @@ function ProviderModelsView({
           .map((id) => ({ id }));
       if (isCancelled() || infos.length === 0) return;
       const next = { ...config };
-      const capabilities = defaultCapabilitiesFor(provider.protocol);
       let changed = false;
       for (const { id: modelId } of infos) {
         if (!oauth) {
           if (!next.models[modelId]) {
-            next.models = { ...next.models, [modelId]: { provider: providerKey, model: modelId, capabilities: [...capabilities], options: {} } };
+            next.models = { ...next.models, [modelId]: { provider: providerKey, model: modelId, options: {} } };
             changed = true;
           }
           continue;
@@ -992,27 +947,17 @@ function ProviderModelsView({
         const exists = Object.values(next.models).some((e) => e.provider === providerKey && e.model === modelId);
         if (exists) continue;
         const key = next.models[modelId] ? `${providerKey}-${modelId}` : modelId;
-        next.models = { ...next.models, [key]: { provider: providerKey, model: modelId, capabilities: [...capabilities], options: {} } };
+        next.models = { ...next.models, [key]: { provider: providerKey, model: modelId, options: {} } };
         changed = true;
       }
       if (oauth) {
-        // ChatGPT 模型补齐默认能力（chat + multimodal），上下文窗口以服务端声明为准并随之更新；
-        // 其他供应商的模型能力/窗口由用户维护（如 embedding 模型不应被补 chat），不做改动。
+        // ChatGPT 上下文窗口随服务端声明更新。
         const windows = new Map(infos.filter((i) => (i.context_window ?? 0) > 0).map((i) => [i.id, i.context_window as number]));
         for (const [key, entry] of Object.entries(next.models)) {
           if (entry.provider !== providerKey) continue;
-          const missing = capabilities.filter((cap) => !entry.capabilities.includes(cap));
           const window = windows.get(entry.model);
-          const windowChanged = window !== undefined && entry.context_window !== window;
-          if (missing.length > 0 || windowChanged) {
-            next.models = {
-              ...next.models,
-              [key]: {
-                ...entry,
-                capabilities: [...entry.capabilities, ...missing],
-                ...(windowChanged ? { context_window: window } : {}),
-              },
-            };
+          if (window !== undefined && entry.context_window !== window) {
+            next.models = { ...next.models, [key]: { ...entry, context_window: window } };
             changed = true;
           }
         }
@@ -1106,8 +1051,7 @@ function ProviderModelsView({
                 {isOAuthProtocol(selectedConfig.protocol) ? (
                   <ChatGptAuthPanel
                     onStatusChange={(status) => {
-                      // 已登录且具备计划额度权限时同步模型列表：新模型注册为 chat + multimodal，
-                      // 已有模型补齐缺失能力（无变化时不触发保存）。
+                      // 已登录且具备计划额度权限时同步模型列表和上下文窗口。
                       if (status.logged_in && status.plan_usage_enabled) autoRegisterModels(activeProvider);
                     }}
                   />
@@ -1271,12 +1215,6 @@ function ProviderModelsView({
                           <div>
                             <span className="font-medium text-sm">{key}</span>
                             <div className="text-xs text-muted-foreground mt-1">{m.model}</div>
-                            <div className="flex gap-1 mt-1">
-                              {m.capabilities.map((cap) => {
-                                const capInfo = capabilities.find((c) => c.key === cap);
-                                return <Badge key={cap} variant="secondary" className="text-[10px] px-1.5 py-0 h-5">{capInfo?.display_name || cap}</Badge>;
-                              })}
-                            </div>
                           </div>
                           <div className="flex items-center gap-1">
                             <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => openEditModel(key)} title="编辑"><Edit2 className="w-3.5 h-3.5" /></Button>
@@ -1337,35 +1275,19 @@ function ProviderModelsView({
               )}
             </div>
             <div>
-              <Label className="text-xs">能力</Label>
-              <div className="flex flex-wrap gap-1.5 mt-1">
-                {capabilities.filter((cap) => EDITABLE_CAPABILITIES.includes(cap.key)).map((cap) => (
-                  <button
-                    key={cap.key}
-                    className={`px-2 py-0.5 text-xs rounded border transition-colors ${modelDraft.capabilities.includes(cap.key) ? 'bg-primary/20 text-primary border-primary/40' : 'bg-secondary text-muted-foreground border-border hover:text-foreground'}`}
-                    onClick={() => toggleCapability(cap.key)}
-                  >
-                    {cap.display_name}
-                  </button>
-                ))}
-              </div>
+              <Label className="text-xs">上下文窗口 (context_window)</Label>
+              <Input
+                type="number"
+                className="h-8 text-sm mt-1"
+                placeholder="留空使用模型默认值"
+                value={modelDraft.context_window ?? ''}
+                onChange={(e) => {
+                  const v = e.target.value.trim();
+                  setModelDraft({ ...modelDraft, context_window: v === '' ? undefined : Math.max(0, parseInt(v, 10) || 0) });
+                }}
+              />
+              <p className="text-xs text-muted-foreground mt-0.5">单位：token。留空时从 context_windows.json 映射表取默认值。</p>
             </div>
-            {(modelDraft.capabilities.includes('chat') || modelDraft.capabilities.includes('multimodal')) && (
-              <div>
-                <Label className="text-xs">上下文窗口 (context_window)</Label>
-                <Input
-                  type="number"
-                  className="h-8 text-sm mt-1"
-                  placeholder="留空使用模型默认值"
-                  value={modelDraft.context_window ?? ''}
-                  onChange={(e) => {
-                    const v = e.target.value.trim();
-                    setModelDraft({ ...modelDraft, context_window: v === '' ? undefined : Math.max(0, parseInt(v, 10) || 0) });
-                  }}
-                />
-                <p className="text-xs text-muted-foreground mt-0.5">单位：token。留空时从 context_windows.json 映射表取默认值。</p>
-              </div>
-            )}
             <div className="flex justify-end gap-2 pt-1">
               <Button variant="ghost" size="sm" onClick={() => { setModelModalMode(null); setAvailableModels([]); }}>取消</Button>
               <Button size="sm" onClick={modelModalMode === 'add' ? addModel : saveModelEdit} disabled={!modelDraft.model}>{modelModalMode === 'add' ? '添加' : '保存'}</Button>
@@ -1493,7 +1415,7 @@ function RoutingSection({
     return `${model.provider} / ${model.model}`;
   };
 
-  // 路由槽位定义（不依赖 capabilities 列表，直接枚举）
+  // 路由槽位定义
   const routingSlots = [
     { key: 'chat', display_name: '对话' },
     { key: 'lite', display_name: '轻量文本' },
@@ -1535,20 +1457,11 @@ function RoutingSection({
         {routingSlots.map((slot) => {
           const currentModelKey = findModelKeyForRoute(slot.key);
           const search = routeSearch[slot.key] || '';
-          const filtered = modelKeys
-            .filter((mk) => {
-              const m = config.models[mk];
-              if (m.capabilities.length === 0) return true;
-              if (m.capabilities.includes(slot.key)) return true;
-              if (slot.key === 'lite' && m.capabilities.includes('chat')) return true;
-              if (slot.key === 'chat' && m.capabilities.includes('multimodal')) return true;
-              return false;
-            })
-            .filter((mk) => {
-              if (!search) return true;
-              const q = search.toLowerCase();
-              return mk.toLowerCase().includes(q) || modelLabel(mk).toLowerCase().includes(q);
-            });
+          const filtered = modelKeys.filter((mk) => {
+            if (!search) return true;
+            const q = search.toLowerCase();
+            return mk.toLowerCase().includes(q) || modelLabel(mk).toLowerCase().includes(q);
+          });
           return (
             <Card key={slot.key}>
               <CardContent className="p-3">

@@ -658,7 +658,6 @@ export interface ProviderConfigView {
 export interface ModelEntryView {
   provider: string;
   model: string;
-  capabilities: string[];
   options: Record<string, unknown>;
   context_window?: number;
 }
@@ -674,18 +673,6 @@ export interface ModelsConfigView {
   providers: Record<string, ProviderConfigView>;
   models: Record<string, ModelEntryView>;
   routing: Record<string, ModelEntryView>;
-}
-
-export interface ModelCapabilityInfo {
-  key: string;
-  display_name: string;
-}
-
-export interface CapabilityAvailabilityInfo {
-  key: string;
-  display_name: string;
-  enabled: boolean;
-  routed_model?: string;
 }
 
 // ============================================================================
@@ -1019,15 +1006,6 @@ export const api = {
   // 索引管理（列表/删除/重建）由「设置 → 索引管理」页经插件 UI 通道处理。
   prewarmWorkspaceIndex: (root: string): Promise<void> =>
     invoke('prewarm_workspace_index', { root }),
-
-  getModelCapabilities: (): Promise<ModelCapabilityInfo[]> =>
-    invoke('get_model_capabilities'),
-
-  getAvailableCapabilities: (): Promise<CapabilityAvailabilityInfo[]> =>
-    invoke('get_available_capabilities'),
-
-  hasModelCapability: (capability: string): Promise<boolean> =>
-    invoke('has_model_capability', { capability }),
 
   getModelList: (): Promise<string[]> =>
     invoke('get_model_list'),

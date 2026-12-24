@@ -1142,7 +1142,7 @@ fn parse_vector_mode(value: &str) -> MemoryVectorMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiangong_llm::models_config::{ModelCapability, ProviderConfig};
+    use tiangong_llm::models_config::ProviderConfig;
 
     fn models_with_routes(lite: bool, chat: bool) -> ModelsConfig {
         let mut models = ModelsConfig::default();
@@ -1156,13 +1156,8 @@ mod tests {
                 protocol: ProviderProtocol::Anthropic,
             },
         );
-        models.upsert_model("step-big", "step", "step-5", vec![ModelCapability::Chat]);
-        models.upsert_model(
-            "step-mini",
-            "step",
-            "step-mini",
-            vec![ModelCapability::Chat],
-        );
+        models.upsert_model("step-big", "step", "step-5");
+        models.upsert_model("step-mini", "step", "step-mini");
         if chat {
             models
                 .set_route_by_name(RoutingSlot::Chat, "step-big")

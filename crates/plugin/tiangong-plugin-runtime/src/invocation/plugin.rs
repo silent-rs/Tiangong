@@ -750,7 +750,6 @@ mod tests {
             sidecar: None,
             permissions: vec![],
             entrypoints: None,
-            model_requirements: None,
             storage_access: false,
             capabilities: None,
             ui: Some(serde_json::from_str(

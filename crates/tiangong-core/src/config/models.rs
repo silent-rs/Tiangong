@@ -5,6 +5,5 @@
 //! `from_llm_config` 已随 `ModelProviderConfig` 一并移除（client 直接消费 `ModelEndpoint`）。
 
 pub use tiangong_llm::models_config::{
-    ModelCapability, ModelEntry, ModelsConfig, ProviderConfig, ProviderReferences, ResolvedModel,
-    RoutingSlot,
+    ModelEntry, ModelsConfig, ProviderConfig, ResolvedModel, RoutingSlot,
 };

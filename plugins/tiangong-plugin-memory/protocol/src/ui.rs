@@ -80,13 +80,12 @@ pub struct MemoryRemoteSelection {
     pub has_api_key: bool,
 }
 
-/// LLM 快速选择候选（仅 chat 能力模型与 chat/lite 路由）。
+/// LLM 快速选择候选（注册模型与 chat/lite 路由）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryUiModel {
     pub key: String,
     pub provider: String,
     pub model: String,
-    pub capabilities: Vec<String>,
     /// 候选类型：route（路由槽位）| model（注册表模型）。
     #[serde(default)]
     pub kind: String,

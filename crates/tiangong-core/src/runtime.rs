@@ -103,10 +103,6 @@ impl RuntimeEngine {
     pub fn client(&self) -> &SingleProviderClient {
         &self.client
     }
-    /// 对话模型本身是否具备 multimodal 能力（multimodal 路由与 chat 路由指向同一模型）
-    pub fn chat_is_multimodal(&self) -> bool {
-        self.models_config.chat_is_multimodal()
-    }
     /// 获取 AgentConfig 引用
     pub fn agent_config(&self) -> &AgentConfig {
         &self.agent_config

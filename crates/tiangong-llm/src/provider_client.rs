@@ -244,7 +244,6 @@ impl SingleProviderClient {
             },
             None,
             self.cfg.context_window,
-            vec![crate::ModelCapability::Chat],
         )
     }
 

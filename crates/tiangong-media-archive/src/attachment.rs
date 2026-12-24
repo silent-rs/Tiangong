@@ -302,8 +302,7 @@ impl AttachmentTransaction {
                         text: file_attachment_instruction(index, &asset),
                     });
                 }
-                // 图片归档后以本地路径引用注入；以原生图片（base64）还是路径
-                // 发送给模型，由 CoreManager 投递时按会话模型能力决定。
+                // 归档时保留路径，CoreManager 投递时读取并转为原生图片。
                 MediaKind::Image => {
                     content.push(ContentBlock::AssetReference {
                         asset: asset.clone(),

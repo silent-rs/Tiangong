@@ -1,8 +1,5 @@
 //! 模型身份、注册引用与起轮绑定。配置来源由宿主注入，LLM 不依赖配置目录。
-use crate::{
-    ModelCapability, ModelEndpoint, ModelsConfig, OnRetryCallback, RoutingSlot,
-    SingleProviderClient,
-};
+use crate::{ModelEndpoint, ModelsConfig, OnRetryCallback, RoutingSlot, SingleProviderClient};
 use anyhow::{Result, anyhow, ensure};
 use std::sync::{Arc, Mutex};
 
@@ -19,23 +16,16 @@ pub struct ModelSelection {
     pub key: ModelKey,
     pub reference: Option<String>,
     pub context_window: Option<usize>,
-    pub capabilities: Vec<ModelCapability>,
     // 只用于判定是否需要整理历史；绝不拿它选择供应商或缓存认证信息。
     context_route: Option<[u8; 32]>,
 }
 
 impl ModelSelection {
-    pub fn new(
-        key: ModelKey,
-        reference: Option<String>,
-        context_window: Option<usize>,
-        capabilities: Vec<ModelCapability>,
-    ) -> Self {
+    pub fn new(key: ModelKey, reference: Option<String>, context_window: Option<usize>) -> Self {
         Self {
             key,
             reference,
             context_window,
-            capabilities,
             context_route: None,
         }
     }
@@ -53,7 +43,6 @@ impl ModelSelection {
             },
             reference,
             context_window: None,
-            capabilities: Vec::new(),
             context_route: None,
         }
     }
@@ -126,10 +115,6 @@ impl ModelsConfig {
                 let entry = self.models.get(name).ok_or_else(|| {
                     anyhow!("会话模型 {name} 已不在配置中，请重新选择模型或恢复该配置")
                 })?;
-                ensure!(
-                    entry.capabilities.contains(&ModelCapability::Chat),
-                    "模型 {name} 不支持对话（缺少 Chat 能力）"
-                );
                 (Some(name.to_owned()), entry)
             }
             None => {
@@ -163,7 +148,6 @@ impl ModelsConfig {
             },
             reference,
             context_window: entry.context_window,
-            capabilities: entry.capabilities.clone(),
         };
 
         ensure!(
@@ -263,7 +247,7 @@ mod tests {
             );
         }
         for (name, provider) in [("small", "one"), ("large", "one"), ("other", "two")] {
-            cfg.upsert_model(name, provider, "shared", vec![ModelCapability::Chat]);
+            cfg.upsert_model(name, provider, "shared");
         }
         cfg.models.get_mut("large").unwrap().context_window = Some(64000);
         cfg.set_route_by_name(RoutingSlot::Chat, "large").unwrap();

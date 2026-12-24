@@ -127,8 +127,8 @@ const sampleModelsConfig: ModelsConfigView = {
     ChatGPT: { base_url: 'https://api.openai.com/v1', api_key: 'sk-2', timeout_ms: 300000, protocol: 'openai' },
   },
   models: {
-    'deepseek-chat': { provider: 'DeepSeek', model: 'deepseek-chat', capabilities: ['chat'], options: {} },
-    'gpt-5.4': { provider: 'ChatGPT', model: 'gpt-5.4', capabilities: ['chat'], options: {} },
+    'deepseek-chat': { provider: 'DeepSeek', model: 'deepseek-chat', options: {} },
+    'gpt-5.4': { provider: 'ChatGPT', model: 'gpt-5.4', options: {} },
   },
   routing: {},
 };
@@ -314,12 +314,38 @@ describe('ModelTokenStatsModal 与 LLMSettings 集成', () => {
     expect(resetQuery.granularity).toBe('day');
   });
 
+  it('添加对话模型不需要选择多模态能力，仍能设置上下文窗口', async () => {
+    vi.spyOn(api, 'getModelsConfig').mockResolvedValue(sampleModelsConfig);
+    vi.spyOn(api, 'fetchProviderModels').mockResolvedValue([]);
+    vi.spyOn(api, 'getTokenUsageStats').mockResolvedValue(sampleReport());
+    vi.spyOn(api, 'resolveModelContextWindow').mockResolvedValue(65536);
+    const save = vi.spyOn(api, 'setModelsConfig').mockResolvedValue(undefined);
+    await act(async () => {
+      root.render(<ToastProvider><LLMSettings onSaveStatusChange={() => {}} /></ToastProvider>);
+    });
+    await act(async () => clickButtonByText(container, '添加模型'));
+    const dialog = document.body;
+    expect(dialog.textContent).not.toContain('多模态');
+    const input = dialog.querySelector('input[placeholder^="gpt-4o"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'deepseek-flash');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(dialog.querySelector<HTMLInputElement>('input[placeholder="留空使用模型默认值"]')?.value).toBe('65536');
+    vi.useFakeTimers();
+    try {
+      await act(async () => clickButtonByText(dialog, '添加'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      const model = save.mock.calls.at(-1)?.[0].models['deepseek-flash'];
+      expect(model).toMatchObject({ model: 'deepseek-flash', context_window: 65536 });
+      expect(model).not.toHaveProperty('capabilities');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('模型配置页展示 Token 总计入口并在点击后弹出统计 Modal', async () => {
     vi.spyOn(api, 'getModelsConfig').mockResolvedValue(sampleModelsConfig);
-    vi.spyOn(api, 'getModelCapabilities').mockResolvedValue([
-      { key: 'chat', display_name: '对话' },
-      { key: 'multimodal', display_name: '多模态' },
-    ]);
     vi.spyOn(api, 'fetchProviderModels').mockResolvedValue([]);
     vi.spyOn(api, 'getTokenUsageStats').mockResolvedValue(sampleReport());
 

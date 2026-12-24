@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tiangong_llm::{
-    ModelCapability, ModelEndpoint, ModelsConfig, ProviderStreamEvent as Event, RoutingSlot,
+    ModelEndpoint, ModelsConfig, ProviderStreamEvent as Event, RoutingSlot,
     provider_client::single_attempt_provider, request::ProviderRequest,
 };
 use tokio::sync::{mpsc, watch};
@@ -96,10 +96,7 @@ fn catalog(config: &ModelsConfig) -> Vec<Value> {
     let mut rows = Vec::new();
     let mut routed = false;
     for (key, entry) in entries {
-        if key.trim().is_empty()
-            || !entry.capabilities.contains(&ModelCapability::Chat)
-            || !usable(config, entry)
-        {
+        if key.trim().is_empty() || !usable(config, entry) {
             continue;
         }
         let is_default = !routed && default == Some(entry);
@@ -133,29 +130,26 @@ fn item(
         "id": id, "name": name, "provider": entry.provider, "label": entry.model, "model_id": entry.model,
         "is_default": is_default,
         "uses_oauth": config.providers.get(&entry.provider).is_some_and(|p| p.protocol.uses_oauth()),
-        "capabilities": entry.capabilities.iter().map(|c| c.key()).collect::<Vec<_>>(),
+        // 已发布的 Sidecar SDK 反序列化时要求此字段；不参与模型选择。
+        "capabilities": ["chat"],
         "context_window": entry.context_window,
     })
 }
-// 与原附件插件一致，优先 Chat、Lite，再按稳定注册名。不能只过滤 Chat 目录：
-// 多模态模型可以只绑定 Lite，也可以只声明 Multimodal。
+// 兼容旧插件的图片路由：对话模型均可接收图片，保留 Chat、Lite、注册名的优先级。
 fn vision(config: &ModelsConfig) -> Result<&tiangong_llm::ModelEntry> {
-    let eligible = |e: &&tiangong_llm::ModelEntry| {
-        e.capabilities.contains(&ModelCapability::Multimodal) && usable(config, e)
-    };
     [RoutingSlot::Chat, RoutingSlot::Lite]
         .iter()
         .filter_map(|slot| config.routing.get(slot))
-        .find(eligible)
+        .find(|e| usable(config, e))
         .or_else(|| {
             config
                 .models
                 .iter()
-                .filter(|(_, e)| eligible(e))
+                .filter(|(key, e)| !key.trim().is_empty() && usable(config, e))
                 .min_by_key(|(key, _)| *key)
                 .map(|(_, e)| e)
         })
-        .context("没有可用的多模态模型，请在模型设置中配置图片理解能力")
+        .context("没有可用的对话模型，请先在模型设置中配置模型")
 }
 fn resolve(
     mut config: ModelsConfig,
@@ -459,7 +453,7 @@ mod tests {
             ("z", "A", "another"),
             ("m", "A", "same"),
         ] {
-            cfg.upsert_model(key, provider, label, vec![ModelCapability::Chat]);
+            cfg.upsert_model(key, provider, label);
         }
         cfg.set_route_by_name(RoutingSlot::Chat, "a").unwrap();
         let rows = catalog(&cfg);
@@ -487,18 +481,11 @@ mod tests {
             ProviderProtocol::OpenAi,
             2000,
         );
-        cfg.upsert_model("text", "p", "text", vec![ModelCapability::Chat]);
-        cfg.set_route_by_name(RoutingSlot::Chat, "text").unwrap();
+        cfg.upsert_model("0-missing", "missing-provider", "unusable");
         assert!(vision(&cfg).is_err());
-        for name in ["b", "c"] {
-            cfg.upsert_model(
-                name,
-                "p",
-                name,
-                vec![ModelCapability::Chat, ModelCapability::Multimodal],
-            );
+        for name in ["b", "c", "a"] {
+            cfg.upsert_model(name, "p", name);
         }
-        cfg.upsert_model("a", "p", "a", vec![ModelCapability::Multimodal]);
         assert_eq!(
             resolve(cfg.clone(), "route:multimodal").unwrap().1.model,
             "a"
@@ -568,7 +555,7 @@ mod tests {
             .unwrap()
             .headers
             .insert("x-session".into(), "${session_id}".into());
-        cfg.upsert_model("chat", "p", "upstream", vec![ModelCapability::Chat]);
+        cfg.upsert_model("chat", "p", "upstream");
         cfg.upsert_provider(
             "q",
             &server.uri(),
@@ -576,8 +563,8 @@ mod tests {
             ProviderProtocol::OpenAiChatCompletions,
             2000,
         );
-        cfg.upsert_model("other", "q", "upstream", vec![ModelCapability::Chat]);
-        cfg.upsert_model("image", "p", "image", vec![ModelCapability::Multimodal]);
+        cfg.upsert_model("other", "q", "upstream");
+        cfg.upsert_model("unusable", "missing-provider", "bare");
         cfg.set_route_by_name(RoutingSlot::Chat, "chat").unwrap();
         tiangong_config::io::save_models_config_at(root.path(), &cfg).unwrap();
         let list = crate::bridge_call(&id, "model.list", "{}").unwrap();
@@ -589,6 +576,7 @@ mod tests {
         let list: Value = serde_json::from_str(&list).unwrap();
         assert_eq!(list.as_array().unwrap().len(), 2);
         assert_eq!(list[0]["is_default"], true);
+        assert_eq!(list[0]["capabilities"], json!(["chat"]));
         assert!(call(&id, "a", "model.invoke", request("1", "key:chat")).is_err());
         loaded_plugins()
             .lock()
@@ -601,7 +589,7 @@ mod tests {
         let mut stale = request("stale", "key:chat");
         stale["expected"] = json!({"provider":"q", "model":"upstream"});
         assert!(call(&id, "a", "model.invoke", stale).is_err());
-        for model in ["key:image", "key:deleted", "http://example.test"] {
+        for model in ["key:unusable", "key:deleted", "http://example.test"] {
             assert!(call(&id, "a", "model.invoke", request("1", model)).is_err());
         }
         assert!(server.received_requests().await.unwrap().is_empty());

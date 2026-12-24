@@ -199,7 +199,7 @@ pub struct LegacyMemoryModels {
     /// 旧 `routing.rerank` 解析出的端点。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<LegacyMemoryEndpoint>,
-    /// 仅具备 embedding / rerank 能力、已从 models 注册表移除的模型条目（原样保留）。
+    /// 原样保留既有交接文件中的归档条目，不再从模型注册表移除条目。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub retired_models: std::collections::BTreeMap<String, Value>,
 }
@@ -239,7 +239,7 @@ pub fn load_legacy_memory_models(path: &Path) -> Result<Option<LegacyMemoryModel
 /// 把 models.json 中残留的 embedding / rerank 配置迁出到独立交接文件。
 ///
 /// 处理顺序保证不丢数据：
-/// 1. 从原始 JSON 中摘出 `routing.embedding/rerank` 与能力标记；
+/// 1. 从原始 JSON 中摘出 `routing.embedding/rerank`，不修改模型注册表；
 /// 2. 先写交接文件（与尚未被 Memory 消费的旧交接内容合并，已有值优先）；
 /// 3. 交接文件写入成功后才改写 models.json。
 ///
@@ -262,7 +262,7 @@ pub fn extract_legacy_memory_models_at(dir: &Path) -> Result<bool> {
 
     let providers = root.get("providers").cloned().unwrap_or(Value::Null);
     let registry = root.get("models").cloned().unwrap_or(Value::Null);
-    let retired_keys = tiangong_llm::models_config::RETIRED_MODEL_KEYS;
+    let retired_keys = &["embedding", "rerank"];
     let mut legacy = LegacyMemoryModels::default();
     let mut changed = false;
 
@@ -286,34 +286,6 @@ pub fn extract_legacy_memory_models_at(dir: &Path) -> Result<bool> {
         }
     }
 
-    if let Some(models) = root.get_mut("models").and_then(Value::as_object_mut) {
-        let mut fully_retired = Vec::new();
-        for (key, entry) in models.iter_mut() {
-            let original = entry.clone();
-            let Some(capabilities) = entry.get_mut("capabilities").and_then(Value::as_array_mut)
-            else {
-                continue;
-            };
-            let before = capabilities.len();
-            capabilities.retain(|capability| {
-                !capability
-                    .as_str()
-                    .is_some_and(|capability| retired_keys.contains(&capability))
-            });
-            if capabilities.len() == before {
-                continue;
-            }
-            changed = true;
-            if capabilities.is_empty() {
-                fully_retired.push((key.clone(), original));
-            }
-        }
-        for (key, original) in fully_retired {
-            models.remove(&key);
-            legacy.retired_models.insert(key, original);
-        }
-    }
-
     if !changed {
         return Ok(false);
     }
@@ -331,9 +303,6 @@ pub fn extract_legacy_memory_models_at(dir: &Path) -> Result<bool> {
         .unwrap_or_default();
     merged.embedding = merged.embedding.or(legacy.embedding);
     merged.rerank = merged.rerank.or(legacy.rerank);
-    for (key, entry) in legacy.retired_models {
-        merged.retired_models.entry(key).or_insert(entry);
-    }
     if let Some(parent) = handoff_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("创建目录失败：{}", parent.display()))?;
@@ -519,9 +488,7 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
 mod tests {
     use super::*;
     use tiangong_llm::ProviderProtocol;
-    use tiangong_llm::models_config::{
-        ModelCapability, ModelEntry, ModelsConfig, ProviderConfig, RoutingSlot,
-    };
+    use tiangong_llm::models_config::{ModelEntry, ModelsConfig, ProviderConfig, RoutingSlot};
 
     fn write_legacy_models_json(dir: &Path) {
         std::fs::write(
@@ -568,23 +535,14 @@ mod tests {
         assert_eq!(embedding.dimension, Some(1024));
         let rerank = legacy.rerank.expect("内联 rerank 路由应迁出");
         assert_eq!(rerank.model, "bge-reranker-v2-m3");
-        assert!(
-            legacy.retired_models.contains_key("bge"),
-            "纯 embedding 模型归档"
-        );
-        assert!(!legacy.retired_models.contains_key("both"));
+        assert!(legacy.retired_models.is_empty());
 
         let raw: Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("models.json")).unwrap())
                 .unwrap();
         assert!(raw["routing"].get("embedding").is_none());
         assert!(raw["routing"].get("rerank").is_none());
-        assert!(raw["models"].get("bge").is_none());
-        assert_eq!(
-            raw["models"]["both"]["capabilities"],
-            serde_json::json!(["chat"])
-        );
-
+        assert_eq!(raw["models"]["bge"]["options"]["dimension"], 1024);
         let models = load_models_config_at(dir.path());
         assert_eq!(models.routing.len(), 1);
         assert!(models.routing.contains_key(&RoutingSlot::Chat));
@@ -793,7 +751,44 @@ mod tests {
         );
     }
 
-    /// save_models_config_at 应把 routing 中未注册到 models 的条目自动补入 models。
+    #[test]
+    fn unknown_model_fields_disappear_only_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let original = serde_json::json!({
+            "obsolete": true,
+            "providers": {"p": {"base_url":"https://example.invalid", "api_key":"fixture", "old":42}},
+            "models": {
+                "a": {"provider":"p", "model":"a", "capabilities":["embedding"], "options":{"custom":true}},
+                "b": {"provider":"p", "model":"b", "capabilities":{"unexpected":"shape"}, "old":1}
+            },
+            "routing": {
+                "chat":"a", "multimodal":42,
+                "lite":{"provider":"p", "model":"b", "context_window":4096, "capabilities":false}
+            }
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let config = crate::loader::load_tiangong_config_from_dir(dir.path()).models;
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(config.models.len(), 2);
+        assert_eq!(config.routing[&RoutingSlot::Chat], config.models["a"]);
+        assert_eq!(
+            config.routing[&RoutingSlot::Lite].context_window,
+            Some(4096)
+        );
+        save_models_config_at(dir.path(), &config).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("obsolete").is_none());
+        assert!(saved["providers"]["p"].get("old").is_none());
+        assert!(saved["models"]["b"].get("old").is_none());
+        assert!(saved["routing"].get("multimodal").is_none());
+        assert!(!saved.to_string().contains("capabilities"));
+        assert_eq!(saved["models"]["a"]["options"]["custom"], true);
+        assert_eq!(load_models_config_at(dir.path()), config);
+        assert!(!legacy_memory_models_path(dir.path()).exists());
+    }
+
     #[test]
     fn save_auto_registers_routing_entries_to_models() {
         let dir = tempfile::tempdir().unwrap();
@@ -813,7 +808,6 @@ mod tests {
             ModelEntry {
                 provider: "p".to_string(),
                 model: "gpt-4".to_string(),
-                capabilities: vec![ModelCapability::Chat],
                 options: serde_json::json!({}),
                 context_window: None,
             },
