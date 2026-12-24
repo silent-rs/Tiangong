@@ -1,16 +1,9 @@
 //! Memory 系统独立配置（v2）。
 //!
-//! 该模块只依赖 `tiangong-memory` 和 `tiangong-llm`，让 Memory 的模型、
-//! Embedding、Rerank 配置脱离全局模型路由：
-//!
 //! - **LLM**：推荐从 `models.json` 快速选择（`models_ref`），只保存 key，运行时解析；
 //!   未指定 key 时跟随 `lite` 路由，`lite` 未配置时回落 `chat`。也可填写独立端点（`remote`）。
 //! - **Embedding / Rerank**：只归 Memory 管理，来源为 `builtin`（按 `local_tier`
 //!   本地运行，阶段 2 接入）或 `remote`（独立在线端点），不再引用 `models.json`。
-//!
-//! 旧版（v1）配置保存的是从 `models.json` 复制出的完整端点，加载时自动升级；
-//! 宿主从 `models.json` 迁出的 embedding / rerank（`data/memory/legacy-models.json`）
-//! 也在加载时并入并归档。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,8 +11,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tiangong_config::io::{LEGACY_MEMORY_MODELS_FILE, LegacyMemoryEndpoint, LegacyMemoryModels};
 use tiangong_llm::models_config::{ModelEntry, ModelsConfig, ResolvedModel, RoutingSlot};
 use tiangong_llm::{
     EmbeddingEndpointConfig, LlmEndpointConfig, ProviderProtocol, RerankEndpointConfig,
@@ -108,7 +99,7 @@ pub enum MemoryLlmSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
-    /// 独立在线端点（兼容旧配置中无法反查 key 的端点）。
+    /// 独立在线端点。
     Remote(MemoryRemoteEndpoint),
 }
 
@@ -136,7 +127,7 @@ pub enum MemoryRerankSource {
 /// 在线端点配置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MemoryRemoteEndpoint {
-    /// 来源标注（如迁移前的 provider 名），仅用于展示。
+    /// 来源标注（如 provider 名），仅用于展示。
     #[serde(default, alias = "provider", skip_serializing_if = "Option::is_none")]
     pub provider_key: Option<String>,
     pub base_url: String,
@@ -171,17 +162,6 @@ impl MemoryRemoteEndpoint {
     fn resolved_api_key(&self) -> String {
         resolve_api_key(&self.api_key)
     }
-
-    fn from_legacy(endpoint: &LegacyMemoryEndpoint) -> Self {
-        Self {
-            provider_key: Some(endpoint.provider.clone()).filter(|value| !value.is_empty()),
-            base_url: endpoint.base_url.clone(),
-            api_key: endpoint.api_key.clone(),
-            model: endpoint.model.clone(),
-            protocol: endpoint.protocol,
-            timeout_ms: endpoint.timeout_ms,
-        }
-    }
 }
 
 fn default_timeout_ms() -> u64 {
@@ -194,11 +174,6 @@ fn default_timeout_ms() -> u64 {
 
 pub fn default_memory_config_path() -> PathBuf {
     crate::paths::memory_data_dir().join("config.json")
-}
-
-/// 宿主从 models.json 迁出的旧 embedding / rerank 交接文件。
-pub fn legacy_models_handoff_path() -> PathBuf {
-    crate::paths::memory_data_dir().join(LEGACY_MEMORY_MODELS_FILE)
 }
 
 /// Memory 禁用标记文件路径：~/.tiangong/data/memory/.disabled
@@ -248,19 +223,12 @@ fn resolve_api_key(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 加载 / 升级 / 保存
+// 加载 / 保存
 // ---------------------------------------------------------------------------
 
 impl MemoryConfig {
-    /// 从默认位置加载并完成迁移：v1 升级、并入宿主交接文件，发生变化时落盘。
     pub fn load() -> Result<Self> {
-        let storage_root = crate::paths::storage_root();
-        let models = tiangong_config::io::load_models_config_at(&storage_root);
-        Self::load_and_migrate(
-            &default_memory_config_path(),
-            &legacy_models_handoff_path(),
-            &models,
-        )
+        Self::load_from_path(&default_memory_config_path())
     }
 
     pub fn load_or_default() -> Self {
@@ -273,109 +241,18 @@ impl MemoryConfig {
         }
     }
 
-    /// 仅读取并升级（不并入交接文件、不写盘）。
+    /// 只读取独立配置，模型引用在运行时解析。仅文件不存在时使用默认值。
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        Self::read_upgraded(path, &ModelsConfig::default()).map(|(config, _)| config)
-    }
-
-    /// 读取配置，完成 v1 升级与交接文件并入；有变化时先备份旧文件再写回，
-    /// 写回成功后把交接文件归档为 `*.migrated`。
-    pub fn load_and_migrate(
-        config_path: &Path,
-        handoff_path: &Path,
-        models: &ModelsConfig,
-    ) -> Result<Self> {
-        let (mut config, upgraded) = Self::read_upgraded(config_path, models)?;
-        let handoff = match tiangong_config::io::load_legacy_memory_models(handoff_path) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!("Memory 旧模型交接文件不可读，暂不并入：{error}");
-                None
+        let content = match fs::read_to_string(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            result => {
+                result.with_context(|| format!("读取 Memory 配置失败：{}", path.display()))?
             }
         };
-        let outcome = handoff
-            .as_ref()
-            .map(|legacy| config.merge_legacy_models(legacy))
-            .unwrap_or_default();
-        let merged = outcome.changed;
-
-        if upgraded || merged {
-            if upgraded && config_path.exists() {
-                let backup = config_path.with_extension("json.v1.bak");
-                if !backup.exists() {
-                    fs::copy(config_path, &backup)
-                        .with_context(|| format!("备份旧 Memory 配置失败：{}", backup.display()))?;
-                }
-            }
-            config.save_to_path(config_path)?;
-            tracing::info!(
-                upgraded,
-                merged,
-                "Memory 配置已迁移到 v{MEMORY_CONFIG_VERSION}"
-            );
-        }
-        // 仍有未并入的旧配置时保留交接文件，等用户补全后再消费。
-        if handoff.is_some() && !outcome.pending {
-            archive_handoff(handoff_path);
-        }
-        Ok(config)
-    }
-
-    /// 读取磁盘配置；返回 (配置, 是否由旧格式升级)。
-    fn read_upgraded(path: &Path, models: &ModelsConfig) -> Result<(Self, bool)> {
-        if !path.exists() {
-            return Ok((Self::default(), false));
-        }
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("读取 Memory 配置失败：{}", path.display()))?;
-        let raw: Value = serde_json::from_str(&content)
-            .with_context(|| format!("解析 Memory 配置失败：{}", path.display()))?;
-        let version = raw.get("version").and_then(Value::as_u64).unwrap_or(1);
-        if version >= u64::from(MEMORY_CONFIG_VERSION) {
-            let config = serde_json::from_value(raw)
-                .with_context(|| format!("解析 Memory 配置失败：{}", path.display()))?;
-            return Ok((config, false));
-        }
-        let legacy: LegacyMemoryConfigV1 = serde_json::from_value(raw)
-            .with_context(|| format!("解析旧版 Memory 配置失败：{}", path.display()))?;
-        Ok((legacy.upgrade(models), true))
-    }
-
-    /// 并入宿主迁出的旧 embedding / rerank；仅在对应项未配置时生效。
-    /// 返回配置是否发生变化。
-    pub fn merge_legacy_models(&mut self, legacy: &LegacyMemoryModels) -> LegacyMergeOutcome {
-        let mut outcome = LegacyMergeOutcome::default();
-        if self.embedding.is_none()
-            && let Some(endpoint) = legacy.embedding.as_ref()
-        {
-            match endpoint.dimension {
-                Some(dimension) => {
-                    self.embedding = Some(MemoryEmbeddingSource::Remote {
-                        endpoint: MemoryRemoteEndpoint::from_legacy(endpoint),
-                        dimension,
-                    });
-                    outcome.changed = true;
-                }
-                None => {
-                    // 缺维度无法构造运行配置；标记未消费，交接文件保持原地，
-                    // 用户在 Memory 页面补全维度后下次启动仍可并入。
-                    outcome.pending = true;
-                    tracing::warn!(
-                        model = %endpoint.model,
-                        "旧 embedding 路由缺少 options.dimension，未自动并入，请在 Memory 页面重新配置"
-                    );
-                }
-            }
-        }
-        if self.rerank.is_none()
-            && let Some(endpoint) = legacy.rerank.as_ref()
-        {
-            self.rerank = Some(MemoryRerankSource::Remote(
-                MemoryRemoteEndpoint::from_legacy(endpoint),
-            ));
-            outcome.changed = true;
-        }
-        outcome
+        serde_json::from_str(&content)
+            .with_context(|| format!("解析 Memory 配置失败：{}", path.display()))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -621,136 +498,6 @@ fn resolved_model_by_key(models: &ModelsConfig, model_key: &str) -> Result<Resol
                 .flatten()
         })
         .ok_or_else(|| anyhow::anyhow!("模型不存在：{model_key}"))
-}
-
-/// 按端点反查 models.json 中的模型 key（仅用于 v1 升级）。
-fn find_model_key(
-    models: &ModelsConfig,
-    base_url: &str,
-    model_name: &str,
-    protocol: ProviderProtocol,
-) -> Option<String> {
-    let mut candidates = models
-        .models
-        .iter()
-        .filter_map(|(key, entry)| {
-            let provider = models.providers.get(&entry.provider)?;
-            (provider.base_url == base_url
-                && provider.protocol == protocol
-                && entry.model == model_name)
-                .then(|| key.clone())
-        })
-        .collect::<Vec<_>>();
-    candidates.sort();
-    candidates.into_iter().next()
-}
-
-/// 交接文件并入后归档，避免重复并入；归档失败仅告警（并入逻辑本身幂等）。
-/// 交接文件并入结果。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LegacyMergeOutcome {
-    /// 配置是否发生变化（需要写回磁盘）。
-    pub changed: bool,
-    /// 是否仍有旧配置无法并入（信息不足），交接文件需保留。
-    pub pending: bool,
-}
-
-fn archive_handoff(path: &Path) {
-    let archived = path.with_extension("json.migrated");
-    if let Err(error) = fs::rename(path, &archived) {
-        tracing::warn!("归档 Memory 旧模型交接文件失败：{error}");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// v1 兼容
-// ---------------------------------------------------------------------------
-
-/// v1 配置：三类模型都保存从 models.json 复制出的完整端点。
-#[derive(Debug, Clone, Default, Deserialize)]
-struct LegacyMemoryConfigV1 {
-    #[serde(default)]
-    model: Option<LegacyEndpointV1>,
-    #[serde(default)]
-    embedding: Option<LegacyEndpointV1>,
-    #[serde(default)]
-    rerank: Option<LegacyEndpointV1>,
-    #[serde(default)]
-    vector_mode: MemoryVectorMode,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct LegacyEndpointV1 {
-    #[serde(default, alias = "provider")]
-    provider_key: Option<String>,
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    protocol: ProviderProtocol,
-    #[serde(default = "default_timeout_ms")]
-    timeout_ms: u64,
-    #[serde(default)]
-    dimension: usize,
-}
-
-impl LegacyEndpointV1 {
-    fn is_blank(&self) -> bool {
-        self.base_url.trim().is_empty() && self.model.trim().is_empty()
-    }
-
-    fn into_remote(self) -> MemoryRemoteEndpoint {
-        MemoryRemoteEndpoint {
-            provider_key: self.provider_key,
-            base_url: self.base_url,
-            api_key: self.api_key,
-            model: self.model,
-            protocol: self.protocol,
-            timeout_ms: self.timeout_ms,
-        }
-    }
-}
-
-impl LegacyMemoryConfigV1 {
-    fn upgrade(self, models: &ModelsConfig) -> MemoryConfig {
-        let model =
-            self.model.filter(|endpoint| !endpoint.is_blank()).map(
-                |endpoint| match find_model_key(
-                    models,
-                    &endpoint.base_url,
-                    &endpoint.model,
-                    endpoint.protocol,
-                ) {
-                    Some(key) => MemoryLlmSource::ModelsRef { key: Some(key) },
-                    None => MemoryLlmSource::Remote(endpoint.into_remote()),
-                },
-            );
-        let embedding = self
-            .embedding
-            .filter(|endpoint| !endpoint.is_blank())
-            .map(|endpoint| {
-                let dimension = endpoint.dimension;
-                MemoryEmbeddingSource::Remote {
-                    endpoint: endpoint.into_remote(),
-                    dimension,
-                }
-            });
-        let rerank = self
-            .rerank
-            .filter(|endpoint| !endpoint.is_blank())
-            .map(|endpoint| MemoryRerankSource::Remote(endpoint.into_remote()));
-        MemoryConfig {
-            version: MEMORY_CONFIG_VERSION,
-            local_tier: MemoryLocalTier::default(),
-            model,
-            embedding,
-            rerank,
-            vector_mode: self.vector_mode,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,182 +957,44 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_v1_config_and_keeps_remote_endpoints() {
+    fn independent_model_config_roundtrips_without_writes_on_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        fs::write(
-            &path,
-            r#"{
-              "model": { "provider_key": "step", "base_url": "https://api.stepfun.com/v1",
-                         "api_key": "sk-step", "model": "step-5", "protocol": "anthropic" },
-              "embedding": { "provider_key": "LM studio", "base_url": "http://127.0.0.1:1234/v1",
-                             "api_key": "lm", "model": "text-embedding-bge-m3",
-                             "timeout_ms": 300000, "dimension": 1024 },
-              "rerank": { "base_url": "http://127.0.0.1:1234/v1", "api_key": "lm",
-                          "model": "bge-reranker-v2-m3" },
-              "vector_mode": "auto"
-            }"#,
-        )
-        .unwrap();
-        let handoff = dir.path().join("legacy-models.json");
-        let models = models_with_routes(true, true);
-
-        let config = MemoryConfig::load_and_migrate(&path, &handoff, &models).unwrap();
-
-        assert_eq!(config.version, MEMORY_CONFIG_VERSION);
         assert_eq!(
-            config.model,
-            Some(MemoryLlmSource::ModelsRef {
-                key: Some("step-big".to_string())
-            }),
-            "能反查到 key 的 LLM 转为模型引用"
+            MemoryConfig::load_from_path(&path).unwrap(),
+            MemoryConfig::default()
         );
-        match config.embedding.as_ref().unwrap() {
-            MemoryEmbeddingSource::Remote {
-                endpoint,
-                dimension,
-            } => {
-                assert_eq!(*dimension, 1024);
-                assert_eq!(endpoint.model, "text-embedding-bge-m3");
-                assert_eq!(endpoint.timeout_ms, 300_000);
-            }
-            other => panic!("应升级为在线 embedding：{other:?}"),
-        }
-        assert!(matches!(config.rerank, Some(MemoryRerankSource::Remote(_))));
-        assert!(
-            dir.path().join("config.json.v1.bak").exists(),
-            "应保留 v1 备份"
-        );
-
-        let reread: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(reread["version"], 2);
-        assert_eq!(reread["embedding"]["source"], "remote");
-
-        // 二次加载不再改写。
-        let again = MemoryConfig::load_and_migrate(&path, &handoff, &models).unwrap();
-        assert_eq!(again, config);
-    }
-
-    #[test]
-    fn v1_llm_without_matching_key_stays_remote() {
-        let legacy = LegacyMemoryConfigV1 {
-            model: Some(LegacyEndpointV1 {
-                base_url: "https://other.example/v1".into(),
-                api_key: "sk".into(),
-                model: "custom".into(),
-                ..Default::default()
+        assert!(!path.exists());
+        let config = MemoryConfig {
+            model: Some(MemoryLlmSource::ModelsRef {
+                key: Some("step-big".into()),
             }),
-            ..Default::default()
-        };
-        let config = legacy.upgrade(&models_with_routes(true, true));
-        assert!(matches!(config.model, Some(MemoryLlmSource::Remote(_))));
-    }
-
-    #[test]
-    fn merges_handoff_only_when_component_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let handoff = dir.path().join("legacy-models.json");
-        let legacy = LegacyMemoryModels {
-            embedding: Some(LegacyMemoryEndpoint {
-                provider: "lm".into(),
-                base_url: "http://127.0.0.1:1234/v1".into(),
-                api_key: "${LM_KEY}".into(),
-                protocol: ProviderProtocol::OpenAiChatCompletions,
-                timeout_ms: 300_000,
-                model: "text-embedding-bge-m3".into(),
-                dimension: Some(1024),
+            embedding: Some(MemoryEmbeddingSource::Remote {
+                endpoint: MemoryRemoteEndpoint {
+                    base_url: "https://example.invalid".into(),
+                    model: "test-embedding".into(),
+                    ..Default::default()
+                },
+                dimension: 1024,
             }),
-            rerank: Some(LegacyMemoryEndpoint {
-                provider: "lm".into(),
-                base_url: "http://127.0.0.1:1234/v1".into(),
-                api_key: String::new(),
-                protocol: ProviderProtocol::OpenAiChatCompletions,
-                timeout_ms: 60_000,
-                model: "bge-reranker-v2-m3".into(),
-                dimension: None,
-            }),
-            retired_models: Default::default(),
-        };
-        fs::write(&handoff, serde_json::to_string(&legacy).unwrap()).unwrap();
-        // 已有 rerank 配置：不应被交接内容覆盖。
-        MemoryConfig {
             rerank: Some(MemoryRerankSource::Builtin),
             ..Default::default()
-        }
-        .save_to_path(&path)
-        .unwrap();
-
-        let config =
-            MemoryConfig::load_and_migrate(&path, &handoff, &ModelsConfig::default()).unwrap();
-
-        match config.embedding.as_ref().unwrap() {
-            MemoryEmbeddingSource::Remote {
-                endpoint,
-                dimension,
-            } => {
-                assert_eq!(*dimension, 1024);
-                assert_eq!(endpoint.api_key, "${LM_KEY}", "密钥保持原始引用写法");
-                assert_eq!(endpoint.provider_key.as_deref(), Some("lm"));
-            }
-            other => panic!("交接 embedding 应并入：{other:?}"),
-        }
-        assert_eq!(config.rerank, Some(MemoryRerankSource::Builtin));
-        assert!(!handoff.exists(), "交接文件并入后归档");
-        assert!(dir.path().join("legacy-models.json.migrated").exists());
-
-        let reloaded = MemoryConfig::load_from_path(&path).unwrap();
-        assert_eq!(reloaded, config, "并入结果已落盘");
+        };
+        config.save_to_path(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(MemoryConfig::load_from_path(&path).unwrap(), config);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
-    fn handoff_embedding_without_dimension_is_not_merged() {
-        let mut config = MemoryConfig::default();
-        let changed = config.merge_legacy_models(&LegacyMemoryModels {
-            embedding: Some(LegacyMemoryEndpoint {
-                provider: "p".into(),
-                base_url: "http://x/v1".into(),
-                api_key: String::new(),
-                protocol: ProviderProtocol::OpenAiChatCompletions,
-                timeout_ms: 60_000,
-                model: "e".into(),
-                dimension: None,
-            }),
-            ..Default::default()
-        });
-        assert!(!changed.changed, "缺维度不构成配置变化");
-        assert!(changed.pending, "缺维度应标记为待处理，交接文件不归档");
-        assert!(config.embedding.is_none());
-    }
-
-    #[test]
-    fn handoff_is_kept_when_legacy_embedding_cannot_be_merged() {
+    fn invalid_model_source_is_not_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let handoff = dir.path().join("legacy-models.json");
-        let legacy = LegacyMemoryModels {
-            embedding: Some(LegacyMemoryEndpoint {
-                provider: "p".into(),
-                base_url: "http://x/v1".into(),
-                api_key: String::new(),
-                protocol: ProviderProtocol::OpenAiChatCompletions,
-                timeout_ms: 60_000,
-                model: "e".into(),
-                dimension: None,
-            }),
-            ..Default::default()
-        };
-        std::fs::write(&handoff, serde_json::to_string(&legacy).unwrap()).unwrap();
-
-        let config =
-            MemoryConfig::load_and_migrate(&path, &handoff, &ModelsConfig::default()).unwrap();
-
-        assert!(config.embedding.is_none(), "缺维度不应并入");
-        assert!(handoff.exists(), "未消费的交接文件必须保留待人工补全");
-        assert!(
-            !dir.path().join("legacy-models.json.migrated").exists(),
-            "未消费完不应归档"
-        );
+        let data = r#"{"model":{"model":"missing-source"}}"#;
+        fs::write(&path, data).unwrap();
+        assert!(MemoryConfig::load_from_path(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
     }
 
     #[test]
