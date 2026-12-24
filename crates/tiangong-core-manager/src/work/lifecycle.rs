@@ -48,7 +48,8 @@ impl WorkManager {
             return false;
         }
         for e in &mut entries {
-            if e.state.is_inflight() {
+            // 快照不含待投递请求，恢复为排队会让后续工作永久等待。
+            if e.state.is_inflight() || e.state == WorkState::Queued {
                 e.state = WorkState::Interrupted;
                 e.activity = WorkActivity::Pending;
                 e.last_activity = None;
@@ -74,7 +75,7 @@ impl WorkManager {
             .find(|e| e.session_id == session && e.state == WorkState::WaitingUser)
             .map(|e| (e.work_id.clone(), e.task.clone()))
     }
-    /// None 表示控制目标已被其他工作替换；返回值指示是否需要中断正在执行的 Core。
+    /// None 表示目标已被替换或执行已结束；返回值指示是否需要中断正在执行的 Core。
     pub fn stop_work(&self, session: &str, work: &str, cancel: bool) -> Option<bool> {
         let mut state = self.lock();
         let entry = state
@@ -82,7 +83,10 @@ impl WorkManager {
             .iter_mut()
             .rev()
             .find(|e| e.session_id == session)?;
-        if entry.work_id != work {
+        if entry.work_id != work
+            || entry.state.is_terminal()
+            || entry.state == WorkState::ReportQueued
+        {
             return None;
         }
         entry.state = if cancel {
@@ -102,7 +106,14 @@ impl WorkManager {
         Some(state.running.remove(work))
     }
     pub fn interrupt_queued(&self, request: &DispatchRequest) {
-        if let Some(e) = self.lock().entries.iter_mut().rev().find(|e| {
+        let mut state = self.lock();
+        // 同会话在途时，排队请求可能只在 pending 中，没有独立登记。
+        state.pending.retain(|p| {
+            p.session_id != request.session_id
+                || p.work_id != request.work_id
+                || p.execution_id != request.execution_id
+        });
+        if let Some(e) = state.entries.iter_mut().rev().find(|e| {
             e.session_id == request.session_id
                 && e.work_id == request.work_id
                 && e.state == WorkState::Queued
@@ -145,5 +156,95 @@ impl WorkManager {
     }
     pub fn test_started(&self, id: String) {
         self.lock().running.insert(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Events;
+    use crate::work::QueueDecision;
+
+    fn request(execution: &str) -> DispatchRequest {
+        DispatchRequest {
+            work_id: "work".into(),
+            execution_id: execution.into(),
+            session_id: "session".into(),
+            task: "test".into(),
+            model: None,
+            cwd: None,
+            after_work_id: None,
+            parallel: false,
+            reused_session: false,
+        }
+    }
+
+    #[test]
+    fn restored_queue_without_payload_does_not_block_new_work() {
+        let events = Events::default();
+        let original = WorkManager::new(events.publisher());
+        original.enqueue(
+            request("old"),
+            "dependency",
+            "queued".into(),
+            None,
+            String::new(),
+        );
+        let restored = WorkManager::new(events.publisher());
+        assert!(restored.restore(original.snapshot()));
+        assert_eq!(restored.snapshot()[0].state, WorkState::Interrupted);
+        let mut next = request("next");
+        next.work_id = "other".into();
+        assert_eq!(
+            restored.schedule(&next, "/ws", String::new()),
+            QueueDecision::DispatchNow
+        );
+    }
+
+    #[test]
+    fn interrupted_queue_is_not_dispatched_and_new_execution_survives() {
+        let work = WorkManager::new(Events::default().publisher());
+        for execution in ["old", "new"] {
+            work.enqueue(
+                request(execution),
+                "dependency",
+                "queued".into(),
+                None,
+                String::new(),
+            );
+        }
+        work.interrupt_queued(&request("old"));
+        work.interrupt_queued(&request("old"));
+        let ready = work.take_ready("dependency", "other");
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].execution_id, "new");
+    }
+
+    #[test]
+    fn late_control_does_not_rewrite_finished_work_or_emit_events() {
+        let events = Events::default();
+        let work = WorkManager::new(events.publisher());
+        work.enqueue(
+            request("old"),
+            "dependency",
+            "queued".into(),
+            None,
+            String::new(),
+        );
+        let updates = events.subscribe();
+        for state in [
+            WorkState::Completed,
+            WorkState::Failed,
+            WorkState::Interrupted,
+            WorkState::Cancelled,
+            WorkState::ReportQueued,
+        ] {
+            work.lock().entries[0].state = state;
+            for cancel in [false, true] {
+                assert_eq!(work.stop_work("session", "work", cancel), None);
+                assert_eq!(work.snapshot()[0].state, state);
+            }
+        }
+        assert!(updates.is_empty());
     }
 }

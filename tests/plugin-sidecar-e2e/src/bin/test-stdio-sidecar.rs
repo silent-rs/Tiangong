@@ -29,6 +29,11 @@ impl ManagerAware for EchoService {
 #[async_trait]
 impl SidecarService for EchoService {
     fn manager_receiver(&self) -> Option<&dyn ManagerAware> {
+        // 使用每个子进程独立的数据目录选择测试模式，不改测试进程的全局环境。
+        let data = std::env::var_os(tiangong_plugin_sidecar::env::PLUGIN_DATA_DIR_ENV)?;
+        if std::path::Path::new(&data).ends_with("no-manager-receiver") {
+            return None;
+        }
         Some(self)
     }
     async fn dispatch(&self, request: Request) -> Response {
@@ -54,21 +59,8 @@ impl SidecarService for EchoService {
             "manager_probe" => {
                 let reply = if let Some(manager) = self.0.get() {
                     let plugin = manager.plugin();
-                    assert_eq!(
-                        plugin
-                            .tool_specs()
-                            .iter()
-                            .map(|t| t.name.as_str())
-                            .collect::<Vec<_>>(),
-                        ["request_workspace_approval"]
-                    );
-                    manager
-                        .request_workspace_approval(
-                            &std::env::temp_dir().to_string_lossy(),
-                            "原任务",
-                        )
-                        .await
-                        .unwrap_or_else(|_| serde_json::json!({"status":"denied"}))
+                    assert!(plugin.tool_specs().is_empty());
+                    serde_json::json!({"status":"injected", "id":plugin.id()})
                 } else {
                     serde_json::json!({"status":"absent"})
                 };

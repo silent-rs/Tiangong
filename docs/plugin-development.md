@@ -265,9 +265,11 @@ example-plugin/
 
 不需要 sidecar 的插件应删除整个 `sidecar` 字段，并可将 `permissions` 留空。
 
-### 按需接收 Manager（Rust stdio）
+### 申请 CoreManagerPlugin（Rust stdio）
 
-启用 `tiangong-plugin-sidecar` 的 `host-manager` 特性，声明 `sidecar.invoke` 和 `manager.workspace.request`。服务实现 `ManagerAware`，并在原有 `SidecarService` 实现中覆盖 `manager_receiver` 返回 `Some(self)`。后者默认返回 `None`，不要求其他插件改动。桌面宿主握手后的第一次可用请求触发一次同步注入，回调中只保存句柄，不等待 IPC：
+启用 `tiangong-plugin-sidecar` 的 `host-manager` 特性，实现 `ManagerAware`，并在 `SidecarService::manager_receiver` 返回 `Some(self)` 即可。SDK 在 stdio 握手时自动申请整个 `CoreManagerPlugin`，无需在清单中逐项声明 Manager 权限。`sidecar.invoke` 仍是启动 Sidecar 的基础权限。默认返回 `None`，即使编译了该特性也不会自动申请。
+
+桌面宿主可用时，SDK 在首个业务请求分发前同步注入一次。回调中只保存句柄，不等待 IPC：
 
 ```rust
 use std::sync::OnceLock;
@@ -284,7 +286,7 @@ impl ManagerAware for Service {
 // fn manager_receiver(&self) -> Option<&dyn ManagerAware> { Some(self) }
 ```
 
-业务请求中用 `self.manager.get()` 检查可用性。可以调用 `manager.request_workspace_approval(path, task).await`，或将 `manager.plugin()` 放入插件自己创建的 Core 的 `.plugins(...)`。只提供 `core_manager__request_workspace_approval`，不开放派工、全局工作查询、控制或审批决定。传绝对路径及原始任务文本；`pending` 和 `approval_id` 表示已登记、尚未批准，`allowed` 表示此次检查已有授权，两者都不会启动任务。宿主从连接确定插件身份并逐次检查权限，不接受调用方传入的身份或决定。TCP、未注册 Manager 的宿主及旧宿主不会注入。
+业务请求中可用 `self.manager.get()` 检查是否已注入，并将 `manager.plugin()` 放入插件自己创建的 Core 的 `.plugins(...)`。当前 stdio 仅提供按需注入，不发布 Worker 工具。进程内接入 `WorkerPort` 时可提供派工、控制和查询。插件不提供工作区审批入口，接入不会授予目录访问权。TCP、未注册 Manager 的宿主及旧宿主不会注入。
 
 ### 使用天工模型（原生 Provider v1）
 

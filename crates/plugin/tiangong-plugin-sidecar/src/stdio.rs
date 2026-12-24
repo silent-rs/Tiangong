@@ -69,7 +69,7 @@ where
 
     // 通知写出任务：订阅全局广播，与响应共用 stdout 写锁。
     let writer = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    #[cfg(any(feature = "host-model", feature = "host-manager"))]
+    #[cfg(feature = "host-model")]
     crate::host_call::init(writer.clone());
     {
         let writer = Arc::clone(&writer);
@@ -94,7 +94,7 @@ where
 
     let mut reader = BufReader::new(tokio::io::stdin());
     #[cfg(feature = "host-manager")]
-    let mut injected = false;
+    let mut manager_receiver = service_obj.manager_receiver();
     let mut authenticated = false;
     let expected_token = std::env::var(STDIO_TOKEN_ENV).unwrap_or_default();
     let max_concurrent = std::env::var("TIANGONG_SIDECAR_MAX_CONCURRENCY")
@@ -138,7 +138,7 @@ where
                 }
                 authenticated = true;
             }
-            #[cfg(any(feature = "host-model", feature = "host-manager"))]
+            #[cfg(feature = "host-model")]
             IpcFrame::HostReply {
                 request_id,
                 result,
@@ -160,7 +160,7 @@ where
                 #[cfg(feature = "host-manager")]
                 let offered = request
                     .payload
-                    .get("manager_workspace")
+                    .get(crate::protocol::CORE_MANAGER_PLUGIN)
                     .and_then(|v| v.as_bool())
                     == Some(true);
                 let context = request
@@ -183,12 +183,15 @@ where
                     }
                 };
                 #[cfg(feature = "host-manager")]
-                if !injected
-                    && offered
+                let request_manager = plugin_request.operation
+                    == crate::protocol::HANDSHAKE_OPERATION
+                    && manager_receiver.is_some();
+                #[cfg(feature = "host-manager")]
+                if offered
                     && plugin_request.operation != crate::protocol::HANDSHAKE_OPERATION
+                    && let Some(receiver) = manager_receiver.take()
                 {
-                    crate::host_manager::inject(service_obj.as_ref());
-                    injected = true;
+                    crate::host_manager::inject(receiver);
                 }
                 let request_id = request.request_id;
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -225,6 +228,16 @@ where
                             }
                         }))
                         .await;
+                    #[cfg(feature = "host-manager")]
+                    let response = response.map(|mut reply| {
+                        if request_manager
+                            && reply.success
+                            && let Some(serde_json::Value::Object(fields)) = reply.payload.as_mut()
+                        {
+                            fields.insert(crate::protocol::CORE_MANAGER_PLUGIN.into(), true.into());
+                        }
+                        reply
+                    });
                     let cancelled = response.is_none();
                     active_for_task.lock().await.remove(&request_id);
                     drop(permit);

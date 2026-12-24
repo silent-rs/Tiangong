@@ -28,7 +28,6 @@ impl WorkerPort for Port {
             } => json!([task, model, cwd, session, after, parallel]),
             WorkerCommand::Control { work, action } => json!([work, action]),
             WorkerCommand::Query { action, work } => json!([action, work]),
-            WorkerCommand::RequestWorkspace { path, task } => json!([path, task]),
         };
         self.0.lock().unwrap().push(data);
         None
@@ -43,13 +42,13 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 }
 
 #[tokio::test]
-async fn core_namespace_routes_all_four_requests_and_preserves_task_text() {
+async fn core_namespace_routes_worker_requests_and_preserves_task_text() {
     let port = Arc::new(Port::default());
     let plugin = Arc::new(CoreManagerPlugin::new(port.clone()));
     assert_eq!(plugin.id(), "core_manager");
     assert!(!plugin.names_own_tools());
     let tools = namespace_tool_specs(plugin.id(), plugin.tool_specs());
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 3);
     let cwd = tempfile::tempdir().unwrap();
     let path = cwd.path().to_str().unwrap();
     let mut session = Session::new("main");
@@ -76,11 +75,6 @@ async fn core_namespace_routes_all_four_requests_and_preserves_task_text() {
             "work",
             json!({"action":"timeline","work_id":"w"}),
             json!(["timeline", "w"]),
-        ),
-        (
-            "request_workspace_approval",
-            json!({"path":path,"task_fingerprint":task}),
-            json!([path, task]),
         ),
     ] {
         let (original, spec) = tools
@@ -122,11 +116,6 @@ async fn invalid_or_privileged_arguments_never_reach_port() {
         ("work", json!({"action":false})),
         ("work", json!({"action":"unknown"})),
         ("work", json!(null)),
-        (
-            "request_workspace_approval",
-            json!({"path":"relative", "task_fingerprint":"x"}),
-        ),
-        ("request_workspace_approval", json!({"path":"/tmp"})),
     ] {
         let result = plugin
             .handle(&call(name, args), &mut session, "actor")
@@ -149,65 +138,22 @@ async fn invalid_or_privileged_arguments_never_reach_port() {
 }
 
 #[tokio::test]
-async fn scoped_port_returns_real_pending_approval_without_granting_access() {
-    use tiangong_core::config::core::{CoreConfig, CoreConfigProvider};
-    use tiangong_core_manager::{
-        CoreManager, CoreManagerEvent, SessionOrigin, WorkspaceAccess, approval::ApprovalStatus,
-    };
-    struct Scoped(CoreManager);
-    impl WorkerPort for Scoped {
-        fn submit(&self, command: WorkerCommand<'_>) -> Option<ToolResult> {
-            let WorkerCommand::RequestWorkspace { path, task } = command else {
-                panic!()
-            };
-            let origin = SessionOrigin::Plugin {
-                plugin_id: "owner".into(),
-            };
-            let WorkspaceAccess::Pending(review) = self
-                .0
-                .approval()
-                .request_workspace(origin, "", path, task)
-                .unwrap()
-            else {
-                panic!()
-            };
-            Some(ToolResult {
-                ok: true,
-                summary: "待审核".into(),
-                stdout: review.approval_id,
-                stderr: String::new(),
-                exit_code: 0,
-                error_kind: None,
-                retryable: None,
-                execution: None,
-            })
-        }
-    }
+async fn removed_workspace_approval_is_not_advertised_or_dispatched() {
+    let port = Arc::new(Port::default());
+    let plugin = CoreManagerPlugin::new(port.clone());
+    let name = "request_workspace_approval";
+    assert!(!plugin.tool_specs().iter().any(|tool| tool.name == name));
     let root = tempfile::tempdir().unwrap();
-    let manager = CoreManager::new(CoreConfigProvider::new(CoreConfig::default()), root.path());
-    let mut events = manager.events().subscribe();
-    let plugin = CoreManagerPlugin::new(Arc::new(Scoped(manager.clone())));
-    let mut session = Session::new("main");
     let request = call(
-        "request_workspace_approval",
-        json!({"path":root.path(),"task_fingerprint":"任务"}),
+        name,
+        json!({"path": root.path(), "task_fingerprint": "任务"}),
     );
-    let result = plugin
-        .handle(&request, &mut session, "actor")
-        .await
-        .unwrap();
-    assert!(result.ok);
-    let CoreManagerEvent::Approval(review) = events.try_recv().unwrap() else {
-        panic!()
-    };
-    assert_eq!(review.approval_id, result.stdout);
-    assert_eq!(review.status, ApprovalStatus::Requested);
-    assert_eq!(
-        review.origin,
-        SessionOrigin::Plugin {
-            plugin_id: "owner".into()
-        }
+    let mut session = Session::new("main");
+    assert!(
+        plugin
+            .handle(&request, &mut session, "actor")
+            .await
+            .is_none()
     );
-    assert_eq!(manager.approval().pending_approvals().len(), 1);
-    assert!(manager.work().snapshot().is_empty());
+    assert!(port.0.lock().unwrap().is_empty());
 }

@@ -236,8 +236,8 @@ pub trait SidecarEvents: Send + Sync + std::fmt::Debug {
     fn prompt_updated(&self, _plugin_id: &str) {}
     /// 工具规格需要重新获取。
     fn tools_updated(&self, _plugin_id: &str) {}
-    /// 仅用于通知可用能力，不代替反向调用时的权限复核。
-    fn offers_manager_workspace(&self, _plugin: &str) -> bool {
+    /// 仅在插件申请 CoreManagerPlugin 时查询宿主可用性。
+    fn offers_core_manager(&self, _plugin: &str) -> bool {
         false
     }
     /// 处理已握手进程的反向调用。连接标识由宿主生成，不从插件输入派生。

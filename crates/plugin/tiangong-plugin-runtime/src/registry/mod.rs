@@ -602,7 +602,7 @@ pub(crate) struct RegistrySidecarEvents {
     pub permissions: Vec<String>,
 }
 impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
-    fn offers_manager_workspace(&self, plugin: &str) -> bool {
+    fn offers_core_manager(&self, plugin: &str) -> bool {
         self.manager(plugin).is_some()
     }
     fn host_call(
@@ -612,19 +612,10 @@ impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
         method: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        if method == crate::protocol::MANAGER_WORKSPACE {
-            let manager = self.manager(plugin).context("当前实例不能申请工作区审批")?;
-            return manager_service::request(
-                &manager,
-                plugin,
-                payload,
-                &tiangong_config::registry::config().workspace_dir,
-            );
-        }
-        let permission = if method == "model.list" {
-            "model.list"
-        } else {
-            "model.invoke"
+        let permission = match method {
+            "model.list" => "model.list",
+            "model.invoke" | "model.next" | "model.cancel" => "model.invoke",
+            _ => bail!("不支持的宿主调用方法"),
         };
         if !self.permissions.iter().any(|p| p == permission)
             || plugin_install_directory(plugin).as_ref() != Some(&self.directory)

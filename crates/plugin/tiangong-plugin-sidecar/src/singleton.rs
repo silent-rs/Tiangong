@@ -27,8 +27,8 @@ use async_trait::async_trait;
 /// `spawn_blocking` 等让出调度（参见 index sidecar）。
 #[async_trait]
 pub trait SidecarService: Send + Sync {
-    /// 显式返回接收者，才会在 stdio 握手之后、业务分发之前协商宿主能力。
-    /// 未接入、无权或旧宿主均不影响原有 dispatch。TCP 不提供反向调用。
+    /// 返回 Some 即在 stdio 握手时申请 CoreManagerPlugin，不需要单独的 Manager 权限。
+    /// 未申请或宿主不支持时不影响原有 dispatch。TCP 不提供反向调用。
     #[cfg(feature = "host-manager")]
     fn manager_receiver(&self) -> Option<&dyn crate::host_manager::ManagerAware> {
         None

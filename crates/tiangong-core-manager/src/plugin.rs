@@ -4,7 +4,6 @@
 //! 不持有管理器、审批权或执行凭据。未装载时普通会话不增加这些工具。
 use std::{
     future::Future,
-    path::Path,
     pin::Pin,
     sync::{Arc, LazyLock},
 };
@@ -20,7 +19,7 @@ use tiangong_core::{
 };
 use tiangong_llm::tool::{ToolCall, ToolSpec};
 
-/// 请求只在提交时借用参数。task 和 task_fingerprint 保留原文，以便按原任务审核。
+/// 请求只在提交时借用参数，任务文本保留原文。
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkerCommand<'a> {
     Dispatch {
@@ -39,14 +38,10 @@ pub enum WorkerCommand<'a> {
         action: &'a str,
         work: &'a str,
     },
-    RequestWorkspace {
-        path: &'a str,
-        task: &'a str,
-    },
 }
 
 /// 可信装配方按调用方作用域绑定端口，不能从工具参数推导插件身份或授予权限。
-/// 端口负责校验目标归属、工作区审批、投递及回报；同步提交不应阻塞等待 Worker 完成。
+/// 端口负责校验目标归属、工作目录边界、投递及回报；同步提交不应阻塞等待 Worker 完成。
 /// 返回 None 表示未受理，不代表派工成功。
 pub trait WorkerPort: Send + Sync + 'static {
     /// 本地同步端口保留原接口；IPC 端口实现 submit_async。
@@ -90,7 +85,7 @@ static TOOLS: LazyLock<Vec<(ToolSpec, jsonschema::Validator)>> = LazyLock::new(|
     [
         ToolSpec {
             name: "dispatch_work".into(),
-            description: "申请派工。省略 session_id 时请求新会话；指定可用会话时请求复用或引导。以执行端返回的排队、待审或投递状态为准。".into(),
+            description: "申请派工。省略 session_id 时请求新会话；指定可用会话时请求复用或引导。以执行端返回的排队或投递状态为准。".into(),
             input_schema: json!({
                 "type":"object", "additionalProperties":false,
                 "properties":{
@@ -125,18 +120,6 @@ static TOOLS: LazyLock<Vec<(ToolSpec, jsonschema::Validator)>> = LazyLock::new(|
                     "action": {"type":"string", "enum":["list", "status", "timeline", "reports"]},
                     "work_id": text("status 或 timeline 的目标工作 ID")
                 }
-            }),
-        },
-        ToolSpec {
-            name: "request_workspace_approval".into(),
-            description: "预先申请工作区授权，不能代替用户批准。派工已触发审核时等待原请求处理，不重复派工。".into(),
-            input_schema: json!({
-                "type":"object", "additionalProperties":false,
-                "properties":{
-                    "path": text("工作区绝对路径"),
-                    "task_fingerprint": text("必须与派工的 task 原文完全一致")
-                },
-                "required":["path", "task_fingerprint"]
             }),
         },
     ].into_iter().map(|spec| {
@@ -209,16 +192,6 @@ impl WorkerCommand<'_> {
                 WorkerCommand::Query {
                     action,
                     work: work.unwrap_or_default(),
-                }
-            }
-            "request_workspace_approval" => {
-                let path = required("path")?;
-                if !Path::new(path).is_absolute() {
-                    return Err("审批路径必须是绝对路径");
-                }
-                WorkerCommand::RequestWorkspace {
-                    path,
-                    task: required("task_fingerprint")?,
                 }
             }
             _ => return Ok(None),
