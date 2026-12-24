@@ -258,7 +258,26 @@ impl TiangongApp {
 
     /// 注入 Tauri 应用句柄（setup 阶段调用，仅一次）。
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        let _ = self.app_handle.set(handle);
+        if self.app_handle.set(handle.clone()).is_err() {
+            return;
+        }
+        // 通用事件只送可信主窗口；不把跨工作区信息广播给任意插件窗口。
+        let mut events = self.core_manager.events().subscribe();
+        tauri::async_runtime::spawn(async move {
+            use tauri::Emitter;
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        let _ = handle.emit_to("main", "core-manager-event", event);
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        let _ = handle.emit_to("main", "core-manager-resync", ());
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     /// 获取工具消息注入 channel sender。

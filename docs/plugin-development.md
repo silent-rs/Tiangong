@@ -265,6 +265,29 @@ example-plugin/
 
 不需要 sidecar 的插件应删除整个 `sidecar` 字段，并可将 `permissions` 留空。
 
+### 申请 CoreManagerPlugin（Rust stdio）
+
+启用 `tiangong-plugin-sidecar` 的 `host-manager` 特性，实现 `ManagerAware`，并在 `SidecarService::manager_receiver` 返回 `Some(self)` 即可。SDK 在 stdio 握手时自动申请整个 `CoreManagerPlugin`，无需在清单中逐项声明 Manager 权限。`sidecar.invoke` 仍是启动 Sidecar 的基础权限。默认返回 `None`，即使编译了该特性也不会自动申请。
+
+桌面宿主可用时，SDK 在首个业务请求分发前同步注入一次。回调中只保存句柄，不等待 IPC：
+
+```rust
+use std::sync::OnceLock;
+use tiangong_plugin_sidecar::host_manager::{HostManager, ManagerAware};
+
+#[derive(Default)]
+struct Service { manager: OnceLock<HostManager> }
+impl ManagerAware for Service {
+    fn inject_manager(&self, manager: HostManager) {
+        let _ = self.manager.set(manager);
+    }
+}
+// 在 impl SidecarService for Service 中增加：
+// fn manager_receiver(&self) -> Option<&dyn ManagerAware> { Some(self) }
+```
+
+业务请求中可用 `self.manager.get()` 检查是否已注入，并将 `manager.plugin()` 放入插件自己创建的 Core 的 `.plugins(...)`。当前 stdio 仅提供按需注入，不发布 Worker 工具。进程内接入 `WorkerPort` 时可提供派工、控制和查询。插件不提供工作区审批入口，接入不会授予目录访问权。TCP、未注册 Manager 的宿主及旧宿主不会注入。
+
 ### 使用天工模型（原生 Provider v1）
 
 插件只需模型推理时，使用这套接口，**不要**申请 `model-config.read` 或复制密钥。普通插件和官方插件使用相同的模型权限；安装和进程启动仍遵守各自的验签、信任与沙箱规则。

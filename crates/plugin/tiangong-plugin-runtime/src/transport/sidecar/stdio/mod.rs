@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::protocol::{
-    HANDSHAKE_OPERATION, HandshakeResponse, IpcAuth, IpcFrame, IpcRequest, PROTOCOL_VERSION,
-    Request, Response,
+    CORE_MANAGER_PLUGIN, HANDSHAKE_OPERATION, HandshakeResponse, IpcAuth, IpcFrame, IpcRequest,
+    PROTOCOL_VERSION, Request, Response,
 };
 use crate::sidecar::{
     EXEC_ENV_JSON_ENV, PLUGIN_DATA_DIR_ENV, PLUGIN_ENDPOINT_ENV, PLUGIN_ID_ENV,
@@ -81,6 +81,8 @@ struct StdioProcess {
     /// 本进程代次就绪握手的结果（身份已校验；capabilities 仅供诊断）。
     /// 进程启动后只握手一次，换代重建时随之失效。
     readiness: Mutex<Option<HandshakeResponse>>,
+    // 由当前进程握手申请，不能由业务载荷指定或跨进程沿用。
+    manager_requested: AtomicBool,
     /// stdout 读线程观察到 EOF/错误后置位；并发请求据此无阻塞换代。
     closed: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -988,6 +990,7 @@ impl StdioSidecarConnection {
             token,
             authenticated: AtomicBool::new(false),
             readiness: Mutex::new(None),
+            manager_requested: AtomicBool::new(false),
             closed,
             #[cfg(windows)]
             lifecycle,
@@ -1020,6 +1023,8 @@ impl StdioSidecarConnection {
                     self.config.start_timeout.as_millis()
                 )
             })?;
+        let manager_requested =
+            payload.get(CORE_MANAGER_PLUGIN).and_then(Value::as_bool) == Some(true);
         let handshake: HandshakeResponse =
             serde_json::from_value(payload).context("解析 stdio sidecar 握手响应失败")?;
         if handshake.plugin_id != self.config.plugin_id {
@@ -1044,6 +1049,9 @@ impl StdioSidecarConnection {
             ))
             .into());
         }
+        process
+            .manager_requested
+            .store(manager_requested, Ordering::Release);
         Ok(handshake)
     }
 
@@ -1157,6 +1165,12 @@ impl StdioSidecarConnection {
     /// 写请求帧（每个新进程首个请求前补 Auth 首帧，token 与子进程环境一致）。
     /// 管道写入受 `request_timeout` 保护，防止 sidecar 停止读取后宿主永久阻塞。
     fn write_request(&self, process: &Arc<StdioProcess>, request: &Request) -> Result<()> {
+        let offer = request.operation != HANDSHAKE_OPERATION
+            && process.manager_requested.load(Ordering::Acquire)
+            && self
+                .config
+                .events
+                .offers_core_manager(&self.config.plugin_id);
         write_with_protection(process, self.config.request_timeout, || {
             let mut stdin = process
                 .stdin
@@ -1170,6 +1184,9 @@ impl StdioSidecarConnection {
                 process.authenticated.store(true, Ordering::Release);
             }
             let mut payload = serde_json::to_value(request).context("序列化 sidecar 请求失败")?;
+            if offer {
+                payload[CORE_MANAGER_PLUGIN] = Value::Bool(true);
+            }
             if let Some(context) = process.pending.lock().ok().and_then(|pending| {
                 pending
                     .get(&request.request_id)
@@ -1347,7 +1364,13 @@ fn host_worker(
             if !p.readiness.lock().is_ok_and(|r| r.is_some()) {
                 continue;
             }
-            let (result, error) = match events.host_call(&plugin, &connection, &method, payload) {
+            let reply =
+                if method.starts_with("manager.") && !p.manager_requested.load(Ordering::Acquire) {
+                    Err(anyhow!("当前进程未申请 CoreManagerPlugin"))
+                } else {
+                    events.host_call(&plugin, &connection, &method, payload)
+                };
+            let (result, error) = match reply {
                 Ok(v) => (Some(v), None),
                 Err(e) => (None, Some(e.to_string())),
             };

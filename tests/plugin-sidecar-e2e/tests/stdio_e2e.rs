@@ -490,11 +490,48 @@ fn host_model_stream_and_drop_cancel_over_real_stdio() {
 }
 
 #[test]
-fn multimodal_input_returns_text_over_real_stdio() {
+#[serial_test::serial]
+fn manager_is_not_offered_without_receiver() {
+    #[derive(Debug)]
+    struct Peer;
+    impl tiangong_plugin_runtime::sidecar::SidecarEvents for Peer {
+        fn offers_core_manager(&self, _: &str) -> bool {
+            panic!("未申请的进程不应触发 Manager 查询")
+        }
+    }
+    let (endpoint, log, data) = temp_paths("no-receiver");
+    let cfg = SidecarConfig::new(
+        "test-stdio",
+        "0.0.0",
+        echo_sidecar_binary(),
+        endpoint,
+        log,
+        data.join("no-manager-receiver"),
+        std::env::temp_dir(),
+    )
+    .with_sidecar_events(Arc::new(Peer));
+    let conn = StdioSidecarConnection::new(cfg);
+    let raw = conn
+        .invoke("manager_probe", r#"{"core_manager_plugin":true}"#)
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(reply["status"], "absent");
+    tiangong_plugin_runtime::test_support::finish_stdio_connection(
+        &conn,
+        tiangong_plugin_runtime::test_support::can_terminate_child_processes(),
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn manager_opt_in_and_model_call_share_stdio_without_confusing_permissions() {
     use serde_json::{Value, json};
     #[derive(Debug)]
     struct Peer;
     impl tiangong_plugin_runtime::sidecar::SidecarEvents for Peer {
+        fn offers_core_manager(&self, plugin: &str) -> bool {
+            plugin == "test-stdio"
+        }
         fn host_call(
             &self,
             plugin: &str,
@@ -527,7 +564,15 @@ fn multimodal_input_returns_text_over_real_stdio() {
             })
         }
     }
-    let (endpoint, log, data) = temp_paths("multimodal");
+    let plain = connection("no-manager");
+    let absent: Value = serde_json::from_str(
+        &plain
+            .invoke("manager_probe", r#"{"core_manager_plugin":true}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(absent["status"], "absent");
+    let (endpoint, log, data) = temp_paths("manager");
     let cfg = SidecarConfig::new(
         "test-stdio",
         "0.0.0",
@@ -540,6 +585,11 @@ fn multimodal_input_returns_text_over_real_stdio() {
     .with_sidecar_events(Arc::new(Peer))
     .with_lifecycle(SidecarLifecycle::Resident);
     let conn = StdioSidecarConnection::new(cfg);
+    for _ in 0..2 {
+        let reply: Value =
+            serde_json::from_str(&conn.invoke("manager_probe", "{}").unwrap()).unwrap();
+        assert_eq!(reply, json!({"status":"injected", "id":"core_manager"}));
+    }
     let reply: Value = serde_json::from_str(&conn.invoke("content_probe", "{}").unwrap()).unwrap();
     assert_eq!(reply["model"], "vision");
     assert_eq!(reply["content"], json!([{"text":"caption"}]));

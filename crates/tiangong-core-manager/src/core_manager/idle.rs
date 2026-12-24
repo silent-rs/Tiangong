@@ -44,6 +44,7 @@ impl CoreManager {
     /// 落回常规空闲回收，host 无需显式解除。
     pub fn set_exempt_session(&self, session_id: &str) {
         *self
+            .session()
             .exempt_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id.to_string());
@@ -54,6 +55,7 @@ impl CoreManager {
     /// 仅当豁免槽位恰好是该会话时清除，避免误清后续设置的新激活会话。幂等。
     pub fn clear_exempt_session(&self, session_id: &str) {
         let mut exempt = self
+            .session()
             .exempt_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -64,7 +66,8 @@ impl CoreManager {
 
     /// 会话是否为当前空闲回收豁免的激活会话。
     pub fn is_exempt_session(&self, session_id: &str) -> bool {
-        self.exempt_session
+        self.session()
+            .exempt_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_deref()
@@ -94,7 +97,8 @@ impl CoreManager {
     /// host 在「即将使用该会话」的复用检查点应改用 [`Self::touch_if_live`]；
     /// 本方法直接写入，仅供已知实例存活的内部路径调用。
     pub fn touch_activity(&self, session_id: &str) {
-        self.last_activity
+        self.session()
+            .last_activity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(session_id.to_string(), Instant::now());
@@ -102,7 +106,8 @@ impl CoreManager {
 
     /// 清除会话的活动记录（实例已移出 registry 时调用，防表无限增长）。
     pub(crate) fn clear_activity(&self, session_id: &str) {
-        self.last_activity
+        self.session()
+            .last_activity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(session_id);
@@ -122,6 +127,7 @@ impl CoreManager {
             return None;
         }
         let expired = self
+            .session()
             .last_activity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -145,10 +151,12 @@ impl CoreManager {
         let candidates: Vec<String> = {
             let registry = self.registry();
             let mut activity = self
+                .session()
                 .last_activity
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let exempt = self
+                .session()
                 .exempt_session
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -223,13 +231,16 @@ impl CoreManager {
 
     /// 启动后台空闲回收任务。
     ///
-    /// 跑在进程级共享 runtime 上（与 turn task 相同），随进程退出终止；
-    /// registry 为空时每轮只做一次空扫描，无实质开销。
+    /// 休眠时只保留弱引用；最后一个持有者退出后，不再保活管理器及所有会话。
     pub(crate) fn spawn_idle_reaper(&self) {
-        let manager = self.clone();
+        let manager = std::sync::Arc::downgrade(&self.inner);
         tiangong_core::shared_runtime::shared_runtime().spawn(async move {
             loop {
                 tokio::time::sleep(SWEEP_INTERVAL).await;
+                let Some(inner) = manager.upgrade() else {
+                    break;
+                };
+                let manager = CoreManager { inner };
                 manager.sweep_idle_cores().await;
             }
         });
@@ -309,6 +320,7 @@ mod tests {
     /// 把会话的活动时刻回拨到指定时长之前（模拟已闲置）。
     fn rewind_activity(manager: &CoreManager, session_id: &str, elapsed: Duration) {
         let mut activity = manager
+            .session()
             .last_activity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -334,6 +346,7 @@ mod tests {
         // 活动记录随之清理
         assert!(
             !manager
+                .session()
                 .last_activity
                 .lock()
                 .unwrap()
@@ -380,6 +393,7 @@ mod tests {
         assert!(manager.has_live_core("idle-unknown"));
         assert!(
             manager
+                .session()
                 .last_activity
                 .lock()
                 .unwrap()
@@ -616,6 +630,7 @@ mod tests {
         assert!(!manager.touch_if_live("touch-live"));
         assert!(
             !manager
+                .session()
                 .last_activity
                 .lock()
                 .unwrap()

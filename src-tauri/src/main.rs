@@ -241,6 +241,10 @@ fn run_gui() {
             // 注入 app_handle（builder 链构造时尚无 handle，setup 阶段补入）。
             let state = app.state::<tiangong_app::TiangongApp>();
             state.set_app_handle(app.handle().clone());
+            // 桌面宿主提供 Manager 注入；运行时只持弱引用，退出后不保活。
+            let manager = Arc::new(state.core_manager.clone());
+            tiangong_plugin_runtime::registry::manager_service::register(&manager)?;
+            app.manage(manager);
 
             // 远程访问：按配置接入中继，向手机 H5 提供对话侧能力。
             app.state::<tiangong_app::remote::RemoteService>()

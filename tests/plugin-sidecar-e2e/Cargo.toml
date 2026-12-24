@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 tiangong-plugin-command-protocol = { workspace = true }
 tiangong-plugin-runtime = { workspace = true }
-tiangong-plugin-sidecar = { workspace = true, features = ["host-model"] }
+tiangong-plugin-sidecar = { workspace = true, features = ["host-model", "host-manager"] }
 tiangong-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

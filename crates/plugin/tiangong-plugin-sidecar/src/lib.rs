@@ -41,6 +41,8 @@ pub mod endpoint;
 pub mod env;
 #[cfg(feature = "host-model")]
 mod host_call;
+#[cfg(feature = "host-manager")]
+pub mod host_manager;
 #[cfg(feature = "host-model")]
 pub mod host_model;
 pub mod identity;

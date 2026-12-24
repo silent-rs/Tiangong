@@ -27,6 +27,13 @@ use async_trait::async_trait;
 /// `spawn_blocking` 等让出调度（参见 index sidecar）。
 #[async_trait]
 pub trait SidecarService: Send + Sync {
+    /// 返回 Some 即在 stdio 握手时申请 CoreManagerPlugin，不需要单独的 Manager 权限。
+    /// 未申请或宿主不支持时不影响原有 dispatch。TCP 不提供反向调用。
+    #[cfg(feature = "host-manager")]
+    fn manager_receiver(&self) -> Option<&dyn crate::host_manager::ManagerAware> {
+        None
+    }
+
     async fn dispatch(&self, request: Request) -> Response;
 
     /// 请求级取消的资源清理钩子。普通异步任务由 stdio 运行器终止；持有
