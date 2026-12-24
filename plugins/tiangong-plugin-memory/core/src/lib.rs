@@ -24,13 +24,11 @@ mod db;
 mod injection;
 mod llm_metrics;
 pub mod local_model;
-mod migration;
 mod options;
 mod paths;
 mod recall;
 mod recall_anchor;
 mod recall_context;
-mod recovery;
 mod rumination;
 mod search;
 mod store;
@@ -51,9 +49,7 @@ pub use election::{
     start_or_connect_with_options_and_service,
 };
 pub use handle::MemoryHandle;
-pub use migration::{migrate_legacy_storage, resync_legacy_storage};
 pub use options::{MemoryOptions, MemoryVectorMode};
-pub use recovery::recover_plugin_data_dir;
 /// Memory 写入向量时使用的节点文本（外部工具补写向量须与此一致，向量才可比）。
 pub use search::embedding::node_embedding_text;
 pub use types::*;
@@ -73,7 +69,7 @@ pub fn load_injection_sync(session_id: &str, workspace_id: Option<&str>) -> Vec<
 
 /// 同步初始化 Memory（不启动 Actor，仅确保 SQLite 数据库就绪）
 ///
-/// 适合无 tokio 运行时的入口（如 CLI 同步模式），保证数据库文件被创建并加密。
+/// 适合无 tokio 运行时的入口（如 CLI 同步模式），确保当前数据库与索引已初始化。
 pub fn init_blocking() -> anyhow::Result<()> {
     let _ = db::MemoryDb::open()?;
     Ok(())

@@ -25,7 +25,7 @@ use tiangong_plugin_update::{PluginCatalog, PluginRelease, current_platform_key}
 
 const PLUGIN_ID: &str = tiangong_plugin_memory_protocol::PLUGIN_ID;
 const CATALOG_URL_ENV: &str = "TIANGONG_PLUGIN_CATALOG_URL";
-/// sidecar 静态链接了 SQLCipher/OpenSSL/LanceDB，体积较大，上限留足余量。
+/// sidecar 静态链接了 SQLite/LanceDB，体积较大，上限留足余量。
 const MAX_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const TRANSACTION_PREFIX: &str = ".tiangong-memory-update-";

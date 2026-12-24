@@ -238,9 +238,7 @@ pub(crate) async fn ensure_model(
 
 /// 旧版模型目录 `<存储根>/memory/models`（与当前目录相同时返回 `None`）。
 fn legacy_models_dir() -> Option<PathBuf> {
-    let legacy = crate::paths::storage_root()
-        .join("memory")
-        .join(crate::migration::LEGACY_MODELS_DIR);
+    let legacy = crate::paths::storage_root().join("memory").join("models");
     (legacy != models_dir()).then_some(legacy)
 }
 

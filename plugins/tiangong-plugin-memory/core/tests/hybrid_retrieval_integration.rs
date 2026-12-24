@@ -525,21 +525,15 @@ async fn legacy_single_table_is_not_claimed_by_current_model() {
     )
     .expect("重命名为旧表名");
 
-    // 重启：旧表来源模型未知，只能登记为上一代；当前模型另建新表并回填。
-    // 维度相同不代表语义空间相同，直接认领会让查询向量与存量向量不匹配。
+    // 旧表不参与模型选择，当前模型独立建表并从 SQLite 回填。
     let handle = start_with_options(options()).expect("重启 memory 失败");
     let meta = wait_for_meta(&lancedb_dir, |meta| {
         meta["active"].as_str() == Some("bge-m3@4")
     })
     .await;
-    assert_eq!(
-        meta["previous"], "legacy-unknown@4",
-        "旧表登记为来源未知的上一代：{meta}"
-    );
-    assert_eq!(
-        meta["tables"]["legacy-unknown@4"]["table"], "memory_vectors",
-        "旧表保留不删：{meta}"
-    );
+    assert!(meta["previous"].is_null());
+    assert_eq!(meta["tables"].as_object().unwrap().len(), 1);
+    assert!(lancedb_dir.join("memory_vectors.lance").is_dir());
     assert_ne!(
         meta["tables"]["bge-m3@4"]["table"], "memory_vectors",
         "当前模型应使用独立的新表：{meta}"

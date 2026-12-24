@@ -1,10 +1,9 @@
-//! SQLite 明文连接、历史加密库恢复与 CRUD 操作
+//! SQLite 元数据库连接与 CRUD 操作。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension};
-use sha2::{Digest, Sha256};
 
 use crate::types::{
     Decision, Entity, EntityType, Episode, Evidence, ExpandedMemory, MemoryCognitiveType,
@@ -14,48 +13,55 @@ use crate::types::{
 
 use super::schema;
 
-const DB_KEY_DOMAIN_V2: &[u8] = b"tiangong-memory:metadata.db:key:v2\0";
-const DB_KEY_BACKUP_PREFIX: &str = ".metadata.db.pre-plaintext-";
-const LEGACY_BACKUP_PREFIX: &str = ".metadata.db.pre-key-v2-";
-
-/// 供目录恢复识别迁移附属文件；沿用生成备份的格式，避免把用户文件误当成备份。
-pub(crate) fn is_migration_backup_file(name: &str) -> bool {
-    let base = ["-wal", "-shm", "-journal"]
-        .iter()
-        .find_map(|suffix| name.strip_suffix(suffix))
-        .unwrap_or(name);
-    [DB_KEY_BACKUP_PREFIX, LEGACY_BACKUP_PREFIX]
-        .iter()
-        .any(|prefix| {
-            base.strip_prefix(prefix)
-                .and_then(|value| value.strip_suffix(".bak"))
-                .is_some_and(|id| id.parse::<scru128::Id>().is_ok())
-        })
-}
-
 /// Memory 元数据库（普通 SQLite）
 pub(crate) struct MemoryDb {
     conn: Connection,
 }
 
 impl MemoryDb {
-    /// 打开或创建普通数据库，必要时转换历史加密库，并初始化 Schema
     pub(crate) fn open() -> Result<Self> {
-        Self::open_at_data_dir(&memory_base_path())
+        Self::open_at_data_dir(&crate::paths::memory_data_dir())
     }
 
-    /// 在指定数据目录打开数据库，供数据恢复前核对节点数量。
-    pub(crate) fn open_at_data_dir(data_dir: &Path) -> Result<Self> {
-        let db_path = data_dir.join("metadata.db");
-
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建数据库目录失败: {}", parent.display()))?;
+    fn open_at_data_dir(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("创建数据库目录失败: {}", data_dir.display()))?;
+        let path = data_dir.join("metadata.db");
+        // 主库缺失但仍有日志或备份时，不能用空库掩盖待恢复的数据。
+        if !path.try_exists()? {
+            for item in std::fs::read_dir(data_dir)? {
+                let name = item?.file_name();
+                let name = name.to_string_lossy();
+                if matches!(
+                    name.as_ref(),
+                    "metadata.db-wal" | "metadata.db-shm" | "metadata.db-journal"
+                ) || name.starts_with(".metadata.db.pre-") && name.ends_with(".bak")
+                {
+                    bail!(
+                        "Memory 主库缺失，目录仍有 {name}，请先检查备份或日志: {}",
+                        data_dir.display()
+                    );
+                }
+            }
         }
-
-        let conn = open_plaintext_conn(&db_path)?;
+        let conn = Connection::open(&path)
+            .with_context(|| format!("打开数据库失败: {}", path.display()))?;
+        // 在修改日志模式或建表之前拒绝不可读的文件及不兼容的旧表。
+        let has_nodes: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_nodes')",
+            [], |row| row.get(0),
+        ).with_context(|| format!("无法读取 Memory SQLite 数据库，请检查文件格式: {}", path.display()))?;
+        if has_nodes {
+            conn.prepare("SELECT memory_type FROM memory_nodes LIMIT 0")
+                .context("Memory 数据表结构不兼容，请先备份并检查数据库")?;
+        }
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .context("设置 WAL 模式失败")?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            bail!("设置 WAL 模式失败: 返回模式为 {mode}");
+        }
         schema::init_schema(&conn)?;
-
         Ok(Self { conn })
     }
 
@@ -879,7 +885,7 @@ impl MemoryDb {
         Ok(())
     }
 
-    /// 物理删除记忆节点及其全部附属数据（关联关系、卫星表、遗留向量行）。
+    /// 物理删除记忆节点及其全部附属数据（关联关系、卫星表）。
     ///
     /// 与归档不同，删除后不可恢复，供深度整理等场景使用。
     pub(crate) fn delete_memory_node(&self, node_id: &str) -> Result<()> {
@@ -897,12 +903,6 @@ impl MemoryDb {
                 )
                 .with_context(|| format!("清理记忆 {node_id} 在 {table} 中的附属数据失败"))?;
         }
-        self.conn
-            .execute(
-                "DELETE FROM memory_vectors WHERE node_id = ?1",
-                rusqlite::params![node_id],
-            )
-            .with_context(|| format!("清理记忆 {node_id} 的遗留向量行失败"))?;
         self.conn
             .execute(
                 "DELETE FROM memory_nodes WHERE id = ?1",
@@ -954,11 +954,6 @@ impl MemoryDb {
             }
         }
         Ok(dedupe_strings(related))
-    }
-
-    /// 暴露底层连接，仅供 `db::migration` 模块访问。
-    pub(crate) fn connection(&self) -> &Connection {
-        &self.conn
     }
 
     /// 按节点 ID 加载完整内容，供 LoadDepth2 定向展开使用。
@@ -1382,109 +1377,6 @@ struct ExpandedRow {
     evidence_byte_size: Option<i64>,
 }
 
-fn memory_base_path() -> PathBuf {
-    crate::paths::memory_data_dir()
-}
-
-fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(home));
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(profile));
-    }
-    None
-}
-
-/// 仅用于读取历史 v2 加密库：密钥基于宿主明确注入的存储根做词法归一化，不访问文件系统。
-/// 这样同一存储根在宿主与 AppContainer 中得到完全相同的结果。
-fn derive_db_password() -> String {
-    derive_current_db_password(&crate::paths::storage_root())
-}
-
-fn derive_current_db_password(storage_root: &Path) -> String {
-    let identity = stable_storage_root_identity(storage_root);
-    let mut hasher = Sha256::new();
-    hasher.update(DB_KEY_DOMAIN_V2);
-    hasher.update(identity.as_bytes());
-    let digest = hasher.finalize();
-    hex::encode(digest)
-}
-
-#[cfg(windows)]
-fn stable_storage_root_identity(storage_root: &Path) -> String {
-    let value = storage_root.to_string_lossy().replace('/', "\\");
-    let value = if let Some(rest) = value.strip_prefix("\\\\?\\UNC\\") {
-        format!("\\\\{rest}")
-    } else if let Some(rest) = value.strip_prefix("\\\\?\\") {
-        rest.to_string()
-    } else {
-        value
-    };
-    value.trim_end_matches('\\').to_lowercase()
-}
-
-#[cfg(not(windows))]
-fn stable_storage_root_identity(storage_root: &Path) -> String {
-    storage_root
-        .to_string_lossy()
-        .trim_end_matches('/')
-        .to_string()
-}
-
-/// 未包含 v2 兼容处理的历史版本使用 home 目录规范化路径的 SHA-256。
-/// 不能仅依据插件版本判断密钥格式，必须先验证数据库再决定是否迁移。
-fn derive_legacy_db_password(home: &Path) -> String {
-    let digest = Sha256::digest(home.to_string_lossy().as_bytes());
-    hex::encode(digest)
-}
-
-fn legacy_db_passwords() -> Vec<String> {
-    let mut passwords = Vec::new();
-    let storage_root = crate::paths::storage_root();
-    if storage_root
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(".tiangong"))
-        && let Some(parent) = storage_root.parent()
-    {
-        push_legacy_password_candidates(parent, &mut passwords);
-    }
-    if let Some(home) = home_dir() {
-        push_legacy_password_candidates(&home, &mut passwords);
-    }
-    passwords
-}
-
-fn push_legacy_password(passwords: &mut Vec<String>, path: &Path) {
-    let password = derive_legacy_db_password(path);
-    if !passwords.contains(&password) {
-        passwords.push(password);
-    }
-}
-
-fn push_legacy_password_candidates(home: &Path, passwords: &mut Vec<String>) {
-    #[cfg(windows)]
-    {
-        let raw = home.to_string_lossy().replace('/', "\\");
-        let extended = if raw.starts_with("\\\\?\\") {
-            Some(raw.clone())
-        } else if let Some(rest) = raw.strip_prefix("\\\\") {
-            Some(format!("\\\\?\\UNC\\{rest}"))
-        } else if raw.as_bytes().get(1) == Some(&b':') {
-            Some(format!("\\\\?\\{raw}"))
-        } else {
-            None
-        };
-        if let Some(extended) = extended {
-            push_legacy_password(passwords, Path::new(&extended));
-        }
-    }
-    if let Ok(canonical) = home.canonicalize() {
-        push_legacy_password(passwords, &canonical);
-    }
-    push_legacy_password(passwords, home);
-}
-
 #[allow(dead_code)]
 fn memory_kind_to_str(kind: MemoryKind) -> &'static str {
     match kind {
@@ -1526,323 +1418,9 @@ fn entity_type_to_str(entity_type: &EntityType) -> &'static str {
     }
 }
 
-/// 优先打开明文库，仅为历史加密库派生兼容密钥
-fn open_plaintext_conn(db_path: &Path) -> Result<Connection> {
-    let current_password = derive_db_password();
-    let legacy_passwords = legacy_db_passwords();
-    open_plaintext_conn_with_passwords(db_path, &current_password, &legacy_passwords)
-}
-
-fn open_plaintext_conn_with_passwords(
-    db_path: &Path,
-    current_password: &str,
-    legacy_passwords: &[String],
-) -> Result<Connection> {
-    recover_interrupted_migration(db_path, current_password, legacy_passwords)?;
-    match open_connection_with_key(db_path, "") {
-        Ok(conn) => configure_connection(conn),
-        Err(plain_error) => {
-            for password in
-                std::iter::once(current_password).chain(legacy_passwords.iter().map(String::as_str))
-            {
-                let Ok(conn) = open_connection_with_key(db_path, password) else {
-                    continue;
-                };
-                return migrate_legacy_database(db_path, conn);
-            }
-            Err(plain_error).with_context(|| {
-                format!(
-                    "无法读取 Memory 数据库（明文及历史密钥均失败）: {}",
-                    db_path.display()
-                )
-            })
-        }
-    }
-}
-
-fn open_connection_with_key(db_path: &Path, password: &str) -> Result<Connection> {
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("打开数据库失败: {}", db_path.display()))?;
-    if !password.is_empty() {
-        conn.pragma_update(None, "key", password)
-            .with_context(|| "设置历史数据库密钥失败")?;
-    }
-    validate_database_key(&conn)?;
-    Ok(conn)
-}
-
-fn validate_database_key(conn: &Connection) -> Result<()> {
-    conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
-        row.get::<_, i64>(0)
-    })
-    .map(|_| ())
-    .with_context(|| "验证数据库加密密钥失败")
-}
-
-fn configure_connection(conn: Connection) -> Result<Connection> {
-    let mode: String = conn
-        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-        .with_context(|| "设置 WAL 模式失败")?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        bail!("设置 WAL 模式失败: 返回模式为 {mode}");
-    }
-    Ok(conn)
-}
-
-fn migrate_legacy_database(db_path: &Path, legacy_conn: Connection) -> Result<Connection> {
-    verify_database_integrity(&legacy_conn).with_context(|| "旧 Memory 数据库完整性检查失败")?;
-    checkpoint_wal(&legacy_conn)?;
-    let staged = StagedDatabase::new(db_path)?;
-    export_plaintext_database(&legacy_conn, &staged.path)?;
-    drop(legacy_conn);
-    // 最后一个连接关闭后 SQLite 会移除日志；仍存在日志时拒绝替换，避免并发连接继续写旧库。
-    if database_files(db_path)
-        .iter()
-        .skip(1)
-        .any(|path| path.exists())
-    {
-        bail!("Memory 日志仍被占用，暂不替换数据库");
-    }
-    install_migrated_database(db_path, &staged)
-}
-
-fn checkpoint_wal(conn: &Connection) -> Result<()> {
-    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .with_context(|| "执行旧 Memory 数据库 WAL 检查点失败")?;
-    if busy != 0 || (log_frames >= 0 && checkpointed_frames < log_frames) {
-        bail!(
-            "旧 Memory 数据库 WAL 检查点未完成: busy={busy}, log={log_frames}, checkpointed={checkpointed_frames}"
-        );
-    }
-    Ok(())
-}
-
-fn export_plaintext_database(conn: &Connection, staged_path: &Path) -> Result<()> {
-    conn.execute(
-        "ATTACH DATABASE ?1 AS plaintext KEY ''",
-        [staged_path.to_string_lossy().as_ref()],
-    )?;
-    conn.query_row("SELECT sqlcipher_export('plaintext')", [], |_| Ok(()))
-        .with_context(|| "导出普通 SQLite 数据库失败")?;
-    for pragma in ["user_version", "application_id"] {
-        let value: i64 = conn.pragma_query_value(None, pragma, |row| row.get(0))?;
-        conn.pragma_update(Some("plaintext"), pragma, value)?;
-    }
-    // 除完整性外，逐表核对数量及双向内容差集，包括所有关联表。
-    let tables = conn
-        .prepare("SELECT name FROM main.sqlite_schema WHERE type='table'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for table in tables {
-        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-        let sql = format!(
-            "SELECT (SELECT count(*) FROM main.{quoted}) = (SELECT count(*) FROM plaintext.{quoted})
-             AND NOT EXISTS (SELECT * FROM main.{quoted} EXCEPT SELECT * FROM plaintext.{quoted})
-             AND NOT EXISTS (SELECT * FROM plaintext.{quoted} EXCEPT SELECT * FROM main.{quoted})"
-        );
-        if !conn.query_row(&sql, [], |row| row.get::<_, bool>(0))? {
-            bail!("Memory 明文副本内容不一致: {table}");
-        }
-    }
-    conn.execute_batch("DETACH DATABASE plaintext")?;
-    let reopened = open_connection_with_key(staged_path, "")?;
-    verify_database_integrity(&reopened)?;
-    drop(reopened);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(staged_path)?
-        .sync_all()?;
-    Ok(())
-}
-
-fn verify_database_integrity(conn: &Connection) -> Result<()> {
-    validate_database_key(conn)?;
-    for pragma in ["cipher_integrity_check", "integrity_check"] {
-        let mut failures = Vec::new();
-        conn.pragma_query(None, pragma, |row| {
-            let message = row.get::<_, String>(0)?;
-            if !message.eq_ignore_ascii_case("ok") {
-                failures.push(message);
-            }
-            Ok(())
-        })
-        .with_context(|| format!("执行 {pragma} 失败"))?;
-        if !failures.is_empty() {
-            bail!("{pragma} 未通过: {}", failures.join("; "));
-        }
-    }
-    Ok(())
-}
-
-struct StagedDatabase {
-    path: PathBuf,
-}
-
-impl StagedDatabase {
-    fn new(db_path: &Path) -> Result<Self> {
-        let parent = db_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("Memory 数据库缺少父目录"))?;
-        let path = parent.join(format!(".metadata.db.key-migration-{}.tmp", scru128::new()));
-        if path.exists() {
-            bail!("Memory 密钥迁移临时文件已存在: {}", path.display());
-        }
-        Ok(Self { path })
-    }
-}
-
-impl Drop for StagedDatabase {
-    fn drop(&mut self) {
-        for path in database_files(&self.path) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-fn database_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut path = db_path.as_os_str().to_owned();
-    path.push(suffix);
-    PathBuf::from(path)
-}
-
-fn database_files(db_path: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![db_path.to_path_buf()];
-    paths.extend(
-        ["-wal", "-shm", "-journal"]
-            .into_iter()
-            .map(|suffix| database_sidecar_path(db_path, suffix)),
-    );
-    paths
-}
-
-fn install_migrated_database(db_path: &Path, staged: &StagedDatabase) -> Result<Connection> {
-    let parent = db_path.parent().context("Memory 数据库缺少父目录")?;
-    let backup_path = parent.join(format!("{DB_KEY_BACKUP_PREFIX}{}.bak", scru128::new()));
-    // 先复制并落盘备份，原库始终留在原位置，最后以同目录 rename 原子替换。
-    // 进程在替换前退出仍读取原库，替换后退出则读取已校验的明文库。
-    let mut backup = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup_path)?;
-    std::io::copy(&mut std::fs::File::open(db_path)?, &mut backup)?;
-    backup.sync_all()?;
-    drop(backup);
-    std::fs::rename(&staged.path, db_path)
-        .with_context(|| "启用 Memory 明文数据库失败，原库及备份已保留")?;
-    let conn = open_connection_with_key(db_path, "").and_then(configure_connection)?;
-    tracing::info!(database = %db_path.display(), backup = %backup_path.display(), "Memory 已转换为普通 SQLite，原加密库备份已保留");
-    Ok(conn)
-}
-
-/// 兼容 #521 先移动原库、后安装副本的中断状态。恢复完成前绝不创建空库。
-fn recover_interrupted_migration(
-    db_path: &Path,
-    current_password: &str,
-    legacy_passwords: &[String],
-) -> Result<()> {
-    if db_path.try_exists()? {
-        return Ok(());
-    }
-    let parent = db_path.parent().context("Memory 数据库缺少父目录")?;
-    let mut backups = Vec::new();
-    for entry in std::fs::read_dir(parent)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if (name.starts_with(LEGACY_BACKUP_PREFIX) || name.starts_with(DB_KEY_BACKUP_PREFIX))
-            && name.ends_with(".bak")
-        {
-            backups.push(entry.path());
-        }
-    }
-    // SCRU128 后缀按时间排序，不按备份格式排序。最新备份损坏时明确失败，不静默退回更旧数据。
-    backups.sort_by_key(|path| {
-        path.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .rsplit('-')
-            .next()
-            .unwrap()
-            .to_string()
-    });
-    let Some(backup) = backups.last() else {
-        if database_files(db_path)
-            .iter()
-            .skip(1)
-            .any(|path| path.exists())
-        {
-            bail!("Memory 主库缺失但存在日志文件，拒绝创建空数据库");
-        }
-        return Ok(());
-    };
-    let staged = StagedDatabase::new(db_path)?;
-    if std::fs::metadata(backup)?.len() == 0 {
-        bail!("Memory 迁移备份为空，拒绝创建空库");
-    }
-    std::fs::copy(backup, &staged.path)?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let moved = database_sidecar_path(backup, suffix);
-        let original = database_sidecar_path(db_path, suffix);
-        if !moved.try_exists()? && original.try_exists()? {
-            // 旧流程可能只移动了主库。先把尚未移动的日志保存在备份旁，
-            // 使本次恢复在清理旧日志后再次退出时仍有完整的重试来源。
-            let saved = StagedDatabase::new(db_path)?;
-            std::fs::copy(&original, &saved.path)?;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&saved.path)?
-                .sync_all()?;
-            std::fs::rename(&saved.path, &moved)?;
-        }
-        if moved.try_exists()? {
-            std::fs::copy(moved, database_sidecar_path(&staged.path, suffix))?;
-        }
-    }
-    let mut recovered = None;
-    for password in std::iter::once("")
-        .chain(std::iter::once(current_password))
-        .chain(legacy_passwords.iter().map(String::as_str))
-    {
-        if let Ok(conn) = open_connection_with_key(&staged.path, password) {
-            recovered = Some(conn);
-            break;
-        }
-    }
-    let conn = recovered.context("Memory 迁移备份无法读取；已保留备份，拒绝创建空库")?;
-    verify_database_integrity(&conn)?;
-    checkpoint_wal(&conn)?;
-    drop(conn);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&staged.path)?
-        .sync_all()?;
-    for path in database_files(db_path).iter().skip(1) {
-        if path.try_exists()? {
-            std::fs::remove_file(path)?;
-        }
-    }
-    std::fs::rename(&staged.path, db_path)?;
-    tracing::info!(backup = %backup.display(), "已恢复中断的 Memory 数据库迁移");
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
-
-    pub(crate) fn create_empty_encrypted_database(data_dir: &Path, use_v2: bool) {
-        std::fs::create_dir_all(data_dir).unwrap();
-        let password = if use_v2 {
-            derive_db_password()
-        } else {
-            legacy_db_passwords().into_iter().next().unwrap()
-        };
-        let conn = open_connection_with_key(&data_dir.join("metadata.db"), &password).unwrap();
-        schema::init_schema(&conn).unwrap();
-    }
 
     /// 创建仅用于测试的内存数据库（不加密）
     pub(crate) fn open_in_memory() -> Result<MemoryDb> {
@@ -1854,11 +1432,8 @@ pub(crate) mod test_helpers {
 
 #[cfg(test)]
 mod tests {
+    use super::MemoryDb;
     use super::test_helpers::open_in_memory;
-    use super::{
-        DB_KEY_BACKUP_PREFIX, derive_current_db_password, open_connection_with_key,
-        open_plaintext_conn_with_passwords,
-    };
     use crate::types::{Episode, EpisodeOutcome};
 
     fn make_episode(session_id: &str) -> Episode {
@@ -1874,214 +1449,53 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "手动提供已有数据库路径，在副本上验证，不修改原数据"]
-    fn existing_database_copy_converts_to_plaintext() {
-        let source = std::path::PathBuf::from(
-            std::env::var_os("MEMORY_PROBE_DATABASE").expect("需要数据库路径"),
-        );
-        let storage = std::path::PathBuf::from(
-            std::env::var_os("MEMORY_PROBE_STORAGE_ROOT").expect("需要原存储根"),
-        );
-        let original = std::fs::read(&source).unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let copy = temp.path().join("metadata.db");
-        std::fs::write(&copy, &original).unwrap();
-        let wal = super::database_sidecar_path(&source, "-wal");
-        if wal.exists() {
-            std::fs::copy(wal, super::database_sidecar_path(&copy, "-wal")).unwrap();
-        }
-        let conn = open_plaintext_conn_with_passwords(
-            &copy,
-            &derive_current_db_password(&storage),
-            &super::legacy_db_passwords(),
-        )
-        .unwrap();
-        super::verify_database_integrity(&conn).unwrap();
-        let nodes: i64 = conn
-            .query_row("SELECT COUNT(*) FROM memory_nodes", [], |row| row.get(0))
-            .unwrap();
-        eprintln!("已有数据库副本完整性通过，记忆节点数={nodes}");
-        super::checkpoint_wal(&conn).unwrap();
-        drop(conn);
-        assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"SQLite format 3\0");
-        if let Some(output) = std::env::var_os("MEMORY_PROBE_OUTPUT") {
-            std::fs::copy(&copy, output).unwrap();
-        }
-        assert_eq!(std::fs::read(source).unwrap(), original);
-    }
-
-    fn create_encrypted_test_database(path: &std::path::Path, password: &str) {
-        let conn = rusqlite::Connection::open(path).expect("创建加密测试数据库失败");
-        conn.pragma_update(None, "key", password)
-            .expect("设置加密测试数据库密钥失败");
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .expect("设置加密测试数据库日志模式失败");
-        conn.execute_batch(
-            "CREATE TABLE migration_probe (value TEXT NOT NULL);\
-             INSERT INTO migration_probe (value) VALUES ('preserved');",
-        )
-        .expect("写入加密测试数据库失败");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn stable_password_ignores_windows_verbatim_prefix_and_case() {
-        let regular = derive_current_db_password(std::path::Path::new(r"C:\Users\EDY\.tiangong"));
-        let sandbox =
-            derive_current_db_password(std::path::Path::new(r"\\?\c:\users\edy\.tiangong\"));
-        assert_eq!(regular, sandbox);
+    fn current_database_reopens_and_deletes_without_vector_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let episode = make_episode("roundtrip");
+        let db = MemoryDb::open_at_data_dir(root.path()).unwrap();
+        db.insert_episode(&episode, None).unwrap();
+        drop(db);
+        let db = MemoryDb::open_at_data_dir(root.path()).unwrap();
+        assert!(db.load_node(&episode.id).unwrap().is_some());
+        let objects: Vec<String> = db.conn.prepare("SELECT name FROM sqlite_schema WHERE name IN ('memory_vectors', 'idx_nodes_memory_type')").unwrap()
+            .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(objects, ["idx_nodes_memory_type"]);
+        db.delete_memory_node(&episode.id).unwrap();
+        assert!(db.load_node(&episode.id).unwrap().is_none());
     }
 
     #[test]
-    fn legacy_database_is_decrypted_from_copy_and_original_is_backed_up() {
-        let root = tempfile::tempdir().expect("创建迁移测试目录失败");
-        let db_path = root.path().join("metadata.db");
-        let legacy_password = "legacy-test-password".to_string();
-        let current_password = "stable-v2-test-password";
-        create_encrypted_test_database(&db_path, &legacy_password);
-        let original = std::fs::read(&db_path).expect("读取迁移前数据库失败");
-
-        let conn = open_plaintext_conn_with_passwords(
-            &db_path,
-            current_password,
-            std::slice::from_ref(&legacy_password),
-        )
-        .expect("迁移旧密钥数据库失败");
-        let value: String = conn
-            .query_row("SELECT value FROM migration_probe", [], |row| row.get(0))
-            .expect("读取迁移后数据失败");
-        assert_eq!(value, "preserved");
-        drop(conn);
-
-        let backup = std::fs::read_dir(root.path())
-            .expect("读取迁移测试目录失败")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(DB_KEY_BACKUP_PREFIX))
-            })
-            .expect("迁移后未保留原数据库备份");
-        assert_eq!(
-            std::fs::read(&backup).expect("读取旧数据库备份失败"),
-            original
-        );
-        let backup_conn =
-            open_connection_with_key(&backup, &legacy_password).expect("旧密钥无法打开迁移备份");
-        let backup_value: String = backup_conn
-            .query_row("SELECT value FROM migration_probe", [], |row| row.get(0))
-            .expect("读取迁移备份数据失败");
-        assert_eq!(backup_value, "preserved");
-        drop(backup_conn);
-
-        assert!(open_connection_with_key(&db_path, "").is_ok());
-        assert!(open_connection_with_key(&db_path, &legacy_password).is_err());
-    }
-
-    #[test]
-    fn plaintext_new_and_v2_databases_reopen_without_password() {
-        for password in [None, Some("stable-v2-test-password")] {
-            let root = tempfile::tempdir().unwrap();
-            let path = root.path().join("metadata.db");
-            if let Some(password) = password {
-                create_encrypted_test_database(&path, password);
-            }
-            let conn =
-                open_plaintext_conn_with_passwords(&path, "stable-v2-test-password", &[]).unwrap();
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS plain_probe (id TEXT PRIMARY KEY); INSERT INTO plain_probe VALUES ('readable');").unwrap();
-            drop(conn);
-            assert_eq!(&std::fs::read(&path).unwrap()[..16], b"SQLite format 3\0");
-            for _ in 0..2 {
-                let conn = open_plaintext_conn_with_passwords(&path, "unrelated-storage-root", &[])
-                    .unwrap();
-                assert_eq!(
-                    conn.query_row("SELECT id FROM plain_probe", [], |row| row
-                        .get::<_, String>(0))
-                        .unwrap(),
-                    "readable"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn interrupted_old_migration_recovers_backup_and_preserves_it() {
-        for password in ["legacy-test-password", "stable-v2-test-password"] {
-            let root = tempfile::tempdir().unwrap();
-            let path = root.path().join("metadata.db");
-            create_encrypted_test_database(&path, password);
-            let backup = root.path().join(format!(
-                "{}{}.bak",
-                super::LEGACY_BACKUP_PREFIX,
-                scru128::new()
-            ));
-            std::fs::rename(&path, &backup).unwrap();
-            let bytes = std::fs::read(&backup).unwrap();
-            for _ in 0..2 {
-                let conn = open_plaintext_conn_with_passwords(
-                    &path,
-                    "stable-v2-test-password",
-                    &["legacy-test-password".into()],
-                )
-                .unwrap();
-                assert_eq!(
-                    conn.query_row("SELECT value FROM migration_probe", [], |row| row
-                        .get::<_, String>(0))
-                        .unwrap(),
-                    "preserved"
-                );
-            }
-            assert_eq!(std::fs::read(&backup).unwrap(), bytes);
-        }
-    }
-
-    #[test]
-    fn interrupted_migration_recovers_unmoved_wal() {
-        let source = tempfile::tempdir().unwrap();
-        let source_path = source.path().join("metadata.db");
-        let conn = open_connection_with_key(&source_path, "legacy-test-password").unwrap();
-        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-        conn.execute_batch("CREATE TABLE migration_probe (value TEXT); INSERT INTO migration_probe VALUES ('preserved-in-wal');").unwrap();
+    fn invalid_or_outdated_database_is_not_replaced_or_altered() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("metadata.db");
-        let backup = root.path().join(format!(
-            "{}{}.bak",
-            super::LEGACY_BACKUP_PREFIX,
-            scru128::new()
-        ));
-        std::fs::copy(&source_path, &backup).unwrap();
-        std::fs::copy(
-            super::database_sidecar_path(&source_path, "-wal"),
-            super::database_sidecar_path(&path, "-wal"),
-        )
-        .unwrap();
-        let recovered =
-            open_plaintext_conn_with_passwords(&path, "v2", &["legacy-test-password".into()])
-                .unwrap();
-        assert_eq!(
-            recovered
-                .query_row("SELECT value FROM migration_probe", [], |row| row
-                    .get::<_, String>(0))
-                .unwrap(),
-            "preserved-in-wal"
-        );
-        assert!(super::database_sidecar_path(&backup, "-wal").exists());
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch("CREATE TABLE memory_nodes(id TEXT PRIMARY KEY); INSERT INTO memory_nodes VALUES ('preserved');").unwrap();
+        drop(old);
+        let original = std::fs::read(&path).unwrap();
+        assert!(MemoryDb::open_at_data_dir(root.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let invalid = tempfile::tempdir().unwrap();
+        let path = invalid.path().join("metadata.db");
+        std::fs::write(&path, [0x55; 4096]).unwrap();
+        assert!(MemoryDb::open_at_data_dir(invalid.path()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), vec![0x55; 4096]);
     }
 
     #[test]
-    fn unreadable_migration_backup_never_creates_empty_database() {
-        for bytes in [b"".as_slice(), b"corrupted backup".as_slice()] {
+    fn missing_database_with_backups_or_journals_is_not_recreated() {
+        for name in [
+            "metadata.db-wal",
+            "metadata.db-shm",
+            "metadata.db-journal",
+            ".metadata.db.pre-plaintext-example.bak",
+            ".metadata.db.pre-key-v2-example.bak",
+        ] {
             let root = tempfile::tempdir().unwrap();
-            let path = root.path().join("metadata.db");
-            let backup = root.path().join(format!(
-                "{}{}.bak",
-                super::LEGACY_BACKUP_PREFIX,
-                scru128::new()
-            ));
-            std::fs::write(&backup, bytes).unwrap();
-            assert!(open_plaintext_conn_with_passwords(&path, "v2", &[]).is_err());
-            assert!(!path.exists());
-            assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+            let backup = root.path().join(name);
+            std::fs::write(&backup, b"preserved").unwrap();
+            assert!(MemoryDb::open_at_data_dir(root.path()).is_err());
+            assert!(!root.path().join("metadata.db").exists());
+            assert_eq!(std::fs::read(backup).unwrap(), b"preserved");
         }
     }
 
@@ -2109,27 +1523,6 @@ mod tests {
                 .unwrap(),
             0
         );
-    }
-
-    #[test]
-    fn unknown_legacy_key_does_not_modify_original_database() {
-        let root = tempfile::tempdir().expect("创建失败迁移测试目录失败");
-        let db_path = root.path().join("metadata.db");
-        let legacy_password = "actual-legacy-test-password";
-        create_encrypted_test_database(&db_path, legacy_password);
-        let original = std::fs::read(&db_path).expect("读取失败迁移前数据库失败");
-
-        let result = open_plaintext_conn_with_passwords(
-            &db_path,
-            "stable-v2-test-password",
-            &["wrong-legacy-test-password".to_string()],
-        );
-        assert!(result.is_err());
-        assert_eq!(
-            std::fs::read(&db_path).expect("读取失败迁移后数据库失败"),
-            original
-        );
-        assert!(open_connection_with_key(&db_path, legacy_password).is_ok());
     }
 
     #[test]

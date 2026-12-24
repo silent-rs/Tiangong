@@ -153,11 +153,6 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 async fn run(cli: Cli, root: PathBuf) -> Result<()> {
-    // 旧版数据位于存储根下 memory/，先迁入插件自有数据目录 data/memory/；
-    // 失败只告警（通常是旧版进程仍在运行），不阻塞整理。
-    if let Err(err) = tiangong_memory::migrate_legacy_storage() {
-        tracing::warn!("迁移旧 Memory 数据未完成，可能整理不到旧目录记忆: {err:#}");
-    }
     println!("天工根目录：{}", root.display());
     // 配置（含模型端点）从指定根目录读取，自动识别 Memory 已配置的模型。
     let options: MemoryOptions = MemoryConfig::load_or_default().to_options();

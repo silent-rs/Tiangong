@@ -18,10 +18,7 @@ use lancedb::query::{ExecutableQuery, QueryBase};
 use lancedb::{Connection, DistanceType, Table, connect};
 
 use crate::search::vector::VectorIndex;
-use crate::search::vector_meta::{
-    LEGACY_TABLE_NAME, LEGACY_UNKNOWN_MODEL, VectorIdentity, VectorIndexMeta, VectorTableMeta,
-    meta_path,
-};
+use crate::search::vector_meta::{VectorIdentity, VectorIndexMeta, VectorTableMeta, meta_path};
 use crate::types::{MemoryKind, RecallHit, VectorPoint};
 
 pub(crate) struct LanceDbIndex {
@@ -44,8 +41,6 @@ pub(crate) struct VectorTableState {
 impl LanceDbIndex {
     /// 按模型身份打开（或创建）对应的向量表。
     ///
-    /// - 旧版无元数据的 `memory_vectors` 表：维度与当前模型一致时直接接管为当前指纹
-    ///   （不重算）；不一致时登记为未知模型的上一代表保留。
     /// - 新指纹：建表并标记未完成，由调用方后台回填。
     /// - 只保留当前与上一代两张表，更早的表被删除。
     pub(crate) async fn open(
@@ -55,15 +50,6 @@ impl LanceDbIndex {
         let lancedb_path = base_dir.join("lancedb");
         std::fs::create_dir_all(&lancedb_path)
             .with_context(|| format!("创建 LanceDB 目录失败: {}", lancedb_path.display()))?;
-
-        // 自愈旧版 LanceDB 遗留的 namespace manifest：旧版会把 auto_cleanup
-        // 配置写进 __manifest，与 lance 8.0.0 不兼容（触发 debug_assert，
-        // 且 release 下可能令 namespace 刷新逻辑不一致）。检测到即删除整个
-        // __manifest，由当前版本重建一个干净的；向量数据 memory_vectors.lance
-        // 不受影响。失败不中断启动，交由上层降级为 BM25-only。
-        if let Err(err) = heal_legacy_manifest(&lancedb_path) {
-            tracing::warn!("Memory LanceDB __manifest 自愈失败，继续尝试打开: {err}");
-        }
 
         let connection_uri = lancedb_connection_uri(&lancedb_path)?;
         let db = connect(&connection_uri)
@@ -79,43 +65,6 @@ impl LanceDbIndex {
             tracing::warn!("Memory 向量索引元数据损坏，按空元数据重建: {err}");
             VectorIndexMeta::default()
         });
-
-        let table_names = db
-            .table_names()
-            .execute()
-            .await
-            .with_context(|| "获取 LanceDB 表列表失败")?;
-
-        // 旧版单表（无元数据）无法确认生成它的模型：维度相同也可能来自不同
-        // 模型，语义空间不通用，直接当成当前模型的索引会让查询向量与存量向量
-        // 不匹配，且不会再触发回填。因此一律登记为来源未知的上一代，当前指纹
-        // 另建新表并回填；旧表保留（不删），回填完成前语义召回降级。
-        let legacy_registered = meta
-            .tables
-            .values()
-            .any(|entry| entry.table == LEGACY_TABLE_NAME);
-        if !legacy_registered && table_names.iter().any(|name| name == LEGACY_TABLE_NAME) {
-            let legacy = db
-                .open_table(LEGACY_TABLE_NAME)
-                .execute()
-                .await
-                .with_context(|| "打开旧版 LanceDB 表失败")?;
-            let legacy_dimension = vector_dimension(&legacy).await;
-            let legacy_identity =
-                VectorIdentity::new(LEGACY_UNKNOWN_MODEL, legacy_dimension.unwrap_or(0));
-            tracing::info!(
-                legacy_dimension = ?legacy_dimension,
-                dimension,
-                fingerprint = %fingerprint,
-                "Memory 发现旧版向量表但无法确认来源模型，保留为上一代并为当前模型新建索引"
-            );
-            meta.tables
-                .entry(legacy_identity.fingerprint())
-                .or_insert_with(|| {
-                    VectorTableMeta::new(LEGACY_TABLE_NAME.to_string(), &legacy_identity, true)
-                });
-            meta.activate(&legacy_identity.fingerprint());
-        }
 
         let entry = meta
             .tables
@@ -191,15 +140,6 @@ impl LanceDbIndex {
                 meta_path: meta_file,
             },
         ))
-    }
-}
-
-/// 读取表中 vector 列的维度。
-async fn vector_dimension(table: &Table) -> Option<usize> {
-    let schema = table.schema().await.ok()?;
-    match schema.field_with_name("vector").ok()?.data_type() {
-        DataType::FixedSizeList(_, size) => usize::try_from(*size).ok(),
-        _ => None,
     }
 }
 
@@ -542,127 +482,10 @@ fn parse_kind(s: &str) -> MemoryKind {
     }
 }
 
-/// LanceDB namespace manifest 配置键前缀。
-///
-/// lance 8.0.0 要求 namespace 内部的 `__manifest` 管理数据集**不得**启用
-/// old-version cleanup（见 `lance-namespace-impls` 的 `DatasetConsistencyWrapper`
-/// 构造断言）。旧版 LanceDB 创建 `__manifest` 时会写入这些键，升级后即不兼容。
-const LEGACY_AUTO_CLEANUP_MARKER: &[u8] = b"lance.auto_cleanup.";
-
-/// 扫描并自愈旧版 LanceDB 遗留的 namespace manifest。
-///
-/// 检测到 `__manifest` 的任意版本文件包含 `lance.auto_cleanup.` 配置时，
-/// 删除整个 `__manifest` 目录，交由当前版本重建。读取/判断/删除均为纯字节
-/// 操作，不依赖 lance 内部结构，对未来格式变动鲁棒。
-fn heal_legacy_manifest(lancedb_dir: &Path) -> Result<()> {
-    let manifest_dir = lancedb_dir.join("__manifest");
-    if !manifest_dir.is_dir() {
-        return Ok(());
-    }
-
-    // manifest 版本文件位于 _versions/ 下；兼容个别布局直接放在 __manifest/ 根。
-    let versions_dir = manifest_dir.join("_versions");
-    let scan_dirs = [versions_dir.as_path(), manifest_dir.as_path()];
-
-    let mut tainted = false;
-    for dir in scan_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("manifest") {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            if bytes
-                .windows(LEGACY_AUTO_CLEANUP_MARKER.len())
-                .any(|w| w == LEGACY_AUTO_CLEANUP_MARKER)
-            {
-                tainted = true;
-                break;
-            }
-        }
-        if tainted {
-            break;
-        }
-    }
-
-    if tainted {
-        tracing::warn!(
-            "Memory 检测到旧版 LanceDB __manifest 含 auto_cleanup 配置（与 lance 8.0.0 不兼容），正在删除以重建"
-        );
-        std::fs::remove_dir_all(&manifest_dir)
-            .with_context(|| format!("删除遗留 __manifest 失败: {}", manifest_dir.display()))?;
-        tracing::info!("Memory LanceDB __manifest 已清理，将由当前版本重建");
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
     use tempfile::TempDir;
-
-    /// 在 `root` 下写入一个 `__manifest` 版本文件，返回其路径。
-    fn write_manifest(root: &Path, name: &str, content: &[u8]) -> PathBuf {
-        let dir = root.join("__manifest").join("_versions");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("{name}.manifest"));
-        fs::write(&path, content).unwrap();
-        path
-    }
-
-    #[test]
-    fn clean_manifest_is_not_touched() {
-        let tmp = TempDir::new().unwrap();
-        let path = write_manifest(tmp.path(), "1", b"plain manifest without cleanup config");
-        // 不含 auto_cleanup 标记时不应删除。
-        heal_legacy_manifest(tmp.path()).unwrap();
-        assert!(path.exists(), "干净的 manifest 不应被删除");
-        assert!(tmp.path().join("__manifest").exists());
-    }
-
-    #[test]
-    fn dirty_manifest_is_removed() {
-        let tmp = TempDir::new().unwrap();
-        let path = write_manifest(
-            tmp.path(),
-            "1",
-            b"some bytes lance.auto_cleanup.older_than 14days trailing",
-        );
-        // 命中标记时应删除整个 __manifest。
-        heal_legacy_manifest(tmp.path()).unwrap();
-        assert!(!path.exists(), "受污染的 manifest 应被删除");
-        assert!(
-            !tmp.path().join("__manifest").exists(),
-            "整个 __manifest 目录应被删除"
-        );
-    }
-
-    #[test]
-    fn no_manifest_is_noop() {
-        let tmp = TempDir::new().unwrap();
-        // 无 __manifest 时应正常返回、无副作用。
-        heal_legacy_manifest(tmp.path()).unwrap();
-        assert!(!tmp.path().join("__manifest").exists());
-    }
-
-    #[test]
-    fn any_tainted_file_triggers_removal() {
-        let tmp = TempDir::new().unwrap();
-        let clean = write_manifest(tmp.path(), "1", b"clean content");
-        // 第二个文件命中标记，即便第一个干净也应整体删除。
-        write_manifest(tmp.path(), "2", b"xxx lance.auto_cleanup.interval 20 yyy");
-        heal_legacy_manifest(tmp.path()).unwrap();
-        assert!(!clean.exists());
-        assert!(!tmp.path().join("__manifest").exists());
-    }
 
     #[cfg(windows)]
     #[test]
