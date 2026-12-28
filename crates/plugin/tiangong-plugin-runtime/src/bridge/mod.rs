@@ -189,10 +189,6 @@ fn available_namespace_prefixes() -> Vec<&'static str> {
 fn required_bridge_permission(method: &str, namespace: &BridgeNamespace) -> &'static str {
     if method == "model.list" {
         "model.list"
-    } else if method == "tool.list" {
-        "tool.list"
-    } else if matches!(method, "tool.invoke" | "tool.next" | "tool.cancel") {
-        "tool.invoke"
     } else if method.starts_with("session.input.") {
         "session.write"
     } else if method == "tool.resolve" {
@@ -290,15 +286,6 @@ pub fn bridge_call_with_workspace(
     }
 
     match namespace.prefix {
-        "tool."
-            if matches!(
-                method,
-                "tool.list" | "tool.invoke" | "tool.next" | "tool.cancel"
-            ) =>
-        {
-            let value = serde_json::from_str(payload).context("工具请求需要 JSON")?;
-            Ok(crate::registry::tool_provider::call(plugin_id, "ui", method, value)?.to_string())
-        }
         "model." => {
             let value = serde_json::from_str(payload).context("模型请求需要 JSON")?;
             let result = crate::registry::model_service::call(plugin_id, "ui", method, value)?;

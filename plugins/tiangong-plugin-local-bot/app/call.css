@@ -11,7 +11,17 @@ button:focus-visible,input:focus-visible{outline:2px solid #0ea5e9;outline-offse
 #empty{flex:1;min-height:0;overflow:auto;display:grid;place-items:center;text-align:center;padding:var(--safe-top) 18px 18px}
 h2{font-size:22px;margin:12px 0;overflow-wrap:anywhere}
 p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output{flex:1;min-width:120px}
-#composer{position:relative;flex:none;font-size:12px}
+#composer{position:relative;flex:none;font-size:12px;padding:0 16px 14px}
+.bot-input{max-width:960px;margin:auto;border:1px solid var(--line);border-radius:16px;padding:9px 12px;background:var(--tint)}
+.bot-input:focus-within{border-color:color-mix(in srgb,#0ea5e9 55%,var(--line))}
+.bot-selects,.bot-actions{display:flex;align-items:center;gap:6px;min-width:0}
+.bot-selects output,.bot-actions span{flex:1;min-width:0;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bot-selects select,.bot-actions button{padding:5px 8px;border-color:transparent;font-size:12px}
+.bot-selects select{max-width:52%;min-width:0;text-overflow:ellipsis}
+.bot-selects option,.bot-selects optgroup{background:var(--panel);color:hsl(var(--popover-foreground))}
+.bot-input textarea{resize:vertical;display:block;width:100%;min-height:48px;max-height:25vh;font:inherit;font-size:14px;line-height:1.55;color:inherit;border:0;outline:none;background:transparent;padding:3px;margin:5px 0}
+.bot-actions .submit{background:hsl(var(--primary));color:hsl(var(--primary-foreground));padding:6px 14px}
+.bot-actions .submit:hover:not(:disabled){background:hsl(var(--primary));filter:brightness(.9)}
 .caps{right:var(--edge);width:max-content;max-width:calc(100% - var(--edge) * 2);padding:3px;gap:2px;font-size:12px;white-space:nowrap}
 .caps>button{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:999px;height:100%;padding:0 10px;white-space:nowrap;transition:background .16s,color .16s}
 .caps>button[aria-expanded=true],.caps>button:hover{background:var(--tint)}

@@ -1258,18 +1258,6 @@ async fn consume_stream_with_retry<F: FnMut(&ModelStreamChunk) + ?Sized>(
                 request_started_at,
             )
             .await;
-            // 反向 stdio 在 model.next 才可能报告建连阶段的上下文超限。
-            // 未输出时交给 Core 整理历史，不把它降级成空响应并重发原请求。
-            if !outcome.visible_output
-                && let Some(StreamInterrupt::Error(crate::error::LlmError::InvalidRequest(code))) =
-                    &outcome.interrupt
-                && matches!(
-                    code.as_str(),
-                    "context_length_exceeded" | "context_window_exceeded"
-                )
-            {
-                return Err(anyhow!("{code}"));
-            }
             let should_retry = attempt < MAX_STREAM_RETRY_ATTEMPTS
                 && !outcome.visible_output
                 && outcome

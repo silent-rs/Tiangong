@@ -69,7 +69,7 @@ where
 
     // 通知写出任务：订阅全局广播，与响应共用 stdout 写锁。
     let writer = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    #[cfg(any(feature = "host-model", feature = "host-tools"))]
+    #[cfg(feature = "host-model")]
     crate::host_call::init(writer.clone());
     {
         let writer = Arc::clone(&writer);
@@ -138,7 +138,7 @@ where
                 }
                 authenticated = true;
             }
-            #[cfg(any(feature = "host-model", feature = "host-tools"))]
+            #[cfg(feature = "host-model")]
             IpcFrame::HostReply {
                 request_id,
                 result,

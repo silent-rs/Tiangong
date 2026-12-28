@@ -9,7 +9,6 @@ mod embedded_server;
 pub mod inactive_hover;
 pub mod plugin_instances;
 pub mod plugin_popout;
-pub mod plugin_tools;
 pub mod plugin_window_anchor;
 pub mod remote;
 pub mod session_input;

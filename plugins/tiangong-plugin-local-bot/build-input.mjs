@@ -1,4 +1,4 @@
-// Run from frontend/ with its pinned Vite and React dependencies.
+// Run from frontend/ with its pinned Vite dependency.
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';

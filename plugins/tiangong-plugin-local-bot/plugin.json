@@ -12,7 +12,7 @@
     "request_timeout_ms": 30000
   },
   "resources": ["app"],
-  "permissions": ["bridge.call", "sidecar.invoke", "model.list", "model.invoke", "tool.list", "tool.invoke", "workspace.read", "session.read"],
+  "permissions": ["bridge.call", "sidecar.invoke", "model.list", "model.invoke"],
   "ui": {"sandbox": "shadow", "contributions": [
     {"slot":"global.command", "id":"primary-chat", "title":"天工·中枢", "description":"打开 Bot 工作区", "entry":"app/sidebar.html", "context":[]},
     {"slot":"global.command", "id":"bot-workspace", "title":"天工·中枢工作区", "description":"按需显示 Bot 工作区", "entry":"app/workspace.html", "context":[]}

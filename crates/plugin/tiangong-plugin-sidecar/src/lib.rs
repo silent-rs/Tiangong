@@ -39,14 +39,12 @@
 pub mod docking;
 pub mod endpoint;
 pub mod env;
-#[cfg(any(feature = "host-model", feature = "host-tools"))]
+#[cfg(feature = "host-model")]
 mod host_call;
 #[cfg(feature = "host-manager")]
 pub mod host_manager;
 #[cfg(feature = "host-model")]
 pub mod host_model;
-#[cfg(feature = "host-tools")]
-pub mod host_tools;
 pub mod identity;
 pub mod protocol;
 pub mod server;

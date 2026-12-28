@@ -1,11 +1,9 @@
 //! Local Bot owns its conversation and audio workers independently.
 mod audio;
 mod chat;
-mod context_tools;
 mod discussion;
 mod models;
 mod narration;
-mod project;
 mod resources;
 mod scene;
 mod speech;
@@ -906,6 +904,9 @@ impl Bot {
                 );
             }
             let mut result = chat.handle(op, &args, self.manager.get()).await?;
+            if matches!(op, "chat_open" | "chat_poll") {
+                result["manager_available"] = json!(self.manager.get().is_some());
+            }
             if op == "chat_send" && args["native_speech"] == true {
                 let w = self.voice.lock().await;
                 let state = self.scene.lock().unwrap();

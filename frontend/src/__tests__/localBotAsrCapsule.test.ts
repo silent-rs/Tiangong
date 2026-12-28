@@ -35,12 +35,12 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
   let send!: (text: string) => Promise<boolean>;
   let stop!: () => Promise<void>;
   const pickFiles = vi.fn();
-  const adapter = { mount: (_: unknown, _node: HTMLElement, options: { voice(): void; send: typeof send; stop: typeof stop }) => {
+  const adapter = { mount: (_node: HTMLElement, options: { voice(): void; send: typeof send; stop: typeof stop }) => {
     ({ voice, send, stop } = options);
     return { update() {}, close() {}, pickFiles };
   } };
-  new Function('pluginRoot', 'bridge', 'registerCleanup', 'mountComponent', 'BotInput', resource('call.js'))(
-    root, { call }, (fn: () => void) => { cleanup = fn; }, () => {}, adapter,
+  new Function('pluginRoot', 'bridge', 'registerCleanup', 'BotInput', resource('call.js'))(
+    root, { call }, (fn: () => void) => { cleanup = fn; }, adapter,
   );
   await vi.advanceTimersByTimeAsync(0);
   if (discussion) {
@@ -145,27 +145,15 @@ it('掉线时保留通话，切换设备后丢弃旧帧、保留静音并恢复�
   expect(get('#signal').hidden).toBe(true);
 });
 
-// 使用真实的插件适配层和共享编辑器，并按繁星的方式把输入区投射到 Shadow DOM。
+// 使用插件内置输入区，在没有共享输入注入的主线 Shadow DOM 下加载。
 it.each([false, true])('开麦后文字输入、焦点与发送不依赖播报（仅转写：%s）', async (listenOnly) => {
-  const { act } = await import('react');
-  const { mountSharedComponent } = await import('@/plugin-host/sharedComponents');
+  const act = async (run: () => void | Promise<void>) => { await run(); await vi.advanceTimersByTimeAsync(0); };
   const adapter = await import('../../../plugins/tiangong-plugin-local-bot/input');
   vi.useFakeTimers();
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   document.body.innerHTML = '<div data-local-bot-active></div><star-mount-proxy><div></div></star-mount-proxy>';
   const host = document.querySelector<HTMLElement>('star-mount-proxy div')!;
   const root = host.attachShadow({ mode: 'open' });
   root.innerHTML = new DOMParser().parseFromString(resource('workspace.html'), 'text/html').body.innerHTML;
-  const bind = (name: string, target: HTMLElement, provider: unknown) => {
-    const node = document.createElement('div');
-    node.dataset.starsComponent = name;
-    node.slot = 'editor';
-    const slot = document.createElement('slot');
-    slot.name = node.slot;
-    target.append(slot);
-    host.append(node);
-    return mountSharedComponent(name, node, provider);
-  };
   let close!: () => void;
   let turn = 0, preparations = 0;
   let finishAudio!: () => void;
@@ -203,43 +191,42 @@ it.each([false, true])('开麦后文字输入、焦点与发送不依赖播报�
     return '{}';
   });
   await act(async () => {
-    new Function('pluginRoot', 'bridge', 'registerCleanup', 'mountComponent', 'BotInput', resource('call.js'))(
-      root, { call }, (fn: () => void) => { close = fn; }, bind, adapter,
+    new Function('pluginRoot', 'bridge', 'registerCleanup', 'BotInput', resource('call.js'))(
+      root, { call }, (fn: () => void) => { close = fn; }, adapter,
     );
   });
-  cleanup = () => { act(() => close()); vi.unstubAllGlobals(); };
-  const editor = host.querySelector<HTMLElement>('[role=textbox]')!;
-  const type = (text: string) => act(() => {
-    editor.textContent = text;
+  cleanup = () => close();
+  const editor = root.querySelector<HTMLTextAreaElement>('textarea')!;
+  const type = (text: string) => {
+    editor.value = text;
     editor.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: text }));
-  });
+  };
   const enter = () => act(async () => {
     editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, composed: true }));
   });
   type('开麦前的草稿');
   const voiceButton = listenOnly ? '[title=本地语音转写]' : '[title=语音通话]';
-  await act(async () => host.querySelector<HTMLButtonElement>(voiceButton)!.click());
+  await act(async () => root.querySelector<HTMLButtonElement>(voiceButton)!.click());
   const confirm = root.querySelector<HTMLButtonElement>('#details button:last-child')!;
   confirm.focus();
   await act(async () => confirm.click());
-  expect(editor.textContent).toBe('开麦前的草稿');
-  expect(editor.getAttribute('contenteditable')).toBe('true');
-  expect(document.activeElement).toBe(editor);
-  const selector = host.querySelector<HTMLButtonElement>('[title=选择模型]')!;
+  expect(editor.value).toBe('开麦前的草稿');
+  expect(editor.disabled).toBe(false);
+  expect(root.activeElement).toBe(editor);
+  const selector = root.querySelector<HTMLSelectElement>('[title=选择模型]')!;
   expect(selector.disabled).toBe(!listenOnly);
   if (listenOnly) {
-    Element.prototype.scrollIntoView ??= () => {};
-    await act(async () => { selector.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
-    await act(async () => document.querySelector<HTMLElement>('[role=listbox] [role=group] [role=option]')!.click());
+    selector.value = 'key:test';
+    selector.dispatchEvent(new Event('change'));
   }
   type('开麦后继续输入');
   await act(async () => { await vi.advanceTimersByTimeAsync(560); });
-  expect(editor.textContent).toBe('开麦后继续输入');
+  expect(editor.value).toBe('开麦后继续输入');
   await enter();
   expect(sent).toEqual(['开麦后继续输入']);
-  expect(editor.textContent).toBe('');
+  expect(editor.value).toBe('');
   type('第二条');
-  await act(async () => host.querySelector<HTMLButtonElement>('[title=发送消息]')!.click());
+  await act(async () => root.querySelector<HTMLButtonElement>('[title=发送消息]')!.click());
   expect(sent).toEqual(['开麦后继续输入', '第二条']);
   expect(call.mock.calls.some(([op]) => op === 'sidecar.reply')).toBe(!listenOnly);
   expect(root.querySelector('#phase')?.textContent).toBe(listenOnly ? '等待麦克风' : '文字输入 · 语音回复');
@@ -265,19 +252,19 @@ it.each([false, true])('开麦后文字输入、焦点与发送不依赖播报�
   expect(root.querySelector<HTMLElement>('#calls')!.hidden).toBe(false);
   expect(root.querySelector<HTMLElement>('#history')!.hidden).toBe(false);
   expect(root.querySelector('#switch-view')).toBeNull();
-  expect(host.querySelector('[role=textbox]')).toBe(editor);
-  expect(editor.getAttribute('contenteditable')).toBe('true');
+  expect(root.querySelector('textarea')).toBe(editor);
+  expect(editor.disabled).toBe(false);
   answering = false;
   await act(async () => { await vi.advanceTimersByTimeAsync(100); });
-  expect(editor.textContent).toBe('语音回答时编辑的草稿');
+  expect(editor.value).toBe('语音回答时编辑的草稿');
   await enter();
   expect(sent.at(-1)).toBe('语音回答时编辑的草稿');
   expect(sent.filter(text => text === '语音回答时编辑的草稿')).toHaveLength(1);
   type('挂断也保留');
   await act(async () => root.querySelector<HTMLButtonElement>('#hangup')!.click());
-  expect(host.querySelector('[role=textbox]')).toBe(editor);
-  expect(editor.textContent).toBe('挂断也保留');
-  expect(host.querySelector('[title=语音通话]')).not.toBeNull();
+  expect(root.querySelector('textarea')).toBe(editor);
+  expect(editor.value).toBe('挂断也保留');
+  expect(root.querySelector('[title=语音通话]')).not.toBeNull();
 });
 
 it('接通前不计时，可立即挂断，下一次通话不继承计时或预览', async () => {
@@ -444,12 +431,41 @@ it('扬声器不可用时仍可转写和发送，重试恢复后仅播报新回�
   expect(call.mock.calls.some(([op]) => op === 'sidecar.stop')).toBe(false);
 });
 
+it('插件输入区隔离私人草稿、尊重输入法和换行，按引用选择同名模型', async () => {
+  const { mount } = await import('../../../plugins/tiangong-plugin-local-bot/input');
+  const node = document.createElement('div');
+  const marker = { draft: '私人草稿', model: 'a' };
+  const send = vi.fn(async () => true), selectModel = vi.fn();
+  const input = mount(node, { marker, send, selectModel, notify() {}, refresh() {}, voice() {}, stop() {} });
+  const view = { connected:true, busy:false, talking:false, lockModel:false, isolated:false,
+    models:['a','b'].map(key => ({ key, provider:key, label:'同名' })) };
+  input.update(view);
+  const editor = node.querySelector('textarea')!;
+  const model = node.querySelector('select')!;
+  expect(model.querySelectorAll('optgroup')).toHaveLength(2);
+  model.value = 'b';
+  model.dispatchEvent(new Event('change'));
+  expect(selectModel).toHaveBeenCalledWith('b');
+  for (const extra of [{ isComposing: true }, { shiftKey: true }, { repeat: true }]) {
+    editor.dispatchEvent(new KeyboardEvent('keydown', { key:'Enter', ...extra }));
+  }
+  expect(send).not.toHaveBeenCalled();
+  input.update({ ...view, isolated:true });
+  expect(editor.value).toBe('');
+  expect(node.querySelector<HTMLButtonElement>('[title="插入文本文件内容"]')!.disabled).toBe(true);
+  editor.value = '临时问题';
+  editor.dispatchEvent(new Event('input'));
+  input.update(view);
+  expect(editor.value).toBe('私人草稿');
+  input.close();
+});
+
 it('项目目录只提取根目录与 docs 进度文档，排除配置、隐藏目录及源码，不自动发送', async () => {
   const { mount } = await import('../../../plugins/tiangong-plugin-local-bot/input');
   const node = document.createElement('div');
   const marker = { draft: '继续项目' };
   const send = vi.fn(async () => true), notify = vi.fn(), refresh = vi.fn();
-  const adapter = mount(() => ({ update() {}, dispose() {} }),node,{
+  const adapter = mount(node,{
     marker, send, notify, refresh, voice() {}, stop() {}, selectModel() {},
   });
   const make = (path: string, body: string) => ({
@@ -483,12 +499,12 @@ it('项目目录只提取根目录与 docs 进度文档，排除配置、隐藏�
   expect(node.childElementCount).toBe(0);
 });
 
-it('宿主授权资料不自动外放，普通下一轮仍正常播报', async () => {
+it('私人附件不自动外放，普通下一轮仍正常播报', async () => {
   const { send, responses, poll, replies, get } = await mountCall(false, true);
   responses.push({ busy: true, using_tools: true, private_context: true, text: '' });
   await send('查询项目');
   await vi.advanceTimersByTimeAsync(0);
-  expect(get('#history').textContent).toContain('宿主授权窗口');
+  expect(get('#history').textContent).toContain('正在处理后台工作');
   responses.push({ busy: false, private_context: true, text: '项目进度。' });
   await vi.advanceTimersByTimeAsync(85);
   expect(get('#history').textContent).toContain('项目进度。');
@@ -498,26 +514,12 @@ it('宿主授权资料不自动外放，普通下一轮仍正常播报', async (
   expect(replies().map(r => r.text)).toEqual(['你好。', '']);
 });
 
-it('项目不在授权范围时直接提供选择入口，保留问题且不自动发送或播报', async () => {
-  const { send, responses, get, pickFiles, call, replies } = await mountCall(false, true);
-  const question = '我想继续 gaming life 这个项目，帮我看看接下来应该进行什么阶段了？';
-  responses.push({ busy: false, text: '没有找到项目', project_pick: true, private_context: true });
-  await send(question);
-  await vi.advanceTimersByTimeAsync(0);
-  get('#history .entry:last-child button:last-child').click();
-  expect(pickFiles).toHaveBeenCalledWith(question);
-  expect(call.mock.calls.filter(([op]) => op === 'sidecar.chat_send')).toHaveLength(1);
-  expect(replies()).toEqual([]);
-});
-
-it('项目来源随正文显示且不会被后续文本增量覆盖', async () => {
-  const { send, responses, get, replies } = await mountCall(false, true);
-  responses.push(...[true, false].map(busy => ({busy, private_context:true, project_source:'demo/TODO.md', text:busy ? '已完成' : '已完成第一步。'})));
-  await send('查看 demo 项目');
-  await vi.advanceTimersByTimeAsync(100);
-  expect(get('#history .entry:last-child em').textContent).toBe('已读取 demo/TODO.md');
-  expect(get('#history .entry:last-child').textContent).toContain('已完成第一步。');
-  expect(replies()).toEqual([]);
+it('项目资料从本机手选，不请求宿主扫描工作区', async () => {
+  const { get, pickFiles, call } = await mountCall(false, true);
+  get('#tasks').click();
+  get('#pick-files').click();
+  expect(pickFiles).toHaveBeenCalledOnce();
+  expect(call.mock.calls.some(([op]) => op.startsWith('tool.') || op === 'sidecar.chat_send')).toBe(false);
 });
 
 it('后台完成的回复保持未读，回到前台且滚到底部才确认对应版本', async () => {
@@ -568,7 +570,7 @@ it('侧栏仅展示未读数，不自动标记已读，卸载时停止查询', a
   expect(call).toHaveBeenCalledTimes(2);
 });
 
-it('任务面板区分 Manager 装载和派工能力，保留独立的只读工具状态', async () => {
+it('任务面板区分 Manager 装载和派工能力，不把旧工具目录当成派工权限', async () => {
   const { get, send, responses } = await mountCall(false, true);
   get('#tasks').click();
   expect(get('#task-note').textContent).not.toContain('已接入');
@@ -576,9 +578,28 @@ it('任务面板区分 Manager 装载和派工能力，保留独立的只读工�
   await send('你好');
   await vi.advanceTimersByTimeAsync(100);
   expect(get('#task-note').textContent).toContain('已接入 Core Manager，当前未开放后台派工');
-  expect(get('#tool-status').textContent).toContain('workspace_search');
+  expect(get('#details').textContent).not.toContain('workspace_search');
 });
 
+it('Manager 迟到注入和部分工具开放不会误报派工能力', async () => {
+  const { get, send, responses } = await mountCall(false, true);
+  get('#tasks').click();
+  responses.push(
+    { busy: true, manager_available: true, manager_attached: false, manager_tools: ['dispatch_work'] },
+    { busy: true, manager_available: true, manager_attached: true, manager_tools: ['work'] },
+    { busy: false, text: '收到', manager_attached: true, manager_tools: ['dispatch_work', 'control'] },
+  );
+  await send('查看进度');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(get('#task-note').textContent).toContain('下一轮私人对话接入');
+  expect(get('#task-note').textContent).not.toContain('申请派工');
+  await vi.advanceTimersByTimeAsync(85);
+  expect(get('#task-note').textContent).toContain('查询工作');
+  expect(get('#task-note').textContent).not.toContain('申请派工');
+  await vi.advanceTimersByTimeAsync(85);
+  expect(get('#task-note').textContent).toContain('申请派工、控制工作');
+  expect(get('#task-note').textContent).not.toContain('查询工作');
+});
 it('运行时设置：不自动下载，选择保存，二次确认后准备，支持取消', async () => {
   const { get, call, voice } = await mountCall(false, true);
   voice();

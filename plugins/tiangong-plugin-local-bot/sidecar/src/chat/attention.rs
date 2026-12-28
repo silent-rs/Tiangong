@@ -93,13 +93,8 @@ impl Attention {
 }
 
 impl Chat {
-    /// 常驻 sidecar 每秒检查，UI 卸载不应阻止已经受理的查询完成。
+    /// 常驻 sidecar 每秒检查，UI 卸载后仍跟踪已受理的回答。
     pub(crate) async fn tick(&mut self, voice_active: bool) {
-        if self.project.is_some() && self.finish_lookup().await.is_err() {
-            self.failed = true;
-            self.text = "项目查询中断，请重试。".into();
-            self.completed();
-        }
         if self.pending
             || self.public_epoch.is_some()
             || self.narrator.is_some()
@@ -111,7 +106,6 @@ impl Chat {
             || self.scene.lock().unwrap().public()
             || self.public.is_some()
             || self.pending
-            || self.project.is_some()
             || self.attention.maintenance
         {
             return;
@@ -122,7 +116,7 @@ impl Chat {
         if r.bot.core().is_busy() || !self.attention.due(Instant::now()) {
             return;
         }
-        if self.failed || self.cancelled || self.project_pick || self.tool_failed {
+        if self.failed || self.cancelled || self.tool_failed {
             if self.attention.unread == 0 {
                 self.attention
                     .notify(root, "上次任务没有完成，可返回对话检查或重试。");
