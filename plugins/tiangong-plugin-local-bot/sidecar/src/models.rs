@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 
-const ZIP: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/resolve/main/";
-const FILES: &[(&str, &str, &str)] = &[
+pub(super) const ZIP: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/resolve/main/";
+pub(super) const FILES: &[(&str, &str, &str)] = &[
     (
         "vad.onnx",
         "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx",
@@ -63,7 +63,7 @@ pub fn root() -> Result<PathBuf> {
     )
     .join("voice"))
 }
-fn verify(path: &Path, expected: &str) -> Result<()> {
+pub(super) fn verify(path: &Path, expected: &str) -> Result<()> {
     let mut hash = Sha256::new();
     let mut f = fs::File::open(path)?;
     let mut buf = [0u8; 65536];
@@ -100,6 +100,10 @@ pub fn prepare(root: &Path, cache: Option<&Path>) -> Result<()> {
                 "tokens.txt",
                 "zh_CN-huayan-medium.onnx",
                 "espeak-ng-data/phondata",
+                "espeak-ng-data/lang/sit/cmn",
+                "espeak-ng-data/cmn_dict",
+                "espeak-ng-data/phontab",
+                "espeak-ng-data/phonindex",
             ] {
                 ensure!(
                     dir.join(PIPER).join(file).is_file(),
@@ -138,26 +142,55 @@ pub fn prepare(root: &Path, cache: Option<&Path>) -> Result<()> {
         }
         verify(tmp.path(), sha)?;
         if archive {
-            let unpack = tempfile::tempdir_in(&dir)?;
-            let mut archive = tar::Archive::new(bzip2::read::BzDecoder::new(tmp.reopen()?));
-            for entry in archive.entries()? {
-                let mut entry = entry?;
-                let path = entry.path()?;
-                let relative = path.strip_prefix(PIPER)?;
-                if entry.header().entry_type().is_file()
-                    && (relative.starts_with("espeak-ng-data")
-                        || matches!(
-                            relative.to_str(),
-                            Some("zh_CN-huayan-medium.onnx" | "tokens.txt" | "MODEL_CARD")
-                        ))
-                {
-                    ensure!(entry.unpack_in(unpack.path())?, "Piper 资源路径无效");
-                }
-            }
-            fs::rename(unpack.path().join(PIPER), dir.join(PIPER))?;
+            unpack_piper(&dir, tmp.reopen()?)?;
         } else {
             tmp.persist_noclobber(&path)?;
         }
+    }
+    Ok(())
+}
+
+pub(super) fn unpack_piper(dir: &Path, file: fs::File) -> Result<()> {
+    let unpack = tempfile::tempdir_in(dir)?;
+    let mut archive = tar::Archive::new(bzip2::read::BzDecoder::new(file));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?;
+        let relative = path.strip_prefix(PIPER)?;
+        if entry.header().entry_type().is_file()
+            && (relative.starts_with("espeak-ng-data")
+                || matches!(
+                    relative.to_str(),
+                    Some("zh_CN-huayan-medium.onnx" | "tokens.txt" | "MODEL_CARD")
+                ))
+        {
+            ensure!(entry.unpack_in(unpack.path())?, "Piper 资源路径无效");
+        }
+    }
+    let dest = dir.join(PIPER);
+    let new = unpack.path().join(PIPER);
+    for name in [
+        "tokens.txt",
+        "zh_CN-huayan-medium.onnx",
+        "espeak-ng-data/phondata",
+        "espeak-ng-data/lang/sit/cmn",
+        "espeak-ng-data/cmn_dict",
+        "espeak-ng-data/phontab",
+        "espeak-ng-data/phonindex",
+    ] {
+        ensure!(new.join(name).is_file(), "Piper 资源缺失");
+    }
+    let old = unpack.path().join("previous");
+    if dest.exists() {
+        ensure!(!dest.is_symlink() && dest.is_dir(), "无效 Piper 目录");
+        fs::rename(&dest, &old)?;
+    }
+    if let Err(e) = fs::rename(&new, &dest) {
+        if old.exists() && fs::rename(&old, &dest).is_err() {
+            let backup = unpack.keep();
+            anyhow::bail!("安装失败，原资源保留于 {}", backup.display());
+        }
+        return Err(e.into());
     }
     Ok(())
 }

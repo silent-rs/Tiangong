@@ -134,7 +134,7 @@ pub async fn lookup(name: String, allow_history: bool) -> Lookup {
             return session_lookup(&name).await;
         }
         return Lookup::Missing(
-            "默认和已确认工作区中没有找到该项目。请选择项目目录或进度文件，检查草稿后发送。",
+            "默认工作区中没有找到该项目。请选择项目目录或进度文件，检查草稿后发送。",
         );
     }
     let key = normalized(&name);

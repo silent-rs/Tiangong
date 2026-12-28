@@ -100,10 +100,20 @@ impl Chat {
             self.text = "项目查询中断，请重试。".into();
             self.completed();
         }
-        if self.pending || self.attention.maintenance {
+        if self.pending
+            || self.public_epoch.is_some()
+            || self.narrator.is_some()
+            || self.attention.maintenance
+        {
             self.drain();
         }
-        if voice_active || self.pending || self.project.is_some() || self.attention.maintenance {
+        if voice_active
+            || self.scene.lock().unwrap().public()
+            || self.public.is_some()
+            || self.pending
+            || self.project.is_some()
+            || self.attention.maintenance
+        {
             return;
         }
         let (Some(root), Some(r)) = (&self.root, &self.running) else {
@@ -125,7 +135,7 @@ impl Chat {
         let window = r
             .bot
             .core()
-            .current_endpoint()
+            .current_model()
             .context_window
             .filter(|w| *w > 0)
             .unwrap_or_else(tiangong_core::config::core::default_context_limit);

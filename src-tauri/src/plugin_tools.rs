@@ -10,7 +10,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 use tiangong_core::session::Session;
-use tiangong_core_manager::{approval::load_confirmed_workspaces, CoreManager};
+use tiangong_core_manager::CoreManager;
 use tiangong_llm::tool::ToolSpec;
 use tiangong_plugin_runtime::registry::tool_provider::{self, Caller, Tool, ToolProvider};
 
@@ -46,7 +46,7 @@ fn tool(
 impl ToolProvider for DesktopTools {
     fn tools(&self) -> Vec<Tool> {
         let mut tools = vec![
-            tool("workspace_list","列出天工默认和已确认工作区的名称与引用。", "workspace.read", &[],&[]),
+            tool("workspace_list","列出天工默认工作区的名称与引用。", "workspace.read", &[],&[]),
             tool("workspace_current","获取天工当前默认工作区（不是插件进程目录）。", "workspace.read", &[],&[]),
             tool("workspace_search","按项目名称 query 查找工作区根及其直接子项目，返回工作区引用和进度文档相对路径；忽略空格、连字符、下划线。", "workspace.read", &["query"], &["query"]),
             tool("workspace_read","按 workspace_search 返回的 workspace 和 path 读取单个项目进度文档，最多 32 KiB。", "workspace.read", &["workspace","path"], &["workspace","path"]),
@@ -130,29 +130,15 @@ fn normalized(name: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-fn roots(storage: &Path, default: &str, current: bool) -> Vec<PathBuf> {
-    let mut paths = vec![PathBuf::from(default)];
-    if !current {
-        paths.extend(load_confirmed_workspaces(storage));
+// 主线不再维护已批准目录列表，普通会话的历史工作目录不能作为授权来源。
+fn workspace_root(storage: &Path, default: &str) -> Option<PathBuf> {
+    let path = Path::new(default);
+    if !path.is_absolute() {
+        return None;
     }
-    let mut roots = vec![];
-    for path in paths.into_iter().take(128) {
-        if !path.is_absolute() {
-            continue;
-        }
-        let Ok(dir) = path.canonicalize() else {
-            continue;
-        };
-        if dir.parent().is_some()
-            && dir.is_dir()
-            && dir.to_str().is_some()
-            && !dir.starts_with(storage)
-            && !roots.contains(&dir)
-        {
-            roots.push(dir);
-        }
-    }
-    roots
+    let dir = path.canonicalize().ok()?;
+    (dir.parent().is_some() && dir.is_dir() && dir.to_str().is_some() && !dir.starts_with(storage))
+        .then_some(dir)
 }
 fn label(path: &Path) -> &str {
     path.file_name()
@@ -221,33 +207,25 @@ fn documents(root: &Path, project: &Path, storage: &Path) -> Vec<String> {
     files.truncate(24);
     files
 }
-fn search(roots: &[PathBuf], query: &str, storage: &Path) -> Value {
+fn search(root: &Path, query: &str, storage: &Path) -> Reply {
+    let dirs = fs::read_dir(root)
+        .map_err(|_| UNAVAILABLE)?
+        .take(512)
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path());
     let mut rows = vec![];
-    let mut budget = 2048;
-    'roots: for root in roots {
-        let dirs = fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .take(512)
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.path());
-        for dir in std::iter::once(root.clone()).chain(dirs) {
-            if budget == 0 || rows.len() >= 16 {
-                break 'roots;
-            }
-            budget -= 1;
-            let name = label(&dir);
-            if name.starts_with('.')
-                || !normalized(name).contains(query)
-                || dir.starts_with(storage)
-            {
-                continue;
-            }
-            rows.push(json!({"workspace":workspace_id(root),"project":name,"documents":documents(root,&dir,storage)}));
+    for dir in std::iter::once(root.to_owned()).chain(dirs) {
+        let name = label(&dir);
+        if name.starts_with('.') || !normalized(name).contains(query) || dir.starts_with(storage) {
+            continue;
+        }
+        rows.push(json!({"workspace":workspace_id(root),"project":name,"documents":documents(root,&dir,storage)}));
+        if rows.len() >= 16 {
+            break;
         }
     }
-    json!(rows)
+    Ok(json!(rows))
 }
 
 #[derive(Deserialize)]
@@ -283,11 +261,11 @@ fn run(
             if !confirm(if current {
                 "读取默认工作区名称"
             } else {
-                "列出默认及已确认工作区的名称"
+                "列出默认工作区的名称"
             }) {
                 return Err(DENIED);
             }
-            let dirs = roots(&storage, &default(), current);
+            let dirs = workspace_root(&storage, &default());
             Ok(Value::Array(
                 dirs.iter()
                     .map(|dir| json!({"workspace":workspace_id(dir),"name":label(dir)}))
@@ -301,11 +279,12 @@ fn run(
                 return Err(INVALID);
             }
             if !confirm(&format!(
-                "在默认和已确认工作区中查找项目 {text:?}，返回匹配目录名及进度文档名（不读取正文）"
+                "在默认工作区中查找项目 {text:?}，返回匹配目录名及进度文档名（不读取正文）"
             )) {
                 return Err(DENIED);
             }
-            Ok(search(&roots(&storage, &default(), false), &key, &storage))
+            let root = workspace_root(&storage, &default()).ok_or(UNAVAILABLE)?;
+            search(&root, &key, &storage)
         }
         "workspace_read" => {
             let Read { workspace, path } = serde_json::from_value(args).map_err(|_| INVALID)?;
@@ -315,11 +294,8 @@ fn run(
             {
                 return Err(INVALID);
             }
-            let resolve = || {
-                roots(&storage, &default(), false)
-                    .into_iter()
-                    .find(|r| workspace_id(r) == workspace)
-            };
+            let resolve =
+                || workspace_root(&storage, &default()).filter(|r| workspace_id(r) == workspace);
             let root = resolve().ok_or(INVALID)?;
             let target = safe_path(&root, &path, &storage).ok_or(INVALID)?;
             if !confirm(&format!("读取项目文档 {target:?}（最多 32 KiB）")) {
@@ -482,7 +458,6 @@ fn read_document(path: &Path) -> Result<String, &'static str> {
 mod tests {
     use super::*;
     use tiangong_core::{config::core::CoreConfigProvider, session::MessageRole};
-    use tiangong_core_manager::approval::add_confirmed_workspace;
 
     #[tokio::test]
     async fn only_approved_project_documents() {
@@ -558,22 +533,29 @@ mod tests {
             )
             .is_err());
         }
-        add_confirmed_workspace(&store, &project).unwrap();
+        let listed = ask("workspace_list", json!({})).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed, ask("workspace_current", json!({})).unwrap());
+        // 工作区切换后旧引用不能继续使用，也不应再申请读取。
         assert_eq!(
-            ask("workspace_list", json!({}))
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            2
+            run(
+                &manager,
+                &|| project.to_string_lossy().into_owned(),
+                &|_| panic!("旧引用不应弹窗"),
+                "workspace_read",
+                request("Gaming-Life/TODO.md")
+            ),
+            Err(INVALID)
         );
         assert_eq!(
-            ask("workspace_current", json!({}))
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            1
+            run(
+                &manager,
+                &String::new,
+                &|_| true,
+                "workspace_search",
+                json!({"query":"gaming life"})
+            ),
+            Err(UNAVAILABLE)
         );
     }
     #[tokio::test]

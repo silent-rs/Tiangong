@@ -219,19 +219,67 @@ impl Diarizer {
 
 #[derive(Default)]
 pub struct Meeting {
-    recent: VecDeque<String>,
+    question: Option<String>,
     requests: VecDeque<u64>,
     due: Option<u64>,
     pub asking: bool,
     pub deadline: Option<u64>,
     pub follow_until: u64,
-    pub share: bool,
+    last_addressed: Option<String>,
 }
-fn direct(t: &str) -> bool {
-    if t.contains("天工")
-        || t.contains("小助手")
-        || t.to_lowercase().split_whitespace().any(|s| s == "bot")
-    {
+pub fn direct(t: &str) -> bool {
+    let t = t.trim_start_matches("请问");
+    if ["天工", "小助手", "bot", "BOT"].iter().any(|prefix| {
+        t.strip_prefix(prefix).is_some_and(|r| {
+            r.is_empty()
+                || [
+                    "你",
+                    "在吗",
+                    "你好",
+                    "请",
+                    "给",
+                    "帮",
+                    "说",
+                    "讲",
+                    "总结",
+                    "能",
+                    "来",
+                    "怎么",
+                    "为什么",
+                    "是否",
+                    "如何",
+                    "我想",
+                    "查",
+                    "分析",
+                    "解释",
+                    "介绍",
+                    "有什么",
+                    "回答",
+                    "提醒",
+                    "继续",
+                    "这个",
+                    "那个",
+                    "几点",
+                    "看",
+                    "等一下",
+                    "先",
+                    "接下来",
+                    "开始",
+                    "停止",
+                    "暂停",
+                    "今天",
+                    "现在",
+                    "我们",
+                    "还有",
+                    "把",
+                    "这次",
+                    "接着",
+                    "主持",
+                ]
+                .iter()
+                .any(|verb| r.starts_with(verb))
+        })
+    }) {
         return true;
     }
     let name = t
@@ -278,27 +326,25 @@ impl Meeting {
     pub fn start(&mut self) {
         self.due = None;
     }
-    fn prompt(&self, reason: &str) -> Option<String> {
-        let skip = if self.share {
-            0
-        } else {
-            self.recent.len().saturating_sub(1)
-        };
-        self.recent.back()?;
+    fn prompt(&mut self, reason: &str) -> Option<String> {
+        let question = self.question.take()?;
         Some(format!(
-            "你是天工，以下是讨论转写。只回应最后一项，不读标签，保留分歧，不虚构决定。{reason}\n{}",
-            self.recent
-                .iter()
-                .skip(skip)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n")
+            "你是天工，以下是讨论转写。只回应最后一项，不读标签，保留分歧，不虚构决定。{reason}\n{question}"
         ))
+    }
+    pub fn clear_turn(&mut self) {
+        self.question = None;
+        self.last_addressed = None;
+        self.follow_until = 0;
+        self.due = None;
+        self.deadline = None;
+        self.asking = false;
     }
     pub fn route(&mut self, rows: Vec<(String, String)>, end: u64) -> Option<String> {
         let mut rows = rows;
         let last = rows.pop();
-        let asking = std::mem::take(&mut self.asking);
+        let asking =
+            std::mem::take(&mut self.asking) && self.deadline.is_none_or(|deadline| end < deadline);
         self.deadline = None;
         self.due = None;
         let (speaker, text) = last?;
@@ -315,7 +361,6 @@ impl Meeting {
                     | "请讲"
                     | "同意"
                     | "可以啊"
-                    | "嗯"
                     | "OK"
             ) {
                 return self.prompt("已获同意，请补充一句。");
@@ -324,22 +369,28 @@ impl Meeting {
                 return None;
             }
         }
-        let follow = end <= self.follow_until && rows.is_empty() && t.ends_with("总结一下");
-        self.follow_until = 0;
-        for (s, msg) in rows.into_iter().chain([(speaker.clone(), text.clone())]) {
-            if s != "重叠" {
-                self.recent.push_back(format!("[{s}] {msg}"));
-                if self.recent.len() > 8 {
-                    self.recent.pop_front();
-                }
-            }
-        }
-        if speaker == "重叠" {
+        let follow = self.follow_until > 0
+            && end <= self.follow_until
+            && rows.is_empty()
+            && self.last_addressed.as_deref() == Some(&speaker)
+            && speaker
+                .strip_prefix('S')
+                .is_some_and(|id| id.parse::<usize>().is_ok_and(|n| n > 0))
+            && matches!(
+                t.as_str(),
+                "总结一下" | "为什么" | "然后呢" | "能详细说说吗" | "继续说"
+            );
+        self.clear_turn();
+        if speaker == "重叠" || t.is_empty() {
             return None;
         }
+        // 仅持有当次问题，不附带其他发言人的转写。
+        self.question = Some(format!("[{speaker}] {text}"));
         if direct(&t) || follow {
+            self.last_addressed = Some(speaker);
             return self.prompt("你已被点名，请直接回应。");
         }
+        self.last_addressed = None;
         if text.ends_with(['?', '？', '吗', '呢', '嘛'])
             || [
                 "怎么",

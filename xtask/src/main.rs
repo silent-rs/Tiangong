@@ -366,7 +366,7 @@ fn plugin_ui_entries(config: &PluginConfig) -> &'static [&'static str] {
 /// 暂存、签名清单与 OSS 制品；须位于 plugin.json `resources` 声明的目录内。
 fn plugin_ui_assets(config: &PluginConfig) -> &'static [&'static str] {
     match config.id {
-        "local-bot" => &["app/call.js", "app/call.css"],
+        "local-bot" => &["app/call.js", "app/call.css", "app/TENSA-LICENSE.txt"],
         "workspace-files" => &["assets/icon.svg"],
         "browser" => &["assets/icon.svg", "assets/tool-globe.svg"],
         "plugin-creator" => &["assets/icon.svg", "assets/tool-package.svg"],
@@ -2673,7 +2673,12 @@ mod tests {
         stage_plugin_ui(&workspace, &staging, &LOCAL_BOT).unwrap();
         let bundle = std::fs::read_to_string(staging.join("app/call.js")).unwrap();
         assert!(bundle.contains("BotInput") && bundle.contains("sidecar.chat_send"));
-        for file in ["sidebar.html", "workspace.html", "call.css"] {
+        for file in [
+            "sidebar.html",
+            "workspace.html",
+            "call.css",
+            "TENSA-LICENSE.txt",
+        ] {
             let path = Path::new("app").join(file);
             assert_eq!(
                 std::fs::read(staging.join(&path)).unwrap(),

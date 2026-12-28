@@ -293,7 +293,7 @@ impl ManagerAware for Service {
 
 - `tool.list` → `tool.list {}` 返回按权限过滤的 `ToolSpec[]`，没有项目或会话数据。
 - `tool.invoke` → `tool.invoke {id,name,arguments}`、`tool.next {id}`、`tool.cancel {id}`。调用返回 `accepted`，轮询返回 `{done:false}` 或终态 `{done:true,result}` / `{done:true,error}`。同一插件一次一个任务，15 秒无轮询或 120 秒到期；请求上限 16 KiB，结果上限 128 KiB。调用方取消、断线或插件停用、换代后不得继续取结果。原生确认窗口可能仍需关闭，迟到的批准不生效。
-- `workspace.read` → `workspace_current`（默认工作区）、`workspace_list`、`workspace_search {query}`、`workspace_read {workspace,path}`。仅默认及已确认工作区，搜索根和直接子目录；只读项目根或 `docs` 中的 README、TODO、PLAN、PROGRESS、STATUS、ROADMAP、进度、计划（md/txt，32 KiB）。不允许任意绝对路径、隐藏路径、软链接。引用不是访问凭证。
+- `workspace.read` → `workspace_current`（默认工作区）、`workspace_list`、`workspace_search {query}`、`workspace_read {workspace,path}`。仅当前默认工作区，搜索根和直接子目录；只读项目根或 `docs` 中的 README、TODO、PLAN、PROGRESS、STATUS、ROADMAP、进度、计划（md/txt，32 KiB）。不允许任意绝对路径、隐藏路径、软链接。引用不是访问凭证。
 - `session.read` → `session_list`、`session_search {query}` 按标题查找，最多 20 条；`session_history {session}` 单独确认，最近 12 条用户输入与最终回复，每条最多 1600 字符。没有推理内容、工具结果或原始会话文件。
 - 官方文件插件可用时额外提供 `current_time {}`。桌面端每次实际调用均须原生确认，资料可能进入插件对话、历史和所选模型。未授权或旧宿主应降级，不得让模型自己决定批准。
 

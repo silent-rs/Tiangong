@@ -348,6 +348,7 @@ mod tests {
                 .contains("inspect")
         );
         let events = super::super::RegistrySidecarEvents {
+            manager_generation: Default::default(),
             directory: root.path().join("plugins").join(&id),
             version: "1.0.0".into(),
             permissions: vec![

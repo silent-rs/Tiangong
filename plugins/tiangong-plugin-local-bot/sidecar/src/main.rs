@@ -4,7 +4,10 @@ mod chat;
 mod context_tools;
 mod discussion;
 mod models;
+mod narration;
 mod project;
+mod resources;
+mod scene;
 mod speech;
 mod tts;
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +16,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as Lock,
+        Arc, Mutex as Lock, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
@@ -22,6 +25,7 @@ use std::{
 };
 use tiangong_plugin_sidecar::{
     SidecarConfig, SidecarService,
+    host_manager::{HostManager, ManagerAware},
     protocol::{ErrorCode, HANDSHAKE_OPERATION, PROTOCOL_VERSION, Request, Response},
 };
 use tokio::{sync::Mutex, time::timeout};
@@ -34,6 +38,7 @@ struct Player {
     tail: Instant,
     deadline: Option<Instant>,
     recent: String,
+    interrupt: Arc<AtomicBool>,
 }
 impl Player {
     fn new() -> Self {
@@ -45,6 +50,7 @@ impl Player {
             tail: Instant::now(),
             deadline: None,
             recent: String::new(),
+            interrupt: Arc::default(),
         }
     }
     fn next(&mut self) -> Option<f32> {
@@ -58,6 +64,7 @@ impl Player {
         self.pending || !self.pcm.is_empty()
     }
     fn cancel(&mut self) {
+        self.interrupt.store(true, Ordering::Release);
         self.turn += 1;
         self.paused = false;
         self.pending = false;
@@ -66,12 +73,15 @@ impl Player {
     }
     fn begin(&mut self) -> u64 {
         self.cancel();
+        self.interrupt = Arc::default();
         self.pending = true;
         self.deadline = Some(Instant::now() + Duration::from_secs(120));
         self.turn
     }
 }
 struct Control {
+    scene: Arc<Lock<scene::Scene>>,
+    accepted: Lock<Option<(u64, u64, String)>>,
     player: Arc<Lock<Player>>,
     events: tokio::sync::mpsc::Sender<Value>,
     stop: AtomicBool,
@@ -92,10 +102,15 @@ struct Control {
     // Latest hypothesis only; slow UI consumers cannot fill the final event queue.
     partial: Lock<Option<String>>,
     listen_only: AtomicBool,
+    tts_disabled: AtomicBool,
+    dual: AtomicBool,
+    invitation: Lock<Vec<f32>>,
 }
 impl Control {
     fn new(events: tokio::sync::mpsc::Sender<Value>, aec: bool) -> Self {
         Self {
+            scene: Arc::default(),
+            accepted: Lock::default(),
             player: Arc::new(Lock::new(Player::new())),
             events,
             stop: AtomicBool::new(false),
@@ -114,14 +129,20 @@ impl Control {
             activity: AtomicU32::new(0),
             partial: Lock::new(None),
             listen_only: AtomicBool::new(false),
+            tts_disabled: AtomicBool::new(false),
+            dual: AtomicBool::new(false),
+            invitation: Lock::default(),
         }
     }
     fn can_play(&self) -> bool {
-        self.speaker_online.load(Ordering::Acquire)
+        !self.tts_disabled.load(Ordering::Acquire)
+            && self.speaker_online.load(Ordering::Acquire)
             && !self.speaker_muted.load(Ordering::Acquire)
             && !self.listen_only.load(Ordering::Acquire)
     }
     fn invalidate_input(&self) {
+        self.accepted.lock().unwrap().take();
+        self.scene.lock().unwrap().discussion.clear_turn();
         self.input_online.store(false, Ordering::Release);
         self.input_revision.fetch_add(1, Ordering::AcqRel);
         self.reset.store(true, Ordering::Release);
@@ -149,7 +170,7 @@ impl Control {
     fn emit(&self, mut event: Value) {
         if matches!(
             event["kind"].as_str(),
-            Some("transcript" | "input" | "people")
+            Some("transcript" | "input" | "people" | "command" | "barge")
         ) {
             event["capture_revision"] = json!(self.input_revision.load(Ordering::Acquire));
         }
@@ -171,7 +192,8 @@ impl Control {
             return false;
         }
         if p.pcm.len() + pcm.len() > 48000 * 90 {
-            self.fail("播报队列已满");
+            p.cancel();
+            self.notice("播报队列已满，本轮只保留文字");
             return false;
         }
         p.pcm.extend(pcm);
@@ -182,21 +204,16 @@ struct Reply {
     turn: u64,
     text: String,
 }
-fn synth(ctrl: Arc<Control>, voice: tts::Voice, rx: mpsc::Receiver<Reply>) {
+fn synth(ctrl: Arc<Control>, mut voice: tts::Voice, rx: mpsc::Receiver<Reply>) {
     'replies: while ctrl.running() {
         let r = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(v) => v,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break,
         };
-        loop {
+        let cancel = loop {
             let mut p = ctrl.player.lock().unwrap();
             if !ctrl.running() || p.turn != r.turn || !p.pending {
-                continue 'replies;
-            }
-            if r.text.is_empty() {
-                p.pending = false;
-                p.deadline = None;
                 continue 'replies;
             }
             // 合成比外放快时只暂停合成线程，不占用播放器锁或 IPC。
@@ -211,13 +228,19 @@ fn synth(ctrl: Arc<Control>, voice: tts::Voice, rx: mpsc::Receiver<Reply>) {
             if let Some((i, _)) = p.recent.char_indices().rev().nth(180) {
                 p.recent.drain(..i);
             }
-            break;
-        }
-        if let Err(e) = voice.stream(&r.text, |x| ctrl.enqueue(r.turn, x)) {
+            break p.interrupt.clone();
+        };
+        if let Err(e) = voice.feed(r.turn, &r.text, &cancel, |x| ctrl.enqueue(r.turn, x)) {
             let mut p = ctrl.player.lock().unwrap();
             if p.turn == r.turn {
                 p.cancel();
                 ctrl.notice(&format!("语音合成失败：{e}"));
+            }
+        } else if r.text.is_empty() {
+            let mut p = ctrl.player.lock().unwrap();
+            if p.turn == r.turn {
+                p.pending = false;
+                p.deadline = None;
             }
         }
     }
@@ -233,6 +256,7 @@ fn resembles(text: &str, recent: &str) -> bool {
 }
 
 // UI 转写和模型输入分开。重叠段不展示不可靠文本，也不触发回答。
+#[cfg(test)]
 fn route_discussion(
     ctrl: &Control,
     meeting: &mut discussion::Meeting,
@@ -256,27 +280,19 @@ struct Pipeline {
     vad: speech::Listener,
     stream: Option<sherpa_onnx::OnlineStream>,
     asr: speech::Asr,
-    discussion: Option<(discussion::Meeting, discussion::Diarizer)>,
-    invitation: Vec<f32>,
-    last_human: Instant,
+    diarizer: Option<discussion::Diarizer>,
+    commands: bool,
+    interrupted: bool,
     origin: Instant,
     muted: bool,
     counts: (usize, usize, usize),
     was_busy: bool,
+    active_epoch: u64,
 }
 impl Pipeline {
-    fn new(root: &Path, args: &Value, voice: Option<&tts::Voice>) -> Result<Self> {
-        let mut invitation = vec![];
-        let discussion = if args["discussion"] == true {
-            if let Some(voice) = voice {
-                voice.stream("我可以补充一句吗？", |v| {
-                    invitation.extend(v);
-                    true
-                })?;
-            }
-            let mut m = discussion::Meeting::default();
-            m.share = args["share"] == true;
-            Some((m, discussion::Diarizer::new(root)?))
+    fn new(root: &Path, args: &Value) -> Result<Self> {
+        let diarizer = if args["sense"] == true || args["discussion"] == true {
+            Some(discussion::Diarizer::new(root)?)
         } else {
             None
         };
@@ -284,9 +300,10 @@ impl Pipeline {
             vad: speech::Listener::new(root)?,
             stream: None,
             asr: speech::Asr::new(root)?,
-            discussion,
-            invitation,
-            last_human: Instant::now(),
+            diarizer,
+            active_epoch: 0,
+            commands: args["commands"] == true,
+            interrupted: false,
             origin: Instant::now(),
             muted: false,
             counts: (0, 0, 0),
@@ -307,9 +324,10 @@ impl Pipeline {
         }
         ctrl.activity.store(0, Ordering::Release);
         if ctrl.mic_muted.load(Ordering::Acquire) {
+            ctrl.scene.lock().unwrap().speaking = false;
             self.discard_stream(ctrl);
             self.muted = true;
-            self.last_human = at;
+            self.interrupted = false;
             return Ok(());
         }
         let (busy, tail, recent) = {
@@ -320,7 +338,7 @@ impl Pipeline {
             }
             if ctrl.reset.swap(false, Ordering::AcqRel) {
                 p.paused = false;
-                self.last_human = at;
+                self.interrupted = false;
                 self.muted = true;
             }
             (p.busy(), p.tail, p.recent.clone())
@@ -328,6 +346,7 @@ impl Pipeline {
         drop(selection);
         let aec = ctrl.aec.load(Ordering::Acquire);
         if !aec && (busy || at < tail) {
+            ctrl.scene.lock().unwrap().speaking = false;
             self.discard_stream(ctrl);
             self.was_busy |= busy;
             self.muted = true;
@@ -338,7 +357,7 @@ impl Pipeline {
             self.vad.reset();
             self.muted = false;
         }
-        let asking = self.discussion.as_ref().is_some_and(|(m, _)| m.asking);
+        let asking = ctrl.scene.lock().unwrap().discussion.asking;
         let d = self.vad.feed(x, busy && !asking)?;
         let selection = ctrl.input_device.lock().unwrap();
         if revision != ctrl.input_revision.load(Ordering::Acquire) {
@@ -346,8 +365,15 @@ impl Pipeline {
         }
         ctrl.activity
             .store(u32::from(self.vad.active()), Ordering::Release);
-        if d.start || self.vad.active() {
-            self.last_human = at;
+        {
+            let mut state = ctrl.scene.lock().unwrap();
+            state.speaking = self.vad.active();
+            if d.start {
+                self.interrupted = false;
+                self.active_epoch = state.epoch;
+                let now = state.now();
+                state.human(now);
+            }
         }
         if d.start && busy {
             let mut p = ctrl.player.lock().unwrap();
@@ -358,7 +384,15 @@ impl Pipeline {
             ctrl.player.lock().unwrap().paused = false;
         }
         if d.interrupt {
-            ctrl.player.lock().unwrap().cancel();
+            self.interrupted = true;
+            let mut p = ctrl.player.lock().unwrap();
+            let interrupted = p.turn;
+            p.cancel();
+            drop(p);
+            let state = ctrl.scene.lock().unwrap();
+            if !state.public() && !state.sensing && !ctrl.listen_only.load(Ordering::Acquire) {
+                ctrl.emit(json!({"kind":"barge","turn":interrupted,"epoch":state.epoch}));
+            }
             ctrl.notice("已打断播放");
         }
         drop(selection);
@@ -379,37 +413,42 @@ impl Pipeline {
                 ctrl.preview(text);
             }
         }
-        if let Some((m, diarizer)) = &mut self.discussion {
+        {
+            let mut state = ctrl.scene.lock().unwrap();
+            let now = state.now();
+            if let Some(diarizer) = &mut self.diarizer {
+                let counts = diarizer
+                    .people
+                    .counts(at.saturating_duration_since(self.origin).as_millis() as u64);
+                if counts != self.counts {
+                    self.counts = counts;
+                    ctrl.emit(json!({"kind":"people","confirmed":counts.0,"active":counts.1,"candidates":counts.2,"text":format!("已确认 {} 人 · 活跃 {} · 候选 {}",counts.0,counts.1,counts.2)}));
+                }
+            }
             if self.was_busy && !busy && !asking {
-                m.follow_until = now + 15000;
+                state.discussion.follow_until = now + 15000;
             }
             self.was_busy = busy;
-            if asking && !busy && at >= tail && m.deadline.is_none() {
-                m.deadline = Some(now + 4000);
-                ctrl.notice("请在 4 秒内说「可以」或「不用」");
-            }
-            if d.start {
-                m.start()
-            }
-            let counts = diarizer.people.counts(now);
-            if counts != self.counts {
-                self.counts = counts;
-                ctrl.emit(json!({"kind":"people", "confirmed":counts.0,"active":counts.1,"candidates":counts.2,"text":format!(
-                    "讨论中 · 已确认 {} 人 · 活跃 {} · 候选 {}",
-                    counts.0, counts.1, counts.2
-                )}));
-            }
-            if !busy && !self.vad.active() && d.audio.is_none() {
-                if at.saturating_duration_since(self.last_human) >= Duration::from_secs(300) {
-                    ctrl.emit(json!({"kind":"idle","text":"讨论空闲 5 分钟，麦克风已关闭"}));
-                    ctrl.stop.store(true, Ordering::Release);
-                    return Ok(());
+            if state.can_offer() {
+                let state_epoch = state.epoch;
+                let m = &mut state.discussion;
+                if asking && !busy && at >= tail && m.deadline.is_none() {
+                    m.deadline = Some(now + 4000);
+                    ctrl.emit(json!({"kind":"notice","epoch":state_epoch,"text":"请在 4 秒内说「可以」或「不用」"}));
                 }
-                if ctrl.can_play() && m.tick(now) {
+                if !busy
+                    && !self.vad.active()
+                    && d.audio.is_none()
+                    && ctrl.can_play()
+                    && ctrl.aec.load(Ordering::Acquire)
+                    && !ctrl.invitation.lock().unwrap().is_empty()
+                    && m.tick(now)
+                {
                     let mut p = ctrl.player.lock().unwrap();
                     p.recent = "我可以补充一句吗？".into();
-                    p.pcm.extend(&self.invitation);
-                    ctrl.notice("天工：我可以补充一句吗？");
+                    p.pcm
+                        .extend(ctrl.invitation.lock().unwrap().iter().copied());
+                    ctrl.emit(json!({"kind":"notice","epoch":state_epoch,"text":"天工：我可以补充一句吗？"}));
                 }
             }
         }
@@ -423,47 +462,117 @@ impl Pipeline {
         if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire) {
             return Ok(());
         }
-        let text = if let Some((m, diarizer)) = &mut self.discussion {
-            let end = now.saturating_sub(d.gap as u64);
-            match diarizer.decode(&self.asr, &full_text, &audio, end, echo)? {
-                Some(rows) => {
-                    let _selection = ctrl.input_device.lock().unwrap();
-                    if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire)
-                    {
-                        return Ok(());
-                    }
-                    route_discussion(ctrl, m, rows, end)
+        let end = now.saturating_sub(d.gap as u64);
+        let (rows, distinct) = if let Some(diarizer) = &mut self.diarizer {
+            let rows = match diarizer.decode(&self.asr, &full_text, &audio, end, echo) {
+                Ok(rows) => rows,
+                Err(_) => {
+                    // A failed speaker classification must not turn a bystander into a private request.
+                    let mut state = ctrl.scene.lock().unwrap();
+                    let now = state.now();
+                    state.uncertain(now);
+                    ctrl.player.lock().unwrap().cancel();
+                    ctrl.notice("分声失败，本段只作本地转写，不发送模型");
+                    ctrl.emit(json!({"kind":"transcript","rows":[["S?",full_text]],"addressed":false,"epoch":state.epoch}));
+                    return Ok(());
                 }
-                None => {
-                    m.route(vec![], end);
-                    ctrl.aec.store(false, Ordering::Release);
-                    ctrl.notice("疑似回声，已退回半双工");
-                    None
-                }
-            }
+            };
+            let (_, active, candidates) = diarizer.people.counts(now);
+            (rows, active + candidates)
         } else {
-            let text = full_text;
-            if echo(&text) {
-                ctrl.aec.store(false, Ordering::Release);
-                ctrl.notice("疑似回声，已退回半双工");
-                None
-            } else {
-                Some(text)
-            }
+            (
+                (!echo(&full_text)).then(|| vec![("me".into(), full_text)]),
+                1,
+            )
         };
-        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
-            let _selection = ctrl.input_device.lock().unwrap();
-            if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire) {
-                return Ok(());
+        let Some(rows) = rows else {
+            ctrl.aec.store(false, Ordering::Release);
+            ctrl.notice("疑似回声，已退回半双工");
+            return Ok(());
+        };
+        let _selection = ctrl.input_device.lock().unwrap();
+        if ctrl.mic_muted.load(Ordering::Acquire)
+            || ctrl.reset.load(Ordering::Acquire)
+            || revision != ctrl.input_revision.load(Ordering::Acquire)
+            || !ctrl.running()
+        {
+            return Ok(());
+        }
+        self.route(ctrl, rows, distinct)
+    }
+    fn route(
+        &mut self,
+        ctrl: &Control,
+        mut rows: Vec<(String, String)>,
+        distinct: usize,
+    ) -> Result<()> {
+        let mut state = ctrl.scene.lock().unwrap();
+        let now = state.now();
+        let epoch = state.epoch;
+        state.speaking = false;
+        if self.active_epoch != 0 && self.active_epoch != epoch {
+            return Ok(());
+        }
+        for (id, text) in &mut rows {
+            if id == "重叠" {
+                text.clear()
             }
-            if self.discussion.is_none() {
-                ctrl.emit(
-                    json!({"kind":"transcript","rows":[["me",text]],"addressed":true,"at":now}),
-                );
+        }
+        let Some((speaker, raw)) = rows.last().cloned() else {
+            return Ok(());
+        };
+        let overlap = rows.iter().any(|(id, _)| id == "重叠");
+        if self.diarizer.is_some() {
+            state.observe(&rows, distinct, now);
+        }
+        let listen = ctrl.listen_only.load(Ordering::Acquire);
+        if overlap {
+            state.discussion.clear_turn();
+        }
+        let protected = state.public();
+        let mut candidate = None;
+        let mut command = None;
+        if !listen && !overlap && !raw.trim().is_empty() {
+            if self.commands
+                && !protected
+                && let Some(name) = narration::command(&raw)
+            {
+                command = Some(name);
+            } else {
+                let action = state.hear(&raw, false, now);
+                if !matches!(action, scene::Action::Local(_)) {
+                    state.record(&rows, now);
+                }
+                match action {
+                    scene::Action::Local(msg) => {
+                        ctrl.emit(json!({"kind":"notice","text":msg,"epoch":state.epoch}))
+                    }
+                    action if state.group() && state.can_send() && !state.recording_only() => {
+                        let same = state.epoch == epoch;
+                        if same && !state.can_offer() {
+                            state.discussion.start();
+                        }
+                        if same || matches!(action, scene::Action::Reply(_)) {
+                            candidate = state.discussion.route(rows.clone(), now);
+                        }
+                    }
+                    scene::Action::Reply(text) => candidate = Some(text),
+                    _ => {}
+                }
             }
-            if ctrl.listen_only.load(Ordering::Acquire) {
-                return Ok(());
-            }
+        }
+        if epoch != state.epoch || command.is_some() {
+            ctrl.accepted.lock().unwrap().take();
+            ctrl.player.lock().unwrap().cancel();
+        }
+        if !state.group() && speaker != "重叠" && rows.len() == 1 {
+            rows[0].0 = "me".into();
+        }
+        ctrl.emit(json!({"kind":"transcript","rows":rows,"addressed":candidate.is_some(),"at":now,"epoch":state.epoch}));
+        if let Some(action) = command {
+            ctrl.emit(json!({"kind":"command","action":action,"epoch":state.epoch}));
+        }
+        if let Some(text) = candidate {
             let mut player = ctrl.player.lock().unwrap();
             let turn = player.begin();
             if !ctrl.can_play() {
@@ -471,8 +580,10 @@ impl Pipeline {
                 player.deadline = None;
             }
             drop(player);
-            ctrl.emit(json!({"kind":"input","text":text,"turn":turn}));
+            *ctrl.accepted.lock().unwrap() = Some((turn, state.epoch, text.clone()));
+            ctrl.emit(json!({"kind":"input","text":text,"turn":turn,"epoch":state.epoch,"interrupted":self.interrupted,"isolated":state.public()}));
         }
+        self.interrupted = false;
         Ok(())
     }
 }
@@ -491,10 +602,17 @@ impl Drop for Worker {
     }
 }
 impl Worker {
-    fn launch(root: PathBuf, owner: String, args: Value) -> Result<Self> {
+    fn launch(
+        root: PathBuf,
+        owner: String,
+        args: Value,
+        scene: Arc<Lock<scene::Scene>>,
+    ) -> Result<Self> {
         let (tx, events) = tokio::sync::mpsc::channel(64);
         let (replies, rx) = mpsc::sync_channel(128);
-        let ctrl = Arc::new(Control::new(tx, args["aec"] == true));
+        let mut ctrl = Control::new(tx, args["aec"] == true);
+        ctrl.scene = scene;
+        let ctrl = Arc::new(ctrl);
         ctrl.listen_only
             .store(args["listen_only"] == true, Ordering::Release);
         ctrl.speaker_muted
@@ -519,25 +637,60 @@ impl Worker {
     async fn stop(mut self) {
         self.ctrl.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
-            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+            self.ctrl.player.lock().unwrap().cancel();
+            let _ = timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || t.join()),
+            )
+            .await;
         }
     }
 }
 fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply>) -> Result<()> {
     // 仅转写时不需要合成器，也不应访问外部语音服务。
-    let voice = (!c.listen_only.load(Ordering::Acquire))
-        .then(|| tts::Voice::new(root, args["tts"] == "tensa"))
-        .transpose()?;
-    let mut pipeline = Pipeline::new(root, args, voice.as_ref())?;
+    let mut pipeline = Pipeline::new(root, args)?;
+    let mode = args["tts"].as_str().unwrap_or("off");
+    let requested = !c.listen_only.load(Ordering::Acquire) && mode != "off";
+    c.dual.store(mode == "cosy", Ordering::Release);
+    let has_voice = requested && (mode == "external" || resources::ready(root, mode));
+    c.tts_disabled.store(!has_voice, Ordering::Release);
+    if requested && !has_voice {
+        c.notice("所选播报资源未就绪，保留转写和文字回复。请在语音设置中下载");
+    }
     if !c.running() {
         return Ok(());
     }
     let (tx, rx) = mpsc::sync_channel(64);
     thread::scope(|scope| {
-        let has_voice = voice.is_some();
-        if let Some(voice) = voice {
+        if has_voice {
             let ctrl = c.clone();
-            scope.spawn(move || synth(ctrl, voice, replies));
+            scope.spawn(move || {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                        let mut voice = tts::Voice::load(root, mode)?;
+                        if (args["discussion"] == true || args["sense"] == true)
+                            && args["share_named"] == true
+                            && ctrl.running()
+                        {
+                            let mut samples = Vec::new();
+                            for text in ["我可以补充一句吗？", ""] {
+                                voice.feed(0, text, &ctrl.stop, |s| {
+                                    samples.extend_from_slice(s);
+                                    ctrl.running()
+                                })?;
+                            }
+                            *ctrl.invitation.lock().unwrap() = samples;
+                        }
+                        synth(ctrl.clone(), voice, replies);
+                        Ok(())
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("推理线程异常")));
+                if let Err(e) = result {
+                    ctrl.tts_disabled.store(true, Ordering::Release);
+                    ctrl.player.lock().unwrap().cancel();
+                    ctrl.notice(&format!("播报不可用：{e}。保留转写和文字回复"));
+                }
+            });
         }
         let ctrl = c.clone();
         scope.spawn(move || audio::run(ctrl, tx, has_voice));
@@ -561,17 +714,81 @@ fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply
     });
     Ok(())
 }
+// Dropping an in-flight stdio request must also stop the audition. The blocking
+// worker holds the sole strong reference until it has released the output device.
+struct PreviewGuard(Arc<AtomicBool>);
+impl Drop for PreviewGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 #[derive(Default)]
-struct Bot(Mutex<Option<Worker>>, Mutex<chat::Chat>);
+struct Bot {
+    scene: Arc<Lock<scene::Scene>>,
+    rules_loaded: OnceLock<()>,
+    resources: Lock<resources::Manager>,
+    preview: Lock<std::sync::Weak<AtomicBool>>,
+    voice: Mutex<Option<Worker>>,
+    chat: Mutex<chat::Chat>,
+    manager: OnceLock<HostManager>,
+}
+impl ManagerAware for Bot {
+    fn inject_manager(&self, manager: HostManager) {
+        // stdio 读线程只交付句柄，不等待对话锁或执行宿主调用。
+        let _ = self.manager.set(manager);
+    }
+}
 impl Bot {
+    fn load_rules(&self) -> Result<()> {
+        let mut state = self.scene.lock().unwrap();
+        if self.rules_loaded.get().is_none() {
+            state.rules(&models::root()?, "load", &Value::Null)?;
+            let _ = self.rules_loaded.set(());
+        }
+        Ok(())
+    }
+    async fn scene_operation(&self, args: &Value) -> Result<Value> {
+        self.load_rules()?;
+        let w = self.voice.lock().await;
+        let mut state = self.scene.lock().unwrap();
+        let before = state.epoch;
+        let now = state.now();
+        let op = args["action"].as_str().unwrap_or("view");
+        let mut saved = None;
+        if op != "view" {
+            ensure!(args["epoch"] == before, "状态已切换，请重试");
+            if let Some(w) = w.as_ref() {
+                ensure!(args["owner"] == w.owner, "语音实例已变更");
+            }
+            match op {
+                "notes_start" | "notes_save" | "notes_stop" => {
+                    saved =
+                        state.note_action(&models::root()?, op, args["confirmed"] == true, now)?;
+                }
+                "propose" | "save" | "forget" | "toggle" | "apply" | "dismiss" => {
+                    state.rules(&models::root()?, op, args)?
+                }
+                _ => state.control(op, now)?,
+            }
+        }
+        if state.epoch != before
+            && let Some(w) = w.as_ref()
+        {
+            w.ctrl.player.lock().unwrap().cancel();
+        }
+        let mut v = state.view();
+        v["saved"] = json!(saved);
+        Ok(v)
+    }
     async fn reap_expired(&self) {
-        let mut slot = self.0.lock().await;
+        let mut slot = self.voice.lock().await;
         if slot
             .as_ref()
             .is_some_and(|w| w.last.elapsed() > Duration::from_secs(5))
             && let Some(w) = slot.take()
         {
             w.stop().await;
+            self.scene.lock().unwrap().end();
         }
     }
 
@@ -588,22 +805,219 @@ impl Bot {
                 "status": "ready"
             }));
         }
+        if op == "scene" {
+            return self.scene_operation(&args).await;
+        }
         if op.starts_with("chat_") {
-            return self.1.lock().await.handle(op, &args).await;
+            let mut chat = self.chat.lock().await;
+            chat.scene = self.scene.clone();
+            chat.reset_expired(self.scene.lock().unwrap().epoch);
+            if op == "chat_open" {
+                self.load_rules()?;
+            }
+            let mut args = args;
+            if op == "chat_send" {
+                let w = self.voice.lock().await;
+                let mut state = self.scene.lock().unwrap();
+                let now = state.now();
+                let before = state.epoch;
+                let spoken = args["spoken"] == true;
+                if !spoken && let Some(epoch) = args["epoch"].as_u64() {
+                    ensure!(epoch == state.epoch, "状态已改变，请检查后再发");
+                }
+                if spoken {
+                    let w = w.as_ref().context("通话已结束")?;
+                    ensure!(
+                        args["voice_owner"] == w.owner
+                            && args["epoch"] == state.epoch
+                            && !state.transcribe
+                            && (!state.public() || state.can_send()),
+                        "语音状态已改变"
+                    );
+                    ensure!(
+                        args["audio_turn"] == w.ctrl.player.lock().unwrap().turn,
+                        "语音轮次已过期"
+                    );
+                    let mut accepted = w.ctrl.accepted.lock().unwrap();
+                    ensure!(
+                        !w.ctrl.mic_muted.load(Ordering::Acquire)
+                            && accepted.as_ref().is_some_and(
+                                |(turn, epoch, text)| args["audio_turn"] == *turn
+                                    && *epoch == state.epoch
+                                    && args["text"].as_str() == Some(text)
+                            ),
+                        "语音定稿无效或已经处理"
+                    );
+                    accepted.take();
+                } else if args["share_review"] == true {
+                    ensure!(args["epoch"] == state.epoch, "评审已过期");
+                    args["text"] = json!(state.take_review()?);
+                    args["isolated"] = json!(true);
+                } else if let Some(text) = args["text"].as_str() {
+                    ensure!(
+                        !state.public() || !text.contains("【资料："),
+                        "请先恢复私人对话"
+                    );
+                    ensure!(text.len() <= 65536, "消息过长");
+                    let action = if text.contains("【资料：") {
+                        scene::Action::Reply(text.to_owned())
+                    } else {
+                        state.hear(text, true, now)
+                    };
+                    if state.epoch != before
+                        && let Some(w) = w.as_ref()
+                    {
+                        w.ctrl.player.lock().unwrap().cancel();
+                    }
+                    if !matches!(action, scene::Action::Reply(_)) {
+                        let local = match action {
+                            scene::Action::Local(t) => t,
+                            _ => "已在本机暂存，未发送模型。".into(),
+                        };
+                        return Ok(
+                            json!({"local":local,"scene":state.view(),"native_speech":true}),
+                        );
+                    }
+                }
+                if state.public() || args["isolated"] == true {
+                    ensure!(
+                        !args["text"].as_str().unwrap_or("").contains("【资料："),
+                        "请恢复私人对话后再发送附件"
+                    );
+                    args["isolated"] = json!(true);
+                }
+                args["epoch"] = json!(state.epoch);
+            }
+            if op == "chat_cancel" && args["barge"] == true {
+                chat.advance_speech();
+                let slot = self.voice.lock().await;
+                let state = self.scene.lock().unwrap();
+                if !slot.as_ref().is_some_and(|w| w.owner == args["owner"])
+                    || args["epoch"] != state.epoch
+                    || !chat.interruptible()
+                {
+                    return Ok(json!({"protected":true}));
+                }
+            }
+            if op == "chat_compact" {
+                ensure!(
+                    !self.scene.lock().unwrap().public(),
+                    "当前场景不访问私人历史"
+                );
+            }
+            let mut result = chat.handle(op, &args, self.manager.get()).await?;
+            if op == "chat_send" && args["native_speech"] == true {
+                let w = self.voice.lock().await;
+                let state = self.scene.lock().unwrap();
+                if args["epoch"] == state.epoch
+                    && !state.recording_only()
+                    && args["share_review"] != true
+                {
+                    chat.narrator = w
+                        .as_ref()
+                        .and_then(|w| narration::Narrator::attach(w, &args));
+                }
+                result["native_speech"] = json!(true);
+            }
+            result["scene"] = self.scene.lock().unwrap().view();
+            return Ok(result);
+        }
+        if op == "voice_preview_stop" {
+            if let Some(flag) = self.preview.lock().unwrap().upgrade() {
+                flag.store(true, Ordering::Release);
+            }
+            return Ok(json!({}));
+        }
+        if op == "voice_preview" {
+            let root = models::root()?;
+            let cfg;
+            let stop = Arc::new(AtomicBool::new(false));
+            {
+                let slot = self.voice.lock().await;
+                cfg = resources::load(&root)?;
+                let mut preview = self.preview.lock().unwrap();
+                ensure!(
+                    slot.is_none()
+                        && preview.upgrade().is_none()
+                        && !self.resources.lock().unwrap().busy(),
+                    "通话、下载或试听进行中"
+                );
+                ensure!(
+                    cfg["transcribe_only"] != true && cfg["tts"] != "off",
+                    "播报未开启"
+                );
+                *preview = Arc::downgrade(&stop);
+            }
+            let _guard = PreviewGuard(stop.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                audio::preview(&root, cfg["tts"].as_str().unwrap_or("off"), stop)
+            })
+            .await;
+            result??;
+            return Ok(json!({}));
+        }
+        if op.starts_with("voice_") {
+            let slot = self.voice.lock().await;
+            return self.resources.lock().unwrap().handle(
+                &models::root()?,
+                op,
+                &args,
+                slot.is_some() || self.preview.lock().unwrap().upgrade().is_some(),
+            );
         }
         let owner = args["owner"]
             .as_str()
             .filter(|x| !x.is_empty() && x.len() <= 80)
             .context("缺少语音实例标识")?;
-        let mut slot = self.0.lock().await;
+        let mut slot = self.voice.lock().await;
         if op == "start" {
             ensure!(slot.is_none(), "已有语音实例，请先停止");
+            let root = models::root()?;
+            ensure!(
+                self.preview.lock().unwrap().upgrade().is_none(),
+                "请先结束试听"
+            );
+            self.load_rules()?;
+            let cfg = resources::load(&root)?;
+            let resources = self.resources.lock().unwrap();
+            if resources.installing("asr")
+                || (args["discussion"] == true && resources.installing("discussion"))
+            {
+                return Ok(json!({"missing":true}));
+            }
+            let mut start = args.clone();
+            start["tts"] = if resources.installing(cfg["tts"].as_str().unwrap_or_default())
+                || (cfg["tts"] == "cosy" && resources.installing("piper"))
+            {
+                json!("off")
+            } else {
+                cfg["tts"].clone()
+            };
+            start["commands"] = cfg["commands"].clone();
+            start["listen_only"] =
+                json!(cfg["transcribe_only"] == true || args["listen_only"] == true);
+            start["aec"] = cfg["aec"].clone();
+            if !resources::ready(&root, "asr")
+                || ((args["discussion"] == true || args["sense"] == true)
+                    && (!resources::ready(&root, "discussion")
+                        || resources.installing("discussion")))
+            {
+                return Ok(json!({"missing":true}));
+            }
+            start["sense"] = json!(
+                (args["sense"] == true || args["discussion"] == true)
+                    && resources::ready(&root, "discussion")
+                    && !resources.installing("discussion")
+            );
+            let mut state = self.scene.lock().unwrap();
             *slot = Some(Worker::launch(
-                models::root()?,
+                root,
                 owner.to_owned(),
-                args.clone(),
+                start.clone(),
+                self.scene.clone(),
             )?);
-            return Ok(json!({}));
+            state.begin(&start);
+            return Ok(json!({"listen_only":start["listen_only"],"scene":state.view()}));
         }
         let w = slot.as_mut().context("语音未启动")?;
         ensure!(w.owner == owner, "语音实例已变更");
@@ -611,6 +1025,9 @@ impl Bot {
             "stop" => {
                 if let Some(worker) = slot.take() {
                     worker.stop().await;
+                    let mut state = self.scene.lock().unwrap();
+                    state.end();
+                    return Ok(json!({"scene":state.view()}));
                 }
             }
             "input_devices" => {
@@ -637,6 +1054,12 @@ impl Bot {
                     _ => json!({}),
                 };
                 let c = &w.ctrl;
+                let state = c.scene.lock().unwrap();
+                if event["epoch"].as_u64().is_some_and(|e| e != state.epoch) {
+                    event = json!({});
+                }
+                event["scene"] = state.view();
+                drop(state);
                 let revision = c.input_revision.load(Ordering::Acquire);
                 if event["capture_revision"]
                     .as_u64()
@@ -649,7 +1072,7 @@ impl Bot {
                             player.cancel();
                         }
                     }
-                    event = json!({});
+                    event = json!({"scene":c.scene.lock().unwrap().view()});
                 }
                 if let Some(text) = c.partial.lock().unwrap().take() {
                     event["partial"] = Value::String(text);
@@ -657,7 +1080,7 @@ impl Bot {
                 // 电平只随心跳读取，绝不挤占转写与控制事件队列。
                 event["audio"] = json!({
                     "mic_online": c.input_online.load(Ordering::Acquire),
-                    "speaker_online": c.speaker_online.load(Ordering::Acquire),
+                    "speaker_online": c.speaker_online.load(Ordering::Acquire),"tts_disabled":c.tts_disabled.load(Ordering::Acquire),
                     "mic_revision": revision,
                     "input": c.input_level.swap(0, Ordering::Relaxed),
                     "output": c.output_level.swap(0, Ordering::Relaxed),
@@ -672,6 +1095,8 @@ impl Bot {
                     c.retry_output.store(true, Ordering::Release);
                 }
                 if let Some(mute) = args["mic_muted"].as_bool() {
+                    c.accepted.lock().unwrap().take();
+                    c.scene.lock().unwrap().discussion.clear_turn();
                     c.mic_muted.store(mute, Ordering::Release);
                     c.reset.store(true, Ordering::Release);
                     c.preview(String::new());
@@ -722,6 +1147,10 @@ impl Bot {
 }
 #[async_trait::async_trait]
 impl SidecarService for Bot {
+    fn manager_receiver(&self) -> Option<&dyn ManagerAware> {
+        Some(self)
+    }
+
     async fn dispatch(&self, r: Request) -> Response {
         if r.protocol_version != PROTOCOL_VERSION {
             return Response::error(r.request_id, ErrorCode::ProtocolMismatch, "协议不符", false);
@@ -748,12 +1177,69 @@ async fn main() -> Result<()> {
         let bot = Arc::new(Bot::default());
         let weak = Arc::downgrade(&bot);
         tokio::spawn(async move {
+            let mut last = Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_millis(90)).await;
                 let Some(bot) = weak.upgrade() else { break };
+                if let Ok(mut chat) = bot.chat.try_lock()
+                    && chat.narrator.is_some()
+                {
+                    chat.advance_speech();
+                }
+                if last.elapsed() < Duration::from_secs(1) {
+                    continue;
+                }
+                last = Instant::now();
                 bot.reap_expired().await;
-                let voice_active = bot.0.lock().await.is_some();
-                if let Ok(mut chat) = bot.1.try_lock() {
+                let voice_active = {
+                    let slot = bot.voice.lock().await;
+                    let mut state = bot.scene.lock().unwrap();
+                    let before = state.epoch;
+                    let now = state.now();
+                    state.tick(now);
+                    // 仅在真人让出发言权且回声消除正常时播报本地固定提示。
+                    if let Some(w) = slot.as_ref()
+                        && !w.ctrl.input_online.load(Ordering::Acquire)
+                    {
+                        state.speaking = false;
+                    }
+                    if let Some(w) = slot.as_ref()
+                        && w.ctrl.aec.load(Ordering::Acquire)
+                        && w.ctrl.can_play()
+                        && w.ctrl.input_online.load(Ordering::Acquire)
+                        && !w.ctrl.mic_muted.load(Ordering::Acquire)
+                    {
+                        let mut p = w.ctrl.player.lock().unwrap();
+                        if !p.busy()
+                            && Instant::now() >= p.tail
+                            && let Some(text) = state.take_cue(now)
+                        {
+                            let turn = p.begin();
+                            if w.replies
+                                .try_send(Reply {
+                                    turn,
+                                    text: text.into(),
+                                })
+                                .is_err()
+                                || w.replies
+                                    .try_send(Reply {
+                                        turn,
+                                        text: String::new(),
+                                    })
+                                    .is_err()
+                            {
+                                p.cancel();
+                            }
+                        }
+                    }
+                    if state.epoch != before
+                        && let Some(w) = slot.as_ref()
+                    {
+                        w.ctrl.player.lock().unwrap().cancel();
+                    }
+                    slot.is_some()
+                };
+                if let Ok(mut chat) = bot.chat.try_lock() {
                     chat.tick(voice_active).await;
                 }
             }

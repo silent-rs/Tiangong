@@ -17,13 +17,14 @@ tiangong-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
-tiangong-plugin-sidecar = { workspace = true, features = ["host-model", "host-tools"] }
+tiangong-plugin-sidecar = { workspace = true, features = ["host-model", "host-tools", "host-manager"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 cpal = { workspace = true }
 hound = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
 sha2 = { workspace = true }
+fs2 = { workspace = true }
 tar = { workspace = true }
 bzip2 = "0.6"
 aec3 = "0.5"
@@ -33,6 +34,11 @@ sherpa-onnx = "=1.13.8"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "api-24", "download-binaries", "tls-rustls"] }
 
 tempfile = { workspace = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+tensa-voxcpm = { git = "https://github.com/tyrchen/tensa", rev = "e093a710a6acc54e84cfc194d2af8df9f26624e3" }
+tensa-cosyvoice3 = { git = "https://github.com/tyrchen/tensa", rev = "e093a710a6acc54e84cfc194d2af8df9f26624e3" }
+tensa-metal = { git = "https://github.com/tyrchen/tensa", rev = "e093a710a6acc54e84cfc194d2af8df9f26624e3" }
 
 [dev-dependencies]
 wiremock = { workspace = true }

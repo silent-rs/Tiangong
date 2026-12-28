@@ -137,3 +137,34 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
 #device-hint{border-bottom:1px solid var(--line);padding-bottom:8px}
 #unread{position:absolute;right:16px;bottom:12px;z-index:2;background:var(--panel);border-color:#0284c7;color:inherit;font-size:12px;box-shadow:0 2px 10px #0002}
 #details #idle-auto{width:auto;min-width:0;flex:none;accent-color:#0284c7}
+
+#voice-prefs{border-top:1px solid var(--line);margin-top:12px;padding-top:2px}
+#voice-prefs select{display:block;width:100%;margin-top:5px;font-size:13px}
+#voice-prefs label[for=engine]{display:block;margin-top:12px;font-size:12px}
+#voice-prefs small,#voice-prefs progress{display:block;color:var(--dim);font-size:11px}
+#voice-prefs progress{height:5px;margin-top:4px;width:125px;accent-color:#0d9488}
+#voice-prefs p{color:var(--dim);font-size:12px;line-height:1.5}
+#voice-prefs h3{margin:16px 0 6px}
+#pack-list .row{border-top:1px solid var(--line);padding-top:8px;gap:4px}
+#pack-list button{padding:4px 8px}
+#voice-prefs input,#aec{width:auto;accent-color:#0d9488}
+
+#scene-reason{font-size:13px;line-height:1.6}
+#scene-privacy,#scene-rules p{font-size:12px;color:var(--dim);line-height:1.55}
+#scene-agenda:not(:empty){background:var(--tint);padding:8px 10px;border-radius:9px;font-size:12px}
+#scene-clock{font-variant-numeric:tabular-nums;color:#0d9488}
+.scene-actions,#scene-rules{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.scene-actions .choice{margin:0;width:auto;flex:1 1 120px;text-align:center}
+#scene-rules{border-top:1px solid var(--line);padding-top:12px}
+#scene-rules h3,#scene-rules p,#scene-rules .habit{width:100%;margin:0}
+#scene-rules input,#scene-rules select{width:100%;min-width:0;font-size:13px}
+#scene-rules .habit p{margin:6px 0}
+#scene-rules .habit button{margin-right:4px}
+#mode span{max-width:32cqw;overflow:hidden;text-overflow:ellipsis}
+
+/* Public turns stay on the same timeline without displaying the private thread. */
+#history[data-isolated] > .entry:not([data-transient]){display:none}
+#details .scene-actions button,#scene-rules button{font-size:12px}
+
+#scene-notes{border-top:1px solid var(--line);padding-top:8px;margin-top:10px;width:100%;font-size:12px}
+#scene-notes button{margin:4px 4px 0 0}

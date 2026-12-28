@@ -10,11 +10,42 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native;
 pub enum Voice {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Native(Box<native::Engine>),
     Piper(so::OfflineTts),
     Tensa(Client, String),
 }
 impl Voice {
+    pub fn load(root: &Path, mode: &str) -> Result<Self> {
+        match mode {
+            "piper" => Self::new(root, false),
+            "external" => Self::new(root, true),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            "voxcpm4" | "voxcpm" | "cosy" => {
+                Ok(Self::Native(Box::new(native::Engine::load(root, mode)?)))
+            }
+            _ => anyhow::bail!("该播报引擎不可用"),
+        }
+    }
+    pub fn feed(
+        &mut self,
+        _turn: u64,
+        text: &str,
+        _stop: &std::sync::atomic::AtomicBool,
+        push: impl FnMut(&[f32]) -> bool,
+    ) -> Result<()> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Self::Native(engine) = self {
+            return engine.feed(_turn, text, _stop, push);
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.stream(text, push)
+    }
     pub fn new(root: &Path, tensa: bool) -> Result<Self> {
         if tensa {
             let client = Client::builder()
@@ -62,6 +93,8 @@ impl Voice {
     pub fn stream(&self, text: &str, mut push: impl FnMut(&[f32]) -> bool) -> Result<()> {
         ensure!(!text.contains('\0'), "语音文本包含非法字符");
         match self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Native(_) => anyhow::bail!("原生引擎需使用流式接口"),
             Self::Piper(tts) => {
                 let audio = tts
                     .generate_with_config(

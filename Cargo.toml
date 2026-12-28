@@ -224,3 +224,7 @@ opt-level = 3
 # 未优化构建慢两个数量级；该 crate 只做批处理，开优化不影响调试。
 [profile.dev.package.tiangong-memory-consolidator]
 opt-level = 3
+
+# Local Bot embeds native speech engines; keep its release artifact below the plugin archive limit.
+[profile.release.package.tiangong-plugin-local-bot-sidecar]
+strip = "symbols"

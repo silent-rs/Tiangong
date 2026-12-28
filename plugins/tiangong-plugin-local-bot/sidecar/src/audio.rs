@@ -569,6 +569,47 @@ fn capture_session(
     Ok(())
 }
 
+/// A fixed preview never opens a capture device or reads conversation history.
+pub fn preview(root: &std::path::Path, mode: &str, stop: Arc<AtomicBool>) -> Result<()> {
+    let mut voice = crate::tts::Voice::load(root, mode)?;
+    let mut pcm = VecDeque::new();
+    for text in ["你好，我是天工。今天想先聊哪一件事？", ""] {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        voice.feed(1, text, &stop, |samples| {
+            if pcm.len() + samples.len() > MIX_RATE as usize * 20 {
+                return false;
+            }
+            pcm.extend(samples);
+            !stop.load(Ordering::Acquire)
+        })?;
+    }
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    anyhow::ensure!(!pcm.is_empty(), "未生成试听音频");
+    let (events, _rx) = tokio::sync::mpsc::channel(1);
+    let ctrl = Arc::new(Control::new(events, false));
+    ctrl.player.lock().unwrap().pcm = pcm;
+    let (far, _) = mpsc::sync_channel(1);
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("没有扬声器")?;
+    let output = stream(device, false, Framer::new(&ctrl, far))?;
+    output.play()?;
+    let start = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let p = ctrl.player.lock().unwrap();
+        if p.pcm.is_empty() && Instant::now() >= p.tail {
+            break;
+        }
+        drop(p);
+        anyhow::ensure!(start.elapsed() < Duration::from_secs(22), "试听超时");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

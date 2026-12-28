@@ -45,7 +45,7 @@ async fn protocol_and_lease() {
             thread::sleep(Duration::from_millis(5))
         }
     });
-    *bot.0.lock().await = Some(Worker {
+    *bot.voice.lock().await = Some(Worker {
         owner: "demo".into(),
         ctrl: ctrl.clone(),
         events,
@@ -129,17 +129,17 @@ async fn protocol_and_lease() {
     assert_eq!(event["audio"]["input"], 42);
     assert_eq!(event["audio"]["output"], 55);
     assert_eq!(ctrl.output_level.load(Ordering::Relaxed), 0);
-    bot.0.lock().await.as_mut().unwrap().last = Instant::now() - Duration::from_secs(6);
+    bot.voice.lock().await.as_mut().unwrap().last = Instant::now() - Duration::from_secs(6);
     bot.reap_expired().await;
     assert!(!ctrl.running());
-    assert!(bot.0.lock().await.is_none());
+    assert!(bot.voice.lock().await.is_none());
 }
 #[test]
 #[ignore = "requires local models and fixtures"]
 fn native_roundtrip() -> Result<()> {
     let root = root();
     let voice = tts::Voice::new(&root, false)?;
-    let mut pipeline = Pipeline::new(&root, &json!({}), Some(&voice))?;
+    let mut pipeline = Pipeline::new(&root, &json!({}))?;
     let (ctrl, mut rx) = control();
     let mut audio = wav("dialog_single");
     audio.extend([0.; 16000]);
@@ -268,6 +268,34 @@ fn native_tensa() -> Result<()> {
 }
 
 #[test]
+fn follow_up_needs_a_confirmed_speaker_and_current_consent() {
+    let row = |id: &str, text: &str| vec![(id.to_owned(), text.to_owned())];
+    for (first, second, expected) in [
+        ("me", "me", false),
+        ("S?", "S?", false),
+        ("S1", "S2", false),
+        ("S1", "S1", true),
+    ] {
+        let mut m = discussion::Meeting::default();
+        assert!(m.route(row(first, "天工你好"), 10).is_some());
+        m.follow_until = 15010;
+        assert_eq!(m.route(row(second, "为什么"), 100).is_some(), expected);
+    }
+    for reset in [true, false] {
+        let mut m = discussion::Meeting::default();
+        m.route(row("S1", "谁去呢"), 100);
+        assert!(m.tick(1600));
+        m.deadline = Some(5600);
+        if reset {
+            m.clear_turn();
+        }
+        assert!(
+            m.route(row("S2", "可以"), if reset { 2000 } else { 5600 })
+                .is_none()
+        );
+    }
+}
+#[test]
 fn meeting_policy() {
     let row = |t: &str| vec![("S2".into(), t.to_owned())];
     let mut m = discussion::Meeting::default();
@@ -381,7 +409,7 @@ fn discussion_timeline_is_separate_from_inference() {
 #[ignore = "requires local models and fixtures"]
 fn native_live_preview_mute_and_discussion() -> Result<()> {
     let root = root();
-    let mut pipeline = Pipeline::new(&root, &json!({"discussion": true}), None)?;
+    let mut pipeline = Pipeline::new(&root, &json!({"discussion": true}))?;
     let (ctrl, mut rx) = control();
     ctrl.listen_only.store(true, Ordering::Release);
     let mut now = pipeline.origin;
@@ -469,5 +497,154 @@ fn native_stream_before_end() -> Result<()> {
     assert!(p.pcm.len() > first);
     assert!(!p.pending);
     assert_eq!(p.recent, "你好，欢迎回来。这是第二段回答。");
+    Ok(())
+}
+
+#[test]
+fn native_narration_deduplicates_and_respects_backpressure_and_privacy() {
+    let (ctrl, events) = control();
+    ctrl.speaker_online.store(true, Ordering::Release);
+    let (replies, rx) = mpsc::sync_channel(1);
+    let w = Worker {
+        ctrl: ctrl.clone(),
+        events,
+        replies,
+        owner: "example".into(),
+        last: Instant::now(),
+        thread: None,
+    };
+    let opts = json!({"voice_owner":"example"});
+    assert!(narration::Narrator::attach(&w, &json!({"voice_owner":"different"})).is_none());
+    let mut n = narration::Narrator::attach(&w, &opts).unwrap();
+    assert!(n.update("第一句。", false, false));
+    assert!(n.update("第一句。第二句。", true, false));
+    let first = rx.try_recv().unwrap();
+    assert_eq!(first.text, "第一句。");
+    assert!(n.update("第一句。第二句。", true, false));
+    assert_eq!(rx.try_recv().unwrap().text, "第二句。");
+    assert!(!n.update("第一句。第二句。", true, false));
+    assert!(rx.try_recv().unwrap().text.is_empty());
+    let mut n = narration::Narrator::attach(&w, &opts).unwrap();
+    assert!(!n.update("私人资料。", true, true));
+    assert!(rx.try_recv().is_err());
+    let mut n = narration::Narrator::attach(&w, &opts).unwrap();
+    assert!(n.update("你好。", false, false));
+    let id = rx.try_recv().unwrap().turn;
+    assert!(!n.update("改写内容。", true, false));
+    assert!(!ctrl.enqueue(id, &[1.0]));
+    let mut n = narration::Narrator::attach(&w, &opts).unwrap();
+    assert!(n.update("未完成", false, false));
+    ctrl.player.lock().unwrap().cancel();
+    assert!(!n.update("未完成。", true, false));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+#[ignore = "requires selected native pack under LOCAL_BOT_TEST_VOICE, no audio device"]
+fn native_selected_engine() -> Result<()> {
+    let mode = std::env::var("LOCAL_BOT_TEST_ENGINE")?;
+    let start = Instant::now();
+    let mut voice = tts::Voice::load(&root(), &mode)?;
+    let load = start.elapsed();
+    let start = Instant::now();
+    let mut first = None;
+    let mut samples = Vec::new();
+    for text in [
+        "你好，我是天工。",
+        "项目资料已经整理好了。",
+        "今天想先聊哪一件事？",
+        "",
+    ] {
+        voice.feed(42, text, &AtomicBool::new(false), |chunk| {
+            if !chunk.is_empty() {
+                first.get_or_insert(start.elapsed());
+            }
+            samples.extend_from_slice(chunk);
+            true
+        })?;
+    }
+    ensure!(
+        samples.iter().all(|x| x.is_finite()) && samples.iter().any(|x| x.abs() > 0.001),
+        "音频为空或异常"
+    );
+    println!(
+        "{mode}: load {load:?}, first {first:?}, total {:?}, audio {:.2}s",
+        start.elapsed(),
+        samples.len() as f32 / 48000.
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local ONNX resources and verified Piper archive; no devices or network"]
+fn native_resources_without_tts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("models");
+    std::fs::create_dir(&dir)?;
+    let cache = root().join("models");
+    for &(file, _, _) in models::FILES {
+        if file.ends_with(".onnx") || file == "tokens.txt" {
+            std::fs::copy(cache.join(file), dir.join(file))?;
+        }
+    }
+    assert!(resources::ready(temp.path(), "asr"));
+    assert!(resources::ready(temp.path(), "discussion"));
+    assert!(!resources::ready(temp.path(), "piper"));
+    let _pipeline = Pipeline::new(temp.path(), &json!({"tts":"piper"}))?;
+    let archive = std::env::var("LOCAL_BOT_PIPER_ARCHIVE")?;
+    let hash = models::FILES
+        .iter()
+        .find(|f| f.0 == "piper.tar.bz2")
+        .unwrap()
+        .2;
+    models::verify(Path::new(&archive), hash)?;
+    std::fs::create_dir(dir.join(models::PIPER))?;
+    models::unpack_piper(&dir, std::fs::File::open(archive)?)?;
+    assert!(resources::ready(temp.path(), "piper"));
+    // eSpeak caches its first data directory process-wide. Keep the tempdir alive until the child exits.
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", "tests::native_selected_engine"])
+        .env("LOCAL_BOT_TEST_VOICE", temp.path())
+        .env("LOCAL_BOT_TEST_ENGINE", "piper")
+        .status()?;
+    ensure!(child.success(), "重装后独立合成失败");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires prepared ASR, speaker and segmentation packs; no physical devices"]
+fn native_auto_discussion_replay() -> Result<()> {
+    let fixture =
+        PathBuf::from(std::env::var_os("LOCAL_BOT_VOICES").context("missing LOCAL_BOT_VOICES")?);
+    let args = json!({"sense":true,"share_named":false,"commands":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (ctrl, mut rx) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    let mut at = pipe.origin;
+    let mut group = false;
+    for file in ["raw/quant4-1.wav", "barge/interrupt.wav"]
+        .into_iter()
+        .cycle()
+        .take(8)
+    {
+        let mut reader = hound::WavReader::open(fixture.join(file))?;
+        let samples = reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?;
+        let resampler = sherpa_onnx::LinearResampler::create(48000, 16000).context("重采样失败")?;
+        let mut input = resampler.resample(&samples, true);
+        input.extend([0.; 25600]);
+        for block in input.as_chunks::<512>().0 {
+            at += Duration::from_millis(32);
+            pipe.feed(&ctrl, block, at, 0)?;
+        }
+        let view = ctrl.scene.lock().unwrap().view();
+        println!("{}: {} {:?}", file, view["label"], pipe.counts);
+        group |= view["label"] == "讨论 · 旁听";
+        while let Ok(event) = rx.try_recv() {
+            if event["kind"] == "input" {
+                ensure!(event["isolated"] == false && !group, "讨论旁听被提交");
+            }
+        }
+    }
+    ensure!(group, "未识别稳定交替发言");
     Ok(())
 }

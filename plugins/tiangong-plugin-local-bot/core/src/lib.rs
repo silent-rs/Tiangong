@@ -1,4 +1,4 @@
-//! Local Bot 的进程内主对话。由调用方提供模型端点及可选的受控 Worker 端口。
+//! Local Bot 的进程内主对话。由调用方提供模型绑定及可选的受控 Worker 端口。
 //! 不创建普通会话管理器，不依赖 Tauri 或任何专用宿主模式。
 use std::{
     path::PathBuf,
@@ -10,7 +10,7 @@ use tiangong_core::{
     tools::extension::{PromptSectionProvider, ToolOverrideHandler, ToolSpecProvider},
 };
 use tiangong_core_manager::plugin::{CoreManagerPlugin, WorkerPort};
-use tiangong_llm::SingleProviderClient;
+use tiangong_llm::ModelBinding;
 use tiangong_types::StreamEvent;
 
 pub const BOT_SESSION_ID: &str = "primary";
@@ -34,13 +34,14 @@ impl PromptSectionProvider for Persona {
 
 pub struct BotRuntime {
     core: TiangongCore,
+    manager_attached: bool,
 }
 impl BotRuntime {
     /// data_dir 必须为插件专属数据目录，不能指向宿主会话根目录。
     pub fn new(
         data_dir: PathBuf,
         config: CoreConfig,
-        model: impl Into<SingleProviderClient>,
+        model: impl Into<ModelBinding>,
         stream: Sender<StreamEvent>,
         workers: Option<Arc<dyn WorkerPort>>,
     ) -> Self {
@@ -51,7 +52,7 @@ impl BotRuntime {
     pub fn with_plugins(
         data_dir: PathBuf,
         config: CoreConfig,
-        model: impl Into<SingleProviderClient>,
+        model: impl Into<ModelBinding>,
         stream: Sender<StreamEvent>,
         workers: Option<Arc<dyn WorkerPort>>,
         mut plugins: Vec<Arc<dyn Plugin>>,
@@ -60,6 +61,7 @@ impl BotRuntime {
         if let Some(port) = workers {
             plugins.push(Arc::new(CoreManagerPlugin::new(port)));
         }
+        let manager_attached = plugins.iter().any(|plugin| plugin.id() == "core_manager");
         let core = TiangongCore::builder()
             .session_id(BOT_SESSION_ID.to_owned())
             .trust_mode(config.trust_mode)
@@ -70,7 +72,14 @@ impl BotRuntime {
             .plugins(plugins)
             .model_provider(model)
             .build();
-        Self { core }
+        Self {
+            core,
+            manager_attached,
+        }
+    }
+    /// 装载状态不代表宿主已开放 Worker 工具。
+    pub fn manager_attached(&self) -> bool {
+        self.manager_attached
     }
     pub fn core(&self) -> &TiangongCore {
         &self.core

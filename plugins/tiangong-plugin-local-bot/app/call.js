@@ -5,7 +5,7 @@
   if (!marker) return;
   const panel = find('#calls');
   const caps = find('#capsules');
-  caps.innerHTML = `<button id="mode" aria-expanded="false" title="切换对话模式"><i class="dot"></i><span>普通对话</span><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
+  caps.innerHTML = `<button id="mode" aria-expanded="false" title="当前状态与判断依据"><i class="dot"></i><span>普通对话</span><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
     <button id="signal" aria-expanded="false" aria-controls="details" hidden>
       <span class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
       <span id="phase"></span><span id="partial" hidden></span>
@@ -62,7 +62,10 @@
   notice.onmouseenter = () => { hovering = true; pause(); };
   notice.onmouseleave = () => { hovering = false; resume(); };
   at('#dismiss').onclick = dismiss;
+  let voiceConfig, packTimer, settingsEpoch = 0;
   function toggle(id) {
+    if (open === 'settings' && at('#preview')?.dataset.busy) void call('sidecar.voice_preview_stop',{}).catch(()=>{});
+    clearTimeout(packTimer); settingsEpoch++;
     open = id === open ? '' : id;
     for (const button of caps.querySelectorAll(':scope > button')) button.setAttribute('aria-expanded', String(open === button.id));
     details.hidden = !open;
@@ -110,21 +113,199 @@
       }
     }
   }
+  function acceptConfig(data) {
+    if (!data?.config) return;
+    sensingReady = !!data.packs?.some(p=>p.id==='discussion' && p.ready);
+    voiceConfig = data.config;
+    aec = voiceConfig.aec;
+  }
+  async function voiceSettings(op = 'voice_settings', args = {}) {
+    const epoch = ++settingsEpoch;
+    clearTimeout(packTimer);
+    const host = at('#voice-prefs');
+    if (!host) return;
+    const current = () => !disposed && epoch === settingsEpoch && open === 'settings' && host.isConnected;
+    const size = n => n >= 1e9 ? `${(n/1e9).toFixed(2)} GB` : `${Math.ceil(n/1e6)} MB`;
+    const controls = ['#aec','#engine','#local-only','#commands'];
+    for (const el of details.querySelectorAll('#voice-prefs button, #voice-prefs select, #voice-prefs input, #aec')) el.disabled = true;
+    try {
+      const data = await call(`sidecar.${op}`, args);
+      if (!current()) return;
+      if (!data.config || !data.packs) { host.textContent = '此版本不支持资源管理'; at('#aec').disabled = !!active; return; }
+      acceptConfig(data);
+      const { config, packs, transfer } = data;
+      const running = transfer?.running;
+      const scroll = details.scrollTop;
+      host.innerHTML = `<label class="row">仅本地转写<input type="checkbox" id="local-only"></label>
+        <label class="row">单人通话指令<input type="checkbox" id="commands"></label>
+        <label for="engine">回复播报</label><select id="engine"></select>
+        <p id="voice-help"></p><button id="preview">试听声音</button><h3>本机模型</h3><div id="pack-list"></div>
+        <p id="transfer" role="status"></p>`;
+      const select = at('#engine');
+      for (const [id,label] of [['off','关闭 · 保留文字回复'], ...packs.filter(p => !['asr','discussion'].includes(p.id)).map(p=>[p.id,p.label]), ['external','外部 Tensa · 127.0.0.1:8420']]) {
+        const option = document.createElement('option'); option.value = id; option.textContent = label; select.append(option);
+      }
+      select.value = config.tts;
+      at('#local-only').checked = config.transcribe_only;
+      at('#commands').checked = config.commands;
+      at('#aec').checked = config.aec;
+      for (const id of controls) {
+        const el = at(id);
+        el.disabled = !!active || (config.transcribe_only && id !== '#local-only');
+        el.onchange = () => void voiceSettings('voice_save',{tts:select.value,commands:at('#commands').checked,transcribe_only:at('#local-only').checked,aec:at('#aec').checked});
+      }
+      const selected = packs.find(p=>p.id===config.tts);
+      const hint = config.transcribe_only ? '仅转写，不向模型提交语音，不播报。' : config.tts === 'external' ? '播报内容会发送至本机 Tensa 服务。' : config.tts === 'off' ? '语音输入，文字回复。' : selected?.ready ? '下次通话使用所选声音。' : '尚未下载所选声音，通话时仅文字回复。';
+      at('#voice-help').textContent = hint + (config.tts === 'cosy' && !data.reference ? ' 首次双流需要参考音色，请准备 Piper 或先使用一次 VoxCPM2。' : '');
+      const preview=at('#preview');
+      preview.disabled=!!active || !!running || config.transcribe_only || config.tts==='off' || (config.tts!=='external' && !selected?.ready);
+      preview.onclick=async()=>{
+        if (preview.dataset.busy) { await call('sidecar.voice_preview_stop',{}).catch(()=>{}); return; }
+        preview.dataset.busy='true'; preview.textContent='停止试听';
+        for (const el of host.querySelectorAll('input,select,#pack-list button')) el.disabled=true;
+        at('#aec').disabled=true;
+        try {await call('sidecar.voice_preview',{});} catch {pop('试听失败，请检查模型、参考音色和扬声器',1);}
+        finally {if(current()) void voiceSettings();}
+      };
+      for (const pack of packs) {
+        const row = document.createElement('div'); row.className = 'row';
+        const title = document.createElement('span'); title.textContent = pack.label;
+        const info = document.createElement('small'); info.textContent = `${pack.ready?'已就绪':'未准备'} · ${size(pack.size)}`; title.append(info);
+        const action = document.createElement('button'); action.dataset.pack = pack.id;
+        if (running && transfer.pack === pack.id) {
+          action.textContent = '取消'; action.onclick = () => void voiceSettings('voice_cancel');
+          const bar = document.createElement('progress'); bar.max = pack.size; bar.value = transfer.bytes; title.append(bar);
+          info.textContent = `${Math.floor(transfer.bytes/pack.size*100)}% · ${transfer.file || '校验中'}`;
+        } else {
+          action.disabled = !!active || !!running;
+          action.textContent = pack.ready ? '校验修复' : '下载';
+          action.onclick = () => {
+            if (action.dataset.confirm === 'yes') return void voiceSettings('voice_prepare',{pack:pack.id,confirmed:true});
+            action.dataset.confirm = 'yes'; action.textContent = '确认下载';
+            at('#transfer').textContent = `缺失或损坏时将从模型源下载 ${pack.label}（最多 ${size(pack.size)}），保存到插件数据目录。`;
+          };
+        }
+        row.append(title,action); at('#pack-list').append(row);
+      }
+      at('#transfer').textContent = transfer?.message || (active ? '挂断后可更换引擎、准备模型。' : running ? '下载中，关闭设置不影响后台任务。' : '更改自动保存。单人指令支持“挂断电话”“停止播报”“麦克风静音”。');
+      if(data.invalid) at('#transfer').textContent='语音配置无效，请重新选择播报方式并保存。';
+      details.scrollTop = scroll;
+      if (running) packTimer = setTimeout(()=>void voiceSettings(),750);
+    } catch {
+      if (!current()) return;
+      host.textContent = '操作失败，请检查存储权限或当前通话状态。';
+      const btn=document.createElement('button');btn.textContent='重试';btn.onclick=()=>void voiceSettings();host.append(btn);
+    }
+  }
+  let scene = null, sceneTimer, sensingReady=false, pendingVoice=null;
+  const clock = seconds => seconds == null ? '' : `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
+  function acceptScene(next) {
+    if (disposed || !Number.isSafeInteger(next?.epoch) || next.epoch < (scene?.epoch ?? 0)) return;
+    const changed = next.epoch !== scene?.epoch;
+    const notesChanged=!!next.notes?.full!==!!scene?.notes?.full || !!next.notes?.count!==!!scene?.notes?.count;
+    const reminder = next.reminder && next.reminder !== scene?.reminder;
+    if(next.proposal && !scene?.proposal && !next.isolated) pop('有一条习惯建议待预览，点击状态栏查看。',2,'scene-rule');
+    if (changed && scene) {
+      for(let i=queue.length-1;i>=0;i--) if(String(queue[i].key).startsWith('agenda-'))queue.splice(i,1);
+      if(String(current?.key).startsWith('agenda-'))dismiss();
+      pendingVoice = null;
+      if (active) { active.playback=null; active.rows=[]; active.draft=''; }
+      if (chatJob?.epoch && chatJob.epoch !== next.epoch && chatJob.isolated) chatJob.expired=true;
+      for (const el of history.querySelectorAll('[data-transient]')) el.remove();
+    }
+    scene = next; discussion = !!scene.group;
+    if (changed) {
+      history.toggleAttribute('data-isolated', !!next.isolated);
+      at('#tasks').disabled=!!next.isolated;
+      jump.hidden=!!next.isolated||!attention.unread;
+      if(next.isolated){
+        if(open==='tasks')toggle('');
+        for(let i=queue.length-1;i>=0;i--) if(String(queue[i].key).startsWith('attention-'))queue.splice(i,1);
+        if(String(current?.key).startsWith('attention-'))dismiss();
+      }
+    }
+    at('#mode span').textContent=(scene.notes?.active?'● 记录 · ':'')+scene.label + (scene.hosting && scene.seconds!=null ? ` · ${clock(scene.seconds)}` : '');
+    at('#mode').title = scene.reason;
+    at('.dot').style.background = scene.meeting ? '#a78bfa' : scene.isolated ? '#38bdf8' : '#22c55e';
+    if (active && !active.listenOnly) find('#call-mode').textContent=scene.label;
+    if (reminder) pop(scene.reminder,2,`agenda-${scene.epoch}-${scene.reminder}`);
+    const count=at('#note-count');
+    if(count) count.textContent=String(scene.notes?.count||0);
+    if (open==='mode' && (changed || reminder || notesChanged)) renderScene();
+    else if (open==='mode' && at('#scene-clock')) at('#scene-clock').textContent=clock(scene.seconds);
+  }
+  async function changeScene(action, extra={}) {
+    if (!scene) {
+      if (action==='group'||action==='personal') {discussion=action==='group';at('#mode span').textContent=discussion?'多人讨论':'普通对话';toggle('');}
+      return;
+    }
+    try {
+      const result=await call('sidecar.scene',{...extra,owner:active?.owner,epoch:scene.epoch,action});
+      acceptScene(result);
+      if (open==='mode') renderScene();
+      if(result.saved){toggle('');pop(`本机文字已保存至 voice/meetings/${result.saved}`);}
+    } catch { if (open==='mode') at('#scene-reason').textContent='操作未完成，状态可能已变化。请检查触发词或重新打开。'; }
+  }
+  function renderScene(){
+    details.innerHTML=`<h3>当前行为 · 自动判断</h3><p id="scene-reason"></p><p id="scene-privacy"></p><p id="scene-agenda"></p><div class="scene-actions"></div><div id="scene-rules"></div>`;
+    at('#scene-reason').textContent=scene?.reason || '无需预选模式。正常交流即可，识别有误时在此纠正。';
+    at('#scene-privacy').textContent=scene?.isolated ? '不带私人历史或工具。'+(scene.can_send?'仅回应明确提问或已允许的补充。':'语音仅在本机旁听。') : (active?.listenOnly?'仅本地转写':active&&!scene?.sensing?'当前仅按对话内容判断，未启用分声。':'可根据语义和发言关系调整，未授权不记录会议。');
+    const add=(where,title,fn,cls='')=>{const b=document.createElement('button'); b.textContent=title;b.className=cls;b.onclick=fn;where.append(b);return b;};
+    const actions=at('.scene-actions');
+    add(actions,'判断有误 · 恢复普通',()=>changeScene('personal'),'choice');
+    add(actions,'多人讨论 · 先旁听',()=>changeScene('group'),'choice');
+    if (!scene) return;
+    if (scene.meeting){
+      add(actions,'结束会议',()=>changeScene('end'));
+      const info=at('#scene-agenda');info.textContent=scene.reminder||'会议仅临时进行，不保存录音和纪要。';
+      if (scene.hosting||scene.paused) {
+        const time=document.createElement('b');time.id='scene-clock';time.textContent=clock(scene.seconds);info.prepend(`议题 ${scene.item} · `,time,'　');
+        add(actions,scene.paused?'继续主持':'暂停主持',()=>changeScene(scene.paused?'resume':'pause'));
+        if(scene.hosting) add(actions,'下一项',()=>changeScene('next'));
+        add(actions,'延长 5 分钟',()=>changeScene('extend'));
+        add(actions,'我来主持',()=>changeScene('yield'));
+      } else if (!scene.notes?.only) add(actions,'请天工主持',()=>changeScene('host'));
+    }
+    add(actions,'只听',()=>changeScene('listen'));
+    if (!scene.meeting) add(actions,'开始会议',()=>changeScene('meeting'));
+    if(scene.review && scene.reminder && !active?.listenOnly){
+      add(actions,'确认分享本次陈述并评审',()=>{if(!chatJob && marker.model){toggle(''); void submit('请评审刚才的方案',null,null,{share_review:true,epoch:scene.epoch});}else pop('请先选择可用模型或等待本轮结束',1);});
+    }
+    if(scene.meeting && scene.notes){
+      const notes=document.createElement('div');notes.id='scene-notes';actions.append(notes);
+      const info=document.createElement('p');info.textContent=scene.notes.active?'本机临时文字记录中 · ':scene.notes.full?'记录已达上限 · ':'未记录 · ';
+      const count=document.createElement('b');count.id='note-count';count.textContent=String(scene.notes.count);info.append(count,' 段。结束会议会清除未保存文字。');notes.append(info);
+      const confirmAction=(label,action,confirmLabel)=>{let confirm=false;const button=add(notes,label,()=>{if(!confirm){confirm=true;button.textContent=confirmLabel;return;} void changeScene(action,{confirmed:true});});};
+      if(scene.notes.active||scene.notes.requested||scene.notes.only) add(notes,scene.notes.requested?'拒绝记录':'停止记录',()=>changeScene('notes_stop'));
+      if(active && !active.listenOnly && !scene.notes.active&&!scene.notes.full)confirmAction('记录本次发言','notes_start','全员已同意，从现在起临时记录文字');
+      if(scene.notes.count)confirmAction('保存本机文字','notes_save','确认保存到插件目录并停止记录');
+    }
+    const rules=at('#scene-rules');
+    rules.innerHTML=`<h3>我的习惯</h3><p>只匹配完整触发词，引用和日常提及不触发。默认不自动保存。</p><input id="trigger" maxlength="30" aria-label="触发词" placeholder="例如：开始技术复盘"><select id="behavior" aria-label="触发行为"><option value="listen">专注倾听</option><option value="review">听完再评审</option></select>`;
+    if(scene.isolated){rules.hidden=true;return;}
+    const proposal=scene.proposal;
+    if(proposal){at('#trigger').value=proposal.trigger;at('#behavior').value=proposal.behavior;}
+    const draft=()=>({trigger:at('#trigger').value,behavior:at('#behavior').value});
+    add(rules,'预览规则',()=>changeScene('propose',draft()));
+    if(proposal){const preview=document.createElement('p');preview.textContent=`说“${proposal.trigger}”时${proposal.behavior==='review'?'先听，确认分享后再评审':'专注倾听，点名才回答'}。说“恢复普通”退出。相同触发词会更新原规则。`;rules.append(preview);
+      add(rules,'仅本次',()=>changeScene(proposal.behavior));
+      add(rules,'保存为手动',()=>changeScene('save',{...draft(),auto:false}));
+      add(rules,'保存并自动触发',()=>changeScene('save',{...draft(),auto:true}));
+      add(rules,'放弃',()=>changeScene('dismiss'));
+    }
+    for (const rule of scene.habits||[]){const item=document.createElement('div');item.className='habit';const title=document.createElement('p');title.textContent=`${rule.trigger} · ${rule.auto?'自动':'手动'} · ${rule.behavior==='review'?'评审':'倾听'}`;item.append(title);rules.append(item);
+      if(rule.enabled) add(item,'使用',()=>changeScene('apply',rule));
+      add(item,'修改',()=>{at('#trigger').value=rule.trigger;at('#behavior').value=rule.behavior;at('#trigger').focus();});
+      add(item,rule.enabled?'停用':'启用',()=>changeScene('toggle',rule));add(item,'忘掉',()=>changeScene('forget',rule));
+    }
+  }
   function renderDetails() {
     const locked = active ? 'disabled' : '';
     if (open === 'mode') {
-      details.innerHTML = `<h3>行为模式</h3><button class="choice" ${locked} aria-pressed="${!discussion}">普通对话<small>单人语音对话</small></button><button class="choice" ${locked} aria-pressed="${discussion}">多人讨论<small>区分发言人，标记对天工的提问</small></button><p>${active ? "请先挂断再切换模式。" : "选择模式不会开启麦克风。"}</p>`;
-      details.querySelectorAll('.choice').forEach((button,index) => button.onclick = () => {
-        if (active) return;
-        discussion = index === 1;
-        const label = discussion ? '多人讨论' : '普通对话';
-        at('#mode span').textContent = label;
-        at('.dot').style.background = discussion ? '#3b82f6' : '#22c55e';
-        toggle(''); pop(`已切换至${label}`);
-      });
+      renderScene();
     } else if (open === 'settings') {
       details.innerHTML = `<h3>语音设置</h3><label class="row">回声消除 / 外放打断<input id="aec" type="checkbox" ${locked}></label>
-        <p>${active ? '回声消除需挂断后修改。' : '默认半双工。设备失步时自动退回半双工。'}</p><p>声纹仅用于本次区分发言人，不作为授权依据。</p>`;
+        <p>${active ? '回声消除需挂断后修改。' : '开启后可插话，设备失步时自动退回半双工。'}</p><p>声纹仅用于本次区分发言人，不作为授权依据。</p>`;
       if (active) {
         details.insertAdjacentHTML('afterbegin', `<label for="input-device">音频输入设备</label>
           <select id="input-device" disabled><option value="">跟随系统默认</option></select>
@@ -133,6 +314,8 @@
         details.prepend(details.querySelector('h3'));
         bindDevices(active);
       }
+      details.insertAdjacentHTML('beforeend','<section id="voice-prefs">读取本地设置…</section>');
+      void voiceSettings();
       at('#aec').checked = aec;
       at('#aec').onchange = e => { aec = e.target.checked; };
     } else if (open === 'signal') {
@@ -151,7 +334,8 @@
         <p>上下文达到窗口一半且有多轮历史时仅执行一次，会消耗模型额度。关闭后仅提醒。通话期间不启动。</p>
         <p id="task-note"></p>`;
       at('#tool-status').textContent = toolCount == null ? '宿主工具服务不可用，请检查宿主版本与插件权限。' : toolCount ? `已连接 ${toolCount} 个只读工具：${toolNames.join("、")}。读取项目和会话需逐次确认。` : '宿主没有开放可用工具，可手动选择资料。';
-      at('#task-note').textContent = attention.maintenance ? '正在整理上下文…' : attention.notice || '当前仅跟踪本次对话与项目查询，未连接后台 Worker。';
+      const managerNote = managerAttached ? '已接入 Core Manager，当前未开放后台派工。' : '当前仅跟踪本次对话与项目查询，未连接后台 Worker。';
+      at('#task-note').textContent = attention.maintenance ? '正在整理上下文…' : [attention.notice, managerNote].filter(Boolean).join(' ');
       const auto = at('#idle-auto');
       auto.checked = !!attention.auto;
       auto.disabled = !connected;
@@ -198,6 +382,7 @@
     }
     async function switchInput() {
       lock(true);
+      if(pendingVoice) cancelAudio(state,pendingVoice.turn);pendingVoice=null;
       state.micRevision++;
       clearCaption(state);
       try {
@@ -284,7 +469,7 @@
     mic.setAttribute('aria-pressed',String(micMuted));
     mic.querySelector('span').textContent = micMuted ? '取消静音' : offline ? '未连接' : '静音';
     mic.title = micMuted ? '取消麦克风静音' : '麦克风静音';
-    speaker.hidden = active.listenOnly;
+    speaker.hidden = active.listenOnly || !!active.ttsDisabled;
     const retry = active.speakerOnline === false;
     speaker.setAttribute('aria-pressed',String(speakerMuted || retry));
     speaker.setAttribute('aria-label',retry ? '重试扬声器' : '扬声器静音');
@@ -300,6 +485,7 @@
       kind = 'offline';
       text = state.listenOnly ? '等待麦克风 · 自动重试中' : '麦克风不可用 · 可打字' + (speakerMuted || state.speakerOnline === false ? '' : '听回复');
     } else if (micMuted) { kind = 'muted'; text = '麦克风已静音'; }
+    else if (state.ttsDisabled && !state.listenOnly) { text = '语音输入 · 文字回复'; }
     else if (state.speakerOnline === false && !state.listenOnly) { kind = 'offline'; text = '扬声器离线 · 文字回复'; }
     else if (state.micOnline === null) { kind = 'dialing'; text = '正在连接麦克风…'; }
     else if (state.phase === 2 || state.draft) text = '正在识别';
@@ -311,9 +497,9 @@
     const state = active;
     if (!state) return;
     clearCaption(state);
-    active = null; if (!disposed) refresh();
+    active = null; pendingVoice=null; if (!disposed) refresh();
     clearTimeout(state.timer);
-    call('sidecar.stop',{owner:state.owner}).catch(()=>{});
+    call('sidecar.stop',{owner:state.owner}).then(r=>{if(!active)acceptScene(r.scene);}).catch(()=>{});
     if (open) toggle('');
     micMuted = speakerMuted = false;
     for (const tag of history.querySelectorAll('[data-person]')) delete tag.dataset.person;
@@ -325,7 +511,7 @@
   function change(key, value) {
     const state = active;
     if (!state) return;
-    if (key === 'mic_muted') { micMuted = value; state.micRevision++; clearCaption(state); }
+    if (key === 'mic_muted') { if(pendingVoice) cancelAudio(state,pendingVoice.turn);pendingVoice=null; micMuted = value; state.micRevision++; clearCaption(state); }
     if (key === 'speaker_muted') {
       speakerMuted = value;
       if (value) state.playback = null; // controls 会清空播放器，恢复时不补播静音期间的文字。
@@ -395,6 +581,7 @@
       const revision = state.micRevision;
       const event = await call('sidecar.poll',{owner:state.owner});
       if (!live(state)) return;
+      acceptScene(event.scene);
       if (event.kind === 'error' || event.kind === 'idle') {
         if (event.kind === 'idle') { discussion = false; at('#mode span').textContent = '普通对话'; at('.dot').style.background = ''; }
         return stop(event.text,event.kind === 'error');
@@ -405,6 +592,9 @@
       if (event.kind === 'people') { state.counts = event.text; updatePeople(); }
       if (event.kind === 'notice') {
         pop(event.text,/失败|超时|半双工/.test(event.text) ? 1 : 2);
+      }
+      if (typeof event.audio?.tts_disabled === 'boolean' && event.audio.tts_disabled !== state.ttsDisabled) {
+        state.ttsDisabled = event.audio.tts_disabled; controls();
       }
       const online = event.audio?.speaker_online;
       if (state.started && !state.listenOnly && typeof online === 'boolean' && state.speakerOnline !== online) {
@@ -424,7 +614,8 @@
         state.rows = event.rows.map(([id,text]) => [id, id === '重叠' ? overlapNote : text]);
         state.showUntil = Date.now() + 3500;
         for (const [i,[id,text]] of state.rows.entries()) {
-          line(id,text,event.addressed && i === state.rows.length-1);
+          const row=line(id,text,event.addressed && i === state.rows.length-1);
+          if (scene?.isolated) row.dataset.transient='';
         }
       }
       // 最终事件和下一句预览可同时到达，后者优先。空预览只清草稿。
@@ -432,8 +623,15 @@
         state.draft = event.partial;
         if (state.draft) state.showUntil = 0;
       }
+      if (event.kind === 'command' && audible && !state.listenOnly && !discussion) {
+        if (event.action === 'hangup') return stop();
+        if (event.action === 'mute') change('mic_muted',true);
+        if (event.action === 'silent' || event.action === 'resume') change('speaker_muted',event.action === 'silent');
+        if (event.action === 'stop') { state.playback = null; pop('已停止播报'); }
+      }
+      if(event.kind==='barge' && audible && !state.listenOnly && !scene?.isolated && chatJob?.voice===state && !chatJob.privateContext && !chatJob.cancel && event.epoch===scene?.epoch && (!chatJob.audioTurn||event.turn===chatJob.audioTurn)) void interruptJob(chatJob,state);
       if (event.kind === 'input' && !state.listenOnly) {
-        if (audible) void submit(event.text,state,event.turn);
+        if (audible) void submit(event.text,state,event.turn,event);
         else cancelAudio(state,event.turn);
       }
       audio(state,event.audio,audible);
@@ -443,11 +641,13 @@
   }
   async function start() {
     if (active || disposed) return;
+    const sense=!!at('#sense')?.checked;
+    const share_named=!!at('#share-named')?.checked;
     // 确认框打开期间暂存的旧通话提示不应覆盖新卡片。
     const ended = queue.findIndex(item => item.key === 'call-ended');
     if (ended !== -1) queue.splice(ended,1);
     toggle('');
-    const state = {micRevision:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
+    const state = {micRevision:0, listenOnly:!marker.model || !!voiceConfig?.transcribe_only, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
     active = state;
     find('#call-mode').textContent = state.listenOnly ? '仅本地转写' : discussion ? '多人讨论 · 按需回答' : '语音通话';
     elapsed.textContent = '00:00';
@@ -456,7 +656,13 @@
     // 确认按钮已移除。在本次点击内恢复输入焦点，不在轮询或识别回调中抢焦点。
     pluginRoot.host.querySelector('[data-stars-component="chat.composer"] [role="textbox"]')?.focus({preventScroll:true});
     try {
-      await call('sidecar.start',{owner:state.owner,aec,discussion,listen_only:state.listenOnly,speaker_muted:speakerMuted});
+      const result = await call('sidecar.start',{owner:state.owner,aec,discussion:discussion&&!scene,sense,share_named,listen_only:state.listenOnly,speaker_muted:speakerMuted});
+      if(live(state)) acceptScene(result.scene);
+      if (result.missing) {
+        if (live(state)) { stop('请先准备基础识别资源，多人讨论还需分声模型',true); toggle('settings'); }
+        return;
+      }
+      if (result.listen_only && live(state)) { state.listenOnly=true; find('#call-mode').textContent='仅本地转写'; controls(); }
       if (!live(state)) { await call('sidecar.stop',{owner:state.owner}); return; }
       poll(state);
     } catch { fail(state); }
@@ -464,8 +670,13 @@
   function toggleVoice() {
     if (active) return stop();
 
+    const speak = marker.model && !voiceConfig?.transcribe_only;
     toggle('confirm');
-    details.innerHTML = `<h3>${discussion ? '开启多人讨论？' : '开启语音对话？'}</h3><p>${discussion ? '请先取得参与者同意。' : ''}不保存原始录音。${marker.model ? (discussion ? '按讨论策略选中的提问和跟进内容' : '语音转写') + '会发送给所选模型并保存到 Bot 对话。' : '仅本地转写，不发送模型。'}</p><p>麦克风断开后会自动重连，可在语音设置中切换设备。${marker.model ? '通话中手动发送文字，回复也会通过扬声器播放。' : ''}</p><div class="row"><button>取消</button><button>已告知并同意，开启</button></div>`;
+    details.innerHTML = `<h3>开启语音对话？</h3><p>请先取得在场人员同意。不保存原始录音。${speak?'普通发言会提交给所选模型并保存在主对话，回复可能外放。':'仅本地转写，不发送模型。'}</p>
+      <label class="row">本次自动区分发言人<input type="checkbox" id="sense" ${sensingReady?'checked':'disabled'}></label>
+      <p>${sensingReady?'仅在本机区分本次发言人。识别需要多段发言，可能误判；已知多人在场请先在状态栏选择旁听。':'未准备多人分声，不能按声音区分旁人。多人在场请先下载分声模型或选择旁听。'}</p>
+      ${speak?'<label class="row">允许发送多人点名提问、同人短追问和同意补充的问题给所选模型<input type="checkbox" id="share-named"></label>':''}
+      <div class="row"><button>取消</button><button>已告知并同意，开启</button></div>`;
     details.querySelector('button').onclick = () => toggle('');
     details.querySelector('button:last-child').onclick = start;
   };
@@ -482,6 +693,15 @@
   }
   let chatJob = null, chatTimer, connected = false, defaultModel = "", failed = false, models = [], usage;
   let attention = {}, toolCount, toolNames = [], reading = false, attentionTimer;
+  let managerAttached = false;
+  function updateTools(view) {
+    toolCount = view.tool_count;
+    toolNames = view.tools || [];
+    const attached = view.manager_attached === true;
+    if (managerAttached === attached) return;
+    managerAttached = attached;
+    if (open === 'tasks') renderDetails();
+  }
   const jump = document.createElement('button');
   jump.id = 'unread'; jump.hidden = true;
   find('#messages').append(jump);
@@ -492,15 +712,15 @@
     const wasBusy = !!attention.maintenance;
     attention = next;
     marker.dispatchEvent(new CustomEvent('local-bot:attention',{detail:next}));
-    jump.hidden = !next.unread;
+    jump.hidden = !!scene?.isolated || !next.unread;
     jump.textContent = `${next.unread} 条未读 ↓`;
     if (wasBusy !== !!next.maintenance) refresh();
     if (open === "tasks" && (changed || wasBusy !== !!next.maintenance)) renderDetails();
-    if (changed && next.unread && next.notice && next.notice !== '有新回复') pop(next.notice, 1, `attention-${next.revision}`);
+    if (!scene?.isolated && changed && next.unread && next.notice && next.notice !== '有新回复') pop(next.notice, 1, `attention-${next.revision}`);
     void acknowledge();
   }
   async function acknowledge() {
-    if (reading || disposed || !connected || !attention.unread || document.hidden || !document.hasFocus() || !marker.isConnected || chatJob || open || history.scrollHeight - history.scrollTop - history.clientHeight >= 48) return;
+    if (scene?.isolated || reading || disposed || !connected || !attention.unread || document.hidden || !document.hasFocus() || !marker.isConnected || chatJob || open || history.scrollHeight - history.scrollTop - history.clientHeight >= 48) return;
     reading = true;
     try { showAttention(await call('sidecar.chat_read',{revision:attention.revision})); }
     catch { /* 保留未读，下次进入前台重试 */ }
@@ -540,6 +760,16 @@
     if (!marker.model) pop("请在天工设置中配置默认对话模型，或选择可用模型", 1);
     refresh();
   }
+  async function interruptJob(job,state){
+    if(job.interrupting || job.cancel || !job.turn) return;
+    job.interrupting=true;
+    try {
+      const result=await call('sidecar.chat_cancel',{turn:job.turn,barge:true,owner:state.owner,epoch:scene?.epoch});
+      if(result.protected){job.privateContext=true;return;}
+      job.cancel=true;stopSpeech(job);
+    }catch{if(live(state))pop('原回答还在结束，等待提交插话',1);}
+    finally{job.interrupting=false;}
+  }
   async function cancel() {
     const job = chatJob;
     if (!job && attention.maintenance) {
@@ -548,6 +778,8 @@
       return;
     }
     if (!job) return;
+    if(pendingVoice) cancelAudio(pendingVoice.state,pendingVoice.turn);
+    pendingVoice=null;
     job.cancel = true;
     stopSpeech(job);
     if (job.turn) {
@@ -636,9 +868,11 @@
     try {
       const view = await call('sidecar.chat_poll',{turn:job.turn});
       if (disposed || chatJob !== job) return;
+      acceptScene(view.scene);
+      if (job.expired || (view.scene && job.isolated && job.epoch!==view.scene.epoch)) { job.row?.remove(); if(view.busy){chatTimer=setTimeout(()=>watch(job),85);return;} chatJob=null;refresh();resumeVoice();return; }
       const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
       const stopped = job.cancel || view.cancelled;
-      toolCount = view.tool_count; toolNames = view.tools || [];
+      updateTools(view);
       showAttention(view.attention);
       const pending = view.attention?.compressing ? "正在整理上下文…" : view.using_tools ? '正在查询资料，请留意宿主授权窗口…' : '正在回答…';
       job.row.lastChild.textContent = stopped ? '已停止' : view.failed ? '回答失败，请检查模型配置和网络' : view.text || (view.busy ? pending : '未收到正文');
@@ -661,11 +895,12 @@
       }
       if (follow) history.scrollTop = history.scrollHeight;
       // 读取项目、会话不等于同意向周围的人播报；本轮只展示文字。
+      job.privateContext=!!view.private_context;
       if (view.private_context && job.voice && job.voice.playback === job) {
         stopSpeech(job);
         pop('本轮查询了项目或会话资料，仅显示文字，不外放');
       }
-      updateSpeech(job,view);
+      if (!job.nativeSpeech) updateSpeech(job,view);
       if (view.busy) { chatTimer = setTimeout(()=>watch(job),85); return; }
       if (view.usage) usage = view.usage;
       if (view.tool_failed) pop("部分工具未完成，请检查授权或重试",1);
@@ -674,19 +909,28 @@
       stopSpeech(job);
       job.row.lastChild.textContent = '连接已中断，请重新打开对话查看结果';
     }
-    if (!disposed && job === chatJob) { chatJob = null; refresh(); void acknowledge(); }
+    if (!disposed && job === chatJob) { chatJob = null; refresh(); void acknowledge();resumeVoice(); }
   }
-  async function submit(text,state,turn) {
+  function resumeVoice(){
+    const next=pendingVoice; pendingVoice=null;
+    if(!next || !live(next.state) || next.epoch!==scene?.epoch || next.revision!==next.state.micRevision || micMuted) return;
+    void submit(next.text,next.state,next.turn,next.event);
+  }
+  async function submit(text,state,turn,event={}) {
     if (!marker.model || disposed || (state && !live(state))) return false;
-    if (attention.maintenance) { pop("正在整理上下文，请稍后发送",1); return false; }
+    if(state && event.epoch && event.epoch!==scene?.epoch){cancelAudio(state,turn);return false;}
+    if (attention.maintenance) { if(state)cancelAudio(state,turn);pop("正在整理上下文，请稍后发送",1); return false; }
     if (chatJob) {
       if (state) {
-        pop('上一轮还在回答，本次发言未发送',1);
-        cancelAudio(state,turn);
+        if (event.epoch && event.epoch===scene?.epoch && chatJob.voice===state && !chatJob.privateContext) {
+          // 只接续同一通话中最新的有效定稿，不触及独立后台任务。
+          pendingVoice={state,turn,text,event,epoch:event.epoch,revision:state.micRevision};
+          void interruptJob(chatJob,state);
+        } else {pop('上一轮还在回答，本次发言仅转写',1);cancelAudio(state,turn);}
       }
       return false;
     }
-    const job = {voice:state || active,audioTurn:turn,spoken:'',question:text};
+    const job = {voice:state || active,audioTurn:turn,spoken:'',question:text,epoch:scene?.epoch,isolated:!!scene?.isolated};
     if (job.voice && !job.voice.listenOnly && job.voice.speakerOnline !== false && !speakerMuted) {
       if (job.voice.playback) stopSpeech(job.voice.playback);
       job.voice.playback = job;
@@ -694,24 +938,40 @@
     chatJob = job; refresh();
     try {
       // 先提交给独立 Core，文字不依赖音频设备、播报队列或通话是否仍在线。
-      const result = await call('sidecar.chat_send',{text,model:marker.model,effort:marker.effort || 'medium'});
+      const wantsSpeech = job.voice?.playback === job && !job.voice.ttsDisabled;
+      const result = await call('sidecar.chat_send',{text,model:marker.model,effort:marker.effort || 'medium',
+        ...(scene ? {epoch:scene.epoch}:{}),
+        ...(state && event.epoch ? {spoken:true,voice_owner:state.owner,audio_turn:turn,epoch:event.epoch} : {}),
+        ...(event.share_review ? {share_review:true,epoch:event.epoch} : {}),
+        ...(wantsSpeech ? {native_speech:true,voice_owner:job.voice.owner,audio_turn:turn} : {})});
+      job.isolated=!!result.isolated; job.epoch=result.scene?.epoch;
+      acceptScene(result.scene);
+      if (result.local) {
+        if (!state && !disposed) {line('user',text).dataset.transient='';line('bot',result.local).dataset.transient='';}
+        chatJob=null;refresh();resumeVoice();return true;
+      }
+      job.nativeSpeech = !!result.native_speech || !wantsSpeech;
       job.turn = result.turn;
       if (disposed) return true;
       if (job.cancel) void cancel();
-      if (!state) line('user',text);
-      job.row = line('bot','正在回答…');
+      else if(pendingVoice?.state===job.voice && job.voice)void interruptJob(job,job.voice);
+      if (!state) {const row=line('user',text);if(job.isolated) row.dataset.transient='';}
+      job.row = line('bot','正在回答…');if(job.isolated) job.row.dataset.transient='';
       void watch(job);
       return true;
     } catch {
       stopSpeech(job);
-      if (!disposed) { chatJob = null; refresh(); pop('发送失败，请检查所选天工模型或重新打开对话',0); }
+      if(state && live(state))cancelAudio(state,turn);
+      if (!disposed) { chatJob = null; refresh(); if(!job.cancel) pop('发送失败，请检查模型或当前状态',0);resumeVoice(); }
       return false;
     }
   }
   refresh();
+  releases.push(()=>{clearTimeout(packTimer);if(at('#preview')?.dataset.busy) void call('sidecar.voice_preview_stop',{}).catch(()=>{});});
+  call('sidecar.voice_settings',{}).then(data=>{if (!disposed && !settingsEpoch) acceptConfig(data);}).catch(()=>{});
   call('sidecar.chat_open',{}).then(view=>{
     if (disposed) return;
-    usage = view.usage; connected = true; toolCount = view.tool_count; toolNames = view.tools || [];
+    acceptScene(view.scene); usage = view.usage; connected = true; updateTools(view);
     models = view.models;
     defaultModel = view.default_model || "";
     marker.model = view.selected_model || (view.missing_model ? "" : defaultModel);
@@ -733,6 +993,14 @@
     }
     refresh();
   }).catch(()=>{ failed = true; refresh(); });
+  async function syncScene(){
+    if(disposed) return;
+    if (!active && scene && (scene.isolated||open==='mode')) {
+      try { acceptScene(await call('sidecar.scene',{action:'view'})); } catch { /* 不因状态同步失败中断聊天 */ }
+    }
+    if (!disposed) sceneTimer=setTimeout(syncScene,1000);
+  }
+  sceneTimer=setTimeout(syncScene,1000);releases.push(()=>clearTimeout(sceneTimer));
   const back = () => marker.dispatchEvent(new Event('local-bot:back'));
   find('#workspace').onkeydown = event => {
     if (event.key === 'Escape' && !event.isComposing && !event.composedPath().some(el => el.getAttribute?.('aria-expanded') === 'true')) back();

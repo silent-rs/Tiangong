@@ -1,6 +1,6 @@
 //! 真 Sidecar + 本地模拟宿主：测试插件只发送通用请求，原始供应商凭据不进入插件。
 use serde_json::{Value, json};
-use tiangong_plugin_sidecar::protocol::Request;
+use tiangong_plugin_sidecar::protocol::{CORE_MANAGER_PLUGIN, HANDSHAKE_OPERATION, Request};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdout, Command},
@@ -12,6 +12,7 @@ struct Client {
     process: Child,
     lines: Lines<BufReader<ChildStdout>>,
     catalog: Value,
+    offer_manager: bool,
     calls: Vec<Value>,
     tools: Vec<Value>,
     discovery_failures: usize,
@@ -45,6 +46,7 @@ impl Client {
             lines,
             server,
             catalog: json!([]),
+            offer_manager: false,
             calls: vec![],
             tools: vec![],
             discovery_failures: 0,
@@ -57,7 +59,8 @@ impl Client {
             cancelled: false,
         };
         c.send(json!({"kind":"auth","token":"test"})).await;
-        c.call("runtime.handshake", json!({})).await;
+        let handshake = c.call(HANDSHAKE_OPERATION, json!({})).await;
+        assert_eq!(handshake[CORE_MANAGER_PLUGIN], true);
         c
     }
     async fn send(&mut self, frame: Value) {
@@ -71,17 +74,24 @@ impl Client {
             .unwrap();
     }
     async fn call(&mut self, op: &str, args: Value) -> Value {
+        let response = self.response(op, args).await;
+        assert_eq!(response["success"], true, "{op}: {response}");
+        response["payload"].clone()
+    }
+    async fn response(&mut self, op: &str, args: Value) -> Value {
         let req = Request::new(op, args);
-        self.send(json!({"kind":"request","request_id":req.request_id,"payload":req}))
-            .await;
+        let mut frame = json!({"kind":"request","request_id":req.request_id,"payload":req});
+        if self.offer_manager && op != HANDSHAKE_OPERATION {
+            frame["payload"][CORE_MANAGER_PLUGIN] = json!(true);
+        }
+        self.send(frame).await;
         loop {
             let line = self.lines.next_line().await.unwrap().unwrap();
             assert!(!line.contains("mock-private"));
             let v: Value = serde_json::from_str(&line).unwrap();
             if v["kind"] == "response" {
                 assert_eq!(v["request_id"], req.request_id);
-                assert_eq!(v["payload"]["success"], true, "{op}: {v}");
-                return v["payload"]["payload"].clone();
+                return v["payload"].clone();
             }
             assert_eq!(v["kind"], "host_call");
             let result = match v["method"].as_str().unwrap() {
@@ -140,6 +150,18 @@ impl Client {
                 "model.list" => self.catalog.clone(),
                 "model.invoke" => {
                     let request = &v["payload"]["request"];
+                    if let Some(row) = self
+                        .catalog
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|m| m["id"] == request["model"] && m["model_id"].is_string())
+                    {
+                        assert_eq!(
+                            v["payload"]["expected"],
+                            json!({"provider":row["provider"],"model":row["model_id"]})
+                        );
+                    }
                     assert!(request.get("api_key").is_none() && request.get("base_url").is_none());
                     self.calls.push(request.clone());
                     json!({"accepted":true})
@@ -667,4 +689,170 @@ async fn discovery_recovers_once_and_never_invokes_unavailable_tools() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn changed_model_identity_requires_catalog_refresh_before_lookup_or_send() {
+    timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = project_client(dir.path()).await;
+        c.catalog[0]["provider"] = json!("A");
+        c.catalog[0]["model_id"] = json!("first");
+        c.call("chat_open", json!({})).await;
+        let question = json!({"text":"你好","model":"key:a","effort":"low"});
+        let turn = c.call("chat_send", question.clone()).await;
+        assert_eq!(finish(&mut c, turn).await["failed"], false);
+        for (field, value) in [("provider", "B"), ("model_id", "second")] {
+            c.catalog[0][field] = json!(value);
+            let rejected = c
+                .response(
+                    "chat_send",
+                    json!({"text":CONTINUE_PROJECT,"model":"key:a","effort":"low"}),
+                )
+                .await;
+            assert_eq!(rejected["success"], false);
+            assert!(
+                rejected["error_message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("模型已变更")
+            );
+            assert!(c.invocations.is_empty());
+            c.call("chat_open", json!({})).await;
+            let turn = c.call("chat_send", question.clone()).await;
+            assert_eq!(finish(&mut c, turn).await["failed"], false);
+        }
+        assert_eq!(c.calls.len(), 3);
+        c.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn workspace_only_or_ambiguous_project_never_requests_history() {
+    timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = project_client(dir.path()).await;
+        for name in ["session_search", "session_history"] {
+            c.tools
+                .push(json!({"name":name,"description":"test","input_schema":{"type":"object"}}));
+        }
+        for (text, rows) in [
+            ("继续 gaming life 项目，只查工作区", json!([])),
+            (
+                CONTINUE_PROJECT,
+                json!([{"project":"gaming-life"},{"project":"gaming_life"}]),
+            ),
+        ] {
+            c.lookup = Some(json!({"done":true,"result":rows}));
+            let turn = c
+                .call(
+                    "chat_send",
+                    json!({"text":text,"model":"key:a","effort":"low"}),
+                )
+                .await;
+            let result = finish(&mut c, turn).await;
+            assert_eq!(result["project_pick"], true);
+        }
+        assert_eq!(c.invocations.len(), 2);
+        assert!(
+            c.invocations
+                .iter()
+                .all(|call| call["name"] == "workspace_search")
+        );
+        assert!(c.calls.is_empty());
+        c.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manager_offer_is_transport_only_and_keeps_context_tools_separate() {
+    timeout(Duration::from_secs(15), async {
+        for offered in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = Client::start(dir.path()).await;
+            c.catalog = json!([{"id":"key:a","name":"测试","is_default":true}]);
+            c.tools = vec![json!({"name":"workspace_search","description":"test","input_schema":{"type":"object"}})];
+            // 业务参数不能代替宿主在请求信封上发出的注入信号。
+            c.offer_manager = offered;
+            c.call("chat_open", json!({"core_manager_plugin":true})).await;
+            c.offer_manager = false;
+            for text in ["你好", "再说一句"] {
+                let turn = c.call("chat_send", json!({"text":text,"model":"key:a","effort":"low","core_manager_plugin":true})).await;
+                let view = finish(&mut c, turn).await;
+                assert_eq!(view["manager_attached"], offered);
+                assert_eq!(view["text"], "收到");
+                let tools = c.calls.last().unwrap()["tools"].to_string();
+                assert!(tools.contains("host__workspace_search"));
+                assert!(!tools.contains("core_manager__"));
+            }
+            assert!(c.invocations.is_empty());
+            c.close().await;
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn private_voice_settings_survive_restart_without_starting_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Client::start(dir.path()).await;
+    let cfg = json!({"tts":"off","aec":false,"commands":false,"transcribe_only":true});
+    assert_eq!(client.call("voice_save", cfg.clone()).await["config"], cfg);
+    assert_eq!(
+        client
+            .response("voice_prepare", json!({"pack":"asr"}))
+            .await["success"],
+        false
+    );
+    assert_eq!(
+        client
+            .response("voice_prepare", json!({"pack":"../bad","confirmed":true}))
+            .await["success"],
+        false
+    );
+    assert_eq!(
+        client.call("start", json!({"owner":"test"})).await["missing"],
+        true
+    );
+    client.close().await;
+    let mut client = Client::start(dir.path()).await;
+    let status = client.call("voice_settings", json!({})).await;
+    assert_eq!(status["config"], cfg);
+    assert!(
+        status["packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["ready"] == false)
+    );
+    assert!(!dir.path().join("voice/models").exists());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn public_scene_never_inherits_private_context_or_tools() {
+    timeout(Duration::from_secs(12),async {
+        let dir=tempfile::tempdir().unwrap();let mut c=Client::start(dir.path()).await;
+        c.catalog=json!([{"id":"key:a","name":"测试模型","provider":"A","is_default":true,"capabilities":["chat"]}]);
+        c.call("chat_open",json!({})).await;
+        let first=c.call("chat_send",json!({"text":"私人测试代号紫线","model":"key:a","effort":"low"})).await;
+        assert_eq!(finish(&mut c,first).await["text"],"收到");
+        let initial=std::fs::read(dir.path().join("sessions/primary.json")).unwrap();
+        let meeting=c.call("chat_send",json!({"text":"天工，我们现在开个会","model":"key:a"})).await;
+        assert_eq!(meeting["scene"]["meeting"],true);assert_eq!(meeting["scene"]["hosting"],false);
+        let host=c.call("chat_send",json!({"text":"天工，帮我们主持十分钟，决定周五能否上线","model":"key:a"})).await;
+        assert_eq!(host["scene"]["hosting"],true);assert_eq!(c.calls.len(),1);
+        let turn=c.call("chat_send",json!({"text":"本次公开问题甲乙","model":"key:a"})).await;
+        assert_eq!(turn["isolated"],true);let view=finish(&mut c,turn).await;assert_eq!(view["text"],"收到");
+        let req=c.calls.last().unwrap();assert!(!req.to_string().contains("紫线"));assert!(req.to_string().contains("公开问题甲乙"));assert_eq!(req["messages"].as_array().unwrap().len(),1);assert_eq!(req["tools"],json!([]));assert!(c.invocations.is_empty());
+        assert_eq!(initial,std::fs::read(dir.path().join("sessions/primary.json")).unwrap());
+        let stale=c.response("scene",json!({"action":"next","epoch":meeting["scene"]["epoch"]})).await;assert_eq!(stale["success"],false);
+        let done=c.call("chat_send",json!({"text":"恢复普通"})).await;assert_eq!(done["scene"]["isolated"],false);
+        let next=c.call("chat_send",json!({"text":"继续私人交流","model":"key:a","effort":"low"})).await;
+        let v=finish(&mut c,next).await;assert_eq!(v["failed"],false);
+        let req=c.calls.last().unwrap().to_string();assert!(req.contains("紫线"));assert!(!req.contains("公开问题甲乙"));c.close().await;
+    }).await.unwrap();
 }

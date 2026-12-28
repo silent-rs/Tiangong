@@ -1,6 +1,6 @@
 # 天工语音协作：场景识别、会议主持与记录
 
-状态：设计草案，未实现。范围为一个天工与一位或多位真人。衔接 [语音设计 §8–9](tiangong-tensa-voice-final-design.md) 和 [MVP 实测](../../mvp_validation/RESULTS.md)。
+状态：部分实现。[插件说明](../../plugins/tiangong-plugin-local-bot/README.md)列出了自动感知、委托计时、接管和本地转写的实际范围。下述结构化决议、长会语义整理和派工仍为目标。范围为一个天工与一位或多位真人。衔接 [语音设计 §8–9](tiangong-tensa-voice-final-design.md) 和 [MVP 实测](../../mvp_validation/RESULTS.md)。
 
 ## 1. 入口与权限
 

@@ -1,5 +1,6 @@
 //! 独立会话；只保存宿主模型引用，凭据与供应商请求均留在宿主。
 mod attention;
+mod public;
 use crate::project::{self, Lookup};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ use tiangong_core::{
 };
 use tiangong_llm::ReasoningEffort;
 use tiangong_plugin_local_bot_core::{BOT_SESSION_ID, BotRuntime};
+use tiangong_plugin_sidecar::host_manager::HostManager;
 use tiangong_plugin_sidecar::host_model::{self, HostModel};
 use tiangong_types::{ContentBlock, StreamEvent};
 
@@ -29,6 +31,10 @@ struct ProjectRequest {
 
 #[derive(Default)]
 pub(super) struct Chat {
+    pub(super) scene: Arc<std::sync::Mutex<crate::scene::Scene>>,
+    public: Option<public::PublicReply>,
+    public_epoch: Option<u64>,
+    pub(super) narrator: Option<crate::narration::Narrator>,
     attention: attention::Attention,
     tool_count: Option<usize>,
     tool_failed: bool,
@@ -120,9 +126,20 @@ impl Chat {
             self.attention.notify(root, message);
         }
     }
+    pub(super) fn interruptible(&self) -> bool {
+        self.project.is_none()
+            && !self.private_context
+            && self.pending_tools == 0
+            && !self.attention.maintenance
+    }
+    pub(super) fn advance_speech(&mut self) {
+        self.drain();
+    }
     fn drain(&mut self) -> bool {
-        let mut busy = false;
-        if let Some(r) = &self.running {
+        let mut busy = self.poll_public();
+        if self.public_epoch.is_none()
+            && let Some(r) = &self.running
+        {
             busy = r.bot.core().is_busy();
             for event in r.events.try_iter() {
                 match event {
@@ -221,6 +238,17 @@ impl Chat {
                 self.attention.notify(root, note);
             }
         }
+        let epoch = self.scene.lock().unwrap().epoch;
+        self.reset_expired(epoch);
+        if let Some(n) = self.narrator.as_mut()
+            && !n.update(
+                &self.text,
+                !busy,
+                self.failed || self.cancelled || self.private_context || self.project_pick,
+            )
+        {
+            self.narrator = None;
+        }
         busy
     }
     fn snapshot(&mut self) -> Value {
@@ -228,6 +256,7 @@ impl Chat {
         let looking = self.project.is_some();
         json!({"usage":self.usage,"turn":self.turn,"busy":busy || looking,"text":self.text,"failed":self.failed,"cancelled":self.cancelled,
             "attention":self.attention.view(), "tool_count":self.tool_count, "tools":self.tools.names(), "tool_failed":self.tool_failed,
+            "manager_attached":self.running.as_ref().is_some_and(|r| r.bot.manager_attached()),
             "private_context":self.private_context,"using_tools":looking || (busy && self.pending_tools > 0),
             "project_pick":self.project_pick,"project_source":self.project_source,
             "project_question":self.project.as_ref().map(|p| &p.question)})
@@ -254,6 +283,9 @@ impl Chat {
             self.tool_count = self.tools.refresh().await;
         }
         let mut view = self.snapshot();
+        if self.public_epoch.is_some() {
+            view["text"] = json!("");
+        }
         let entries = host_model::list().await;
         view["model_unavailable"] = json!(entries.is_err());
         // 保留宿主目录的供应商与组内顺序。跨供应商可重名，选择和持久化只使用 id。
@@ -302,7 +334,12 @@ impl Chat {
         view["history"] = Value::Array(rows);
         Ok(view)
     }
-    pub(super) async fn handle(&mut self, op: &str, args: &Value) -> Result<Value> {
+    pub(super) async fn handle(
+        &mut self,
+        op: &str,
+        args: &Value,
+        manager: Option<&HostManager>,
+    ) -> Result<Value> {
         if op == "chat_open" {
             return self.open().await;
         }
@@ -367,36 +404,75 @@ impl Chat {
                 .filter(|t| !t.is_empty() && t.len() <= 65536)
                 .context("消息为空或过长")?;
             let model = args["model"].as_str().context("请选择模型")?;
-            ensure!(
-                self.models.iter().any(|m| m.id == model),
-                "请重新选择天工模型"
-            );
+            let selected = self
+                .models
+                .iter()
+                .find(|m| m.id == model)
+                .context("请重新选择天工模型")?;
             let provider = host_model::resolve(Some(model)).await?;
+            // 同一注册引用可能已改绑。用户重新打开目录确认前，不发送历史或申请项目资料。
+            ensure!(
+                selected.provider == provider.provider && selected.model_id == provider.model_id,
+                "所选模型已变更，请重新打开 Bot 并确认模型"
+            );
+            let epoch = args["epoch"].as_u64().context("缺少行为代次")?;
+            ensure!(
+                self.scene.lock().unwrap().epoch == epoch,
+                "状态已改变，未发送"
+            );
+            if args["isolated"] == true {
+                if let Some(n) = self.narrator.take() {
+                    n.cancel()
+                }
+                self.text.clear();
+                self.pending_tools = 0;
+                self.project_source = None;
+                self.project_pick = false;
+                self.failed = false;
+                self.cancelled = false;
+                self.tool_failed = false;
+                self.private_context = false;
+                self.turn += 1;
+                self.public_epoch = Some(epoch);
+                self.public = Some(public::PublicReply::start(
+                    provider,
+                    text.to_owned(),
+                    epoch,
+                    self.scene.clone(),
+                ));
+                return Ok(json!({"turn":self.turn,"isolated":true}));
+            }
             let model_id = provider.id.clone();
+            let binding = tiangong_llm::ModelBinding::from(provider);
             let effort: ReasoningEffort = serde_json::from_value(args["effort"].clone())
                 .map_err(|_| anyhow::anyhow!("无效思考强度"))?;
             self.tool_count = self.tools.refresh().await;
+            ensure!(
+                self.scene.lock().unwrap().epoch == epoch,
+                "状态改变，已取消私人请求"
+            );
+            self.public_epoch = None;
             let tools = self.tools.clone();
             let r = self.running.get_or_insert_with(|| {
                 let (tx, events) = mpsc::channel();
+                let mut plugins: Vec<Arc<dyn tiangong_core::core::Plugin>> = vec![tools];
+                plugins.extend(manager.map(HostManager::plugin));
                 Running {
                     bot: BotRuntime::with_plugins(
                         root.clone(),
                         Default::default(),
-                        provider.clone(),
+                        binding.clone(),
                         tx,
                         None,
-                        vec![tools],
+                        plugins,
                     ),
                     events,
                     model: model_id.clone(),
                 }
             });
             let core = r.bot.core();
-            if r.model != model_id
-                || core.current_endpoint().context_window != provider.context_window
-            {
-                core.switch_model(provider)
+            if core.current_model() != binding.selection {
+                core.switch_model(binding)
                     .map_err(|_| anyhow::anyhow!("切换模型失败"))?;
                 r.model = model_id.clone();
             }
@@ -439,6 +515,9 @@ impl Chat {
                 core.deliver(AgentInputKind::prepared(vec![ContentBlock::text(text)]))
                     .map_err(|_| anyhow::anyhow!("Bot 无法开始对话"))?;
             }
+            if let Some(n) = self.narrator.take() {
+                n.cancel();
+            }
             self.turn += 1;
             self.pending = query.is_none();
             self.pending_tools = 0;
@@ -454,7 +533,14 @@ impl Chat {
         ensure!(args["turn"] == self.turn, "Bot 轮次已失效");
         match op {
             "chat_cancel" => {
-                if let Some(request) = self.project.take() {
+                if let Some(n) = self.narrator.take() {
+                    n.cancel();
+                }
+                if self.public_epoch.is_some() {
+                    self.public.take();
+                    self.cancelled = true;
+                    self.text.clear();
+                } else if let Some(request) = self.project.take() {
                     request.task.abort();
                     self.cancelled = true;
                 } else if let Some(r) = &self.running
