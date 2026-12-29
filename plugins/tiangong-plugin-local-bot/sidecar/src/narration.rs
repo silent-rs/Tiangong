@@ -17,7 +17,6 @@ pub struct Narrator {
     sent: String,
     waiting: Option<Instant>,
     fenced: bool,
-    dual: bool,
 }
 impl Narrator {
     pub fn attach(w: &Worker, args: &Value) -> Option<Self> {
@@ -42,7 +41,6 @@ impl Narrator {
             sent: String::new(),
             waiting: None,
             fenced: false,
-            dual: c.dual.load(super::Ordering::Acquire),
         })
     }
     pub fn cancel(&self) {
@@ -67,7 +65,7 @@ impl Narrator {
                 return true;
             }
             let waited = self.waiting.get_or_insert_with(Instant::now).elapsed();
-            let part = part(tail, done, waited, self.dual);
+            let part = part(tail, done, waited);
             if !tail.is_empty() && part.is_empty() {
                 return true;
             }
@@ -104,19 +102,15 @@ impl Narrator {
         }
     }
 }
-fn part(s: &str, done: bool, wait: Duration, dual: bool) -> &str {
+fn part(s: &str, done: bool, wait: Duration) -> &str {
     let mut end = 0;
     for (n, (i, c)) in s.char_indices().enumerate() {
         end = i + c.len_utf8();
-        if "。！？!?；;\n".contains(c)
-            || n >= 95
-            || (!dual && n >= 15 && "，、：".contains(c))
-            || (dual && n >= 11)
-        {
+        if "。！？!?；;\n".contains(c) || n >= 95 || (n >= 15 && "，、：".contains(c)) {
             return &s[..end];
         }
     }
-    if done || wait >= Duration::from_millis(if dual { 90 } else { 420 }) {
+    if done || wait >= Duration::from_millis(420) {
         &s[..end]
     } else {
         ""
@@ -189,6 +183,6 @@ mod tests {
         assert_eq!(spoken("**结论** ```rust", &mut f), "结论");
         assert!(spoken("示例代码", &mut f).is_empty());
         assert_eq!(spoken("``` 好的。", &mut f), "好的。");
-        assert_eq!(part("一句，继续", false, Duration::ZERO, false), "");
+        assert_eq!(part("一句，继续", false, Duration::ZERO), "");
     }
 }

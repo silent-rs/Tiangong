@@ -47,9 +47,10 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
     get('#mode').click();
     get('#details .choice:last-of-type').click();
   }
-  voice();
   expect(call.mock.calls.some(([op]) => op === 'sidecar.start')).toBe(false);
-  get('#details button:last-child').click();
+  voice();
+  expect(call.mock.calls.filter(([op]) => op === 'sidecar.start')).toHaveLength(1);
+  expect(get('#details').hidden).toBe(true);
   await vi.advanceTimersByTimeAsync(0);
   const push = async (event: object) => { events.push(event); await vi.advanceTimersByTimeAsync(35); };
   const replies = () => call.mock.calls.filter(([op]) => op === 'sidecar.reply').map(([,raw]) => JSON.parse(raw));
@@ -123,7 +124,7 @@ it('掉线时保留通话，切换设备后丢弃旧帧、保留静音并恢复�
   expect(get('#phase').textContent).toBe('等待麦克风');
   expect(get('#partial').textContent).toBe('');
   get('#mic').click();
-  get('#settings').click();
+  get('#signal').click();
   await vi.advanceTimersByTimeAsync(0);
   const select = get('#input-device') as HTMLSelectElement;
   select.value = 'USB 麦克风';
@@ -207,17 +208,14 @@ it.each([false, true])('开麦后文字输入、焦点与发送不依赖播报�
   type('开麦前的草稿');
   const voiceButton = listenOnly ? '[title=本地语音转写]' : '[title=语音通话]';
   await act(async () => root.querySelector<HTMLButtonElement>(voiceButton)!.click());
-  const confirm = root.querySelector<HTMLButtonElement>('#details button:last-child')!;
-  confirm.focus();
-  await act(async () => confirm.click());
+  expect(call.mock.calls.filter(([op]) => op === 'sidecar.start')).toHaveLength(1);
   expect(editor.value).toBe('开麦前的草稿');
   expect(editor.disabled).toBe(false);
   expect(root.activeElement).toBe(editor);
-  const selector = root.querySelector<HTMLSelectElement>('[title=选择模型]')!;
-  expect(selector.disabled).toBe(!listenOnly);
+  expect(root.querySelector('[title=选择模型]')).toBeNull();
   if (listenOnly) {
-    selector.value = 'key:test';
-    selector.dispatchEvent(new Event('change'));
+    call.mockResolvedValueOnce(JSON.stringify({selected_model:'key:test',effort:'low'}));
+    await act(async () => { window.dispatchEvent(new Event('tiangong:local-bot-settings')); });
   }
   type('开麦后继续输入');
   await act(async () => { await vi.advanceTimersByTimeAsync(560); });
@@ -281,7 +279,6 @@ it('接通前不计时，可立即挂断，下一次通话不继承计时或预�
   await vi.advanceTimersByTimeAsync(500);
   expect(call.mock.calls.length).toBe(count);
   voice();
-  get('#details button:last-child').click();
   await vi.advanceTimersByTimeAsync(0);
   await push({ kind: 'ready', partial: '再次接通' });
   expect(get('#elapsed').textContent).toBe('00:00');
@@ -329,7 +326,6 @@ it('胶囊下方的通话卡片响应音量、静音和计时，转写与历史�
   expect(call.mock.calls.filter(([op]) => op === 'sidecar.stop')).toHaveLength(1);
   const first = get('#history .entry');
   voice();
-  get('#details button:last-child').click();
   await vi.advanceTimersByTimeAsync(0);
   expect(panel.hidden).toBe(false);
   expect(get('#notice').hidden).toBe(true);
@@ -431,21 +427,16 @@ it('扬声器不可用时仍可转写和发送，重试恢复后仅播报新回�
   expect(call.mock.calls.some(([op]) => op === 'sidecar.stop')).toBe(false);
 });
 
-it('插件输入区隔离私人草稿、尊重输入法和换行，按引用选择同名模型', async () => {
+it('插件输入区隔离私人草稿、尊重输入法和换行，不展示配置控件', async () => {
   const { mount } = await import('../../../plugins/tiangong-plugin-local-bot/input');
   const node = document.createElement('div');
   const marker = { draft: '私人草稿', model: 'a' };
-  const send = vi.fn(async () => true), selectModel = vi.fn();
-  const input = mount(node, { marker, send, selectModel, notify() {}, refresh() {}, voice() {}, stop() {} });
-  const view = { connected:true, busy:false, talking:false, lockModel:false, isolated:false,
-    models:['a','b'].map(key => ({ key, provider:key, label:'同名' })) };
+  const send = vi.fn(async () => true);
+  const input = mount(node, { marker, send, notify() {}, refresh() {}, voice() {}, stop() {} });
+  const view = { connected:true, busy:false, talking:false, isolated:false };
   input.update(view);
   const editor = node.querySelector('textarea')!;
-  const model = node.querySelector('select')!;
-  expect(model.querySelectorAll('optgroup')).toHaveLength(2);
-  model.value = 'b';
-  model.dispatchEvent(new Event('change'));
-  expect(selectModel).toHaveBeenCalledWith('b');
+  expect(node.querySelector('select')).toBeNull();
   for (const extra of [{ isComposing: true }, { shiftKey: true }, { repeat: true }]) {
     editor.dispatchEvent(new KeyboardEvent('keydown', { key:'Enter', ...extra }));
   }
@@ -466,7 +457,7 @@ it('项目目录只提取根目录与 docs 进度文档，排除配置、隐藏�
   const marker = { draft: '继续项目' };
   const send = vi.fn(async () => true), notify = vi.fn(), refresh = vi.fn();
   const adapter = mount(node,{
-    marker, send, notify, refresh, voice() {}, stop() {}, selectModel() {},
+    marker, send, notify, refresh, voice() {}, stop() {},
   });
   const make = (path: string, body: string) => ({
     name: path.split('/').at(-1), webkitRelativePath: path, size: body.length, lastModified: 1,
@@ -499,7 +490,7 @@ it('项目目录只提取根目录与 docs 进度文档，排除配置、隐藏�
   expect(node.childElementCount).toBe(0);
 });
 
-it('私人附件不自动外放，普通下一轮仍正常播报', async () => {
+it('后台工具结果不自动外放，普通下一轮仍正常播报', async () => {
   const { send, responses, poll, replies, get } = await mountCall(false, true);
   responses.push({ busy: true, using_tools: true, private_context: true, text: '' });
   await send('查询项目');
@@ -514,6 +505,22 @@ it('私人附件不自动外放，普通下一轮仍正常播报', async () => {
   expect(replies().map(r => r.text)).toEqual(['你好。', '']);
 });
 
+it('直接接通并连续播报单人资料回答，不向前端重传音频正文', async () => {
+  const { get, send, call, responses, replies } = await mountCall(false, true);
+  expect(get('#speak-attachments')).toBeNull();
+  expect(get('#details').hidden).toBe(true);
+  for (const [i, text] of ['你好', '问题\n【资料：demo】\n样例', '再说一句'].entries()) {
+    call.mockResolvedValueOnce(JSON.stringify({turn:i+1, native_speech:true}));
+    responses.push({busy:false,private_context:i===1,attachment_speech:i===1,text:'回答。'});
+    expect(await send(text)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get('#notice span').textContent).not.toContain('仅显示文字');
+  }
+  const jobs = call.mock.calls.filter(([op]) => op === 'sidecar.chat_send').map(([,raw]) => JSON.parse(raw));
+  expect(jobs.map(j => j.native_speech)).toEqual([true,true,true]);
+  expect(new Set(jobs.map(j => j.voice_owner)).size).toBe(1);
+  expect(replies()).toEqual([]);
+});
 it('项目资料从本机手选，不请求宿主扫描工作区', async () => {
   const { get, pickFiles, call } = await mountCall(false, true);
   get('#tasks').click();
@@ -600,30 +607,59 @@ it('Manager 迟到注入和部分工具开放不会误报派工能力', async ()
   expect(get('#task-note').textContent).toContain('申请派工、控制工作');
   expect(get('#task-note').textContent).not.toContain('查询工作');
 });
-it('运行时设置：不自动下载，选择保存，二次确认后准备，支持取消', async () => {
-  const { get, call, voice } = await mountCall(false, true);
-  voice();
-  let config = { tts:'off', aec:false, commands:true, transcribe_only:false };
-  const packs = [{id:'voxcpm',label:'自然 · VoxCPM2',size:3221772935,ready:false}];
-  call.mockImplementation(async (op, args) => {
-    if (op === 'sidecar.voice_save') config = JSON.parse(args);
-    const transfer = op === 'sidecar.voice_prepare' ? { running:true,pack:'voxcpm',bytes:100 } : null;
-    return JSON.stringify({config,packs,transfer});
+async function mountSettings(call: (method:string,args:string)=>Promise<string>) {
+  const root = document.body.appendChild(document.createElement('div')).attachShadow({mode:'open'});
+  const doc = new DOMParser().parseFromString(resource('settings.html'), 'text/html');
+  root.innerHTML = doc.body.innerHTML;
+  new Function('bridge','pluginRoot','registerCleanup',doc.querySelector('script')!.textContent!)(
+    {call},root,(fn:()=>void)=>{cleanup=fn;},
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  return (selector:string) => root.querySelector<HTMLElement>(selector)!;
+}
+it('设置页按引用区分同名模型，保存思考强度，失败还原，不打开对话或开麦', async () => {
+  vi.useFakeTimers();
+  const call = vi.fn(async (op:string,args:string) => {
+    if (op === 'sidecar.chat_settings') return JSON.stringify({default_model:'a',models:['a','b'].map(key=>({key,provider:key,label:'同名'}))});
+    if (op === 'sidecar.chat_save_settings') {
+      const {model,effort} = JSON.parse(args);
+      if (effort==='max') throw Error('busy');
+      return JSON.stringify({selected_model:model,effort});
+    }
+    return '{}';
   });
-  get('#settings').click();
-  await vi.advanceTimersByTimeAsync(0);
-  const select = get('#engine') as HTMLSelectElement;
-  select.value = 'voxcpm'; select.dispatchEvent(new Event('change'));
-  await vi.advanceTimersByTimeAsync(0);
-  expect(config.tts).toBe('voxcpm');
+  const get = await mountSettings(call);
+  const model = get('#model') as HTMLSelectElement, effort = get('#effort') as HTMLSelectElement;
+  expect(model.querySelectorAll('optgroup')).toHaveLength(2);
+  expect(model.value).toBe('a');
+  model.value='b';model.dispatchEvent(new Event('change'));await vi.advanceTimersByTimeAsync(0);
+  effort.value='high';effort.dispatchEvent(new Event('change'));await vi.advanceTimersByTimeAsync(0);
+  expect(JSON.parse(call.mock.calls.at(-1)![1])).toEqual({model:'b',effort:'high'});
+  effort.value='max';effort.dispatchEvent(new Event('change'));await vi.advanceTimersByTimeAsync(0);
+  expect(effort.value).toBe('high');
+  expect(call.mock.calls.some(([op])=>['sidecar.start','sidecar.chat_open','sidecar.chat_send'].includes(op))).toBe(false);
+});
+it('语音仅展示固定模型资源，二次确认下载，支持取消，不保存调参', async () => {
+  vi.useFakeTimers();
+  const config={tts:'voxcpm4',transcribe_only:false};
+  const packs=[{id:'asr',label:'Qwen3-ASR 1.7B',size:2415000000,ready:true},
+    {id:'voxcpm4',label:'VoxCPM2 4bit',size:2300000000,ready:false},
+    {id:'cosy',label:'旧引擎',size:1,ready:true}];
+  const call=vi.fn(async (op:string,_args:string)=>JSON.stringify({config,packs,
+    transfer:op==='sidecar.voice_prepare'?{running:true,pack:'voxcpm4',bytes:100}:null}));
+  const get=await mountSettings(call);
+  expect(get('#voice-prefs').querySelector('select,input')).toBeNull();
+  expect(get('#voice-prefs').textContent).toContain('Qwen3-ASR 1.7B');
+  expect(get('#voice-prefs').textContent).not.toContain('旧引擎');
   expect((get('#preview') as HTMLButtonElement).disabled).toBe(true);
-  get('[data-pack=voxcpm]').click();
-  expect(get('#transfer').textContent).toContain('3.22 GB');
+  get('[data-pack=voxcpm4]').click();
+  expect(get('#transfer').textContent).toContain('2.30 GB');
   expect(call.mock.calls.some(([op])=>op==='sidecar.voice_prepare')).toBe(false);
-  get('[data-pack=voxcpm]').click(); await vi.advanceTimersByTimeAsync(0);
-  expect(get('[data-pack=voxcpm]').textContent).toBe('取消');
-  get('[data-pack=voxcpm]').click(); await vi.advanceTimersByTimeAsync(0);
+  get('[data-pack=voxcpm4]').click();await vi.advanceTimersByTimeAsync(0);
+  expect(get('[data-pack=voxcpm4]').textContent).toBe('取消');
+  get('[data-pack=voxcpm4]').click();await vi.advanceTimersByTimeAsync(0);
   expect(call.mock.calls.some(([op])=>op==='sidecar.voice_cancel')).toBe(true);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.voice_save')).toBe(false);
 });
 it('原生播报不向 Sidecar 重发正文；本地挂断不请求模型', async () => {
   const { get, call, send, push, replies } = await mountCall(false,true);
@@ -637,15 +673,13 @@ it('原生播报不向 Sidecar 重发正文；本地挂断不请求模型', asyn
   expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_send')).toHaveLength(1);
 });
 it('仅本地转写不会因为已配置模型而向模型发消息', async () => {
-  const { get, call, voice } = await mountCall(false,true);
+  const { get, call, voice, push } = await mountCall(false,true);
   voice();
-  call.mockResolvedValueOnce(JSON.stringify({config:{tts:'off',commands:true,transcribe_only:true,aec:false},packs:[]}));
-  get('#settings').click(); await vi.advanceTimersByTimeAsync(0);
-  voice();
-  expect(get('#details').textContent).toContain('仅本地转写，不发送模型');
-  get('#details button:last-child').click(); await vi.advanceTimersByTimeAsync(0);
-  const start=call.mock.calls.filter(([op])=>op==='sidecar.start').at(-1)!;
-  expect(JSON.parse(start[1]).listen_only).toBe(true);
+  call.mockResolvedValueOnce(JSON.stringify({listen_only:true}));
+  voice(); await vi.advanceTimersByTimeAsync(0);
+  expect(get('#call-mode').textContent).toBe('仅本地转写');
+  await push({kind:'input',text:'不发送',turn:3});
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
   expect(get('#speaker').hidden).toBe(true);
 });
 
@@ -704,4 +738,26 @@ it('会议记录需要单独确认，公开状态隐藏私人历史与任务，�
   expect(ops).toEqual([expect.objectContaining({action:'notes_start',confirmed:true,epoch:6})]);
   expect(get('#mode span').textContent).toContain('记录');
   expect(get('#scene-notes').textContent).toContain('停止记录');
+});
+
+it('双人讨论默认只传点名当句，能切换为只旁听', async () => {
+  const {get,push,call,responses} = await mountCall(false,true);
+  const scene = {...sensed(3,true),accepts_call:true,share_named:false};
+  await push({scene,kind:'transcript',rows:[['S1','不应发送的旁听内容']]});
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+  const text = '天工请发表一下看法';
+  await push({scene,kind:'transcript',addressed:true,rows:[['S2',text]]});
+  responses.push({scene,busy:false,text:'示例回答'});
+  await push({scene,kind:'input',epoch:3,turn:21,isolated:true,text});
+  const jobs=call.mock.calls.filter(([op])=>op==='sidecar.chat_send').map(([,raw])=>JSON.parse(raw));
+  expect(jobs).toEqual([expect.objectContaining({spoken:true,epoch:3,audio_turn:21,text})]);
+  expect(get('#history').textContent).toContain('示例回答');
+  get('#mode').click();
+  expect(get('#scene-privacy').textContent).toContain('只发送点名当句');
+  const stop = Array.from(get('.scene-actions').querySelectorAll('button')).find(b=>b.textContent==='只旁听，不发送提问')!;
+  call.mockResolvedValueOnce(JSON.stringify({...scene,epoch:4,accepts_call:false}));
+  stop.click(); await vi.advanceTimersByTimeAsync(0);
+  expect(get('#scene-privacy').textContent).toContain('仅在本机旁听');
+  await push({kind:'input',epoch:3,turn:22,isolated:true,text});
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_send')).toHaveLength(1);
 });

@@ -18,6 +18,31 @@ use tiangong_plugin_sidecar::host_manager::HostManager;
 use tiangong_plugin_sidecar::host_model::{self, HostModel};
 use tiangong_types::{ContentBlock, StreamEvent};
 
+// 与宿主实时 TPS 的最短观测窗口一致。非流式响应可能在数十毫秒内批量交付，
+// 此时首末增量间隔不足以估算生成速度；不更改持久化统计。
+fn display_tps(message: &tiangong_types::Message) -> Option<f64> {
+    message.text_elapsed_ms().filter(|&ms| ms >= 300)?;
+    message
+        .text_tps()
+        .filter(|value| value.is_finite() && *value > 0.)
+}
+
+#[cfg(test)]
+#[test]
+fn ignore_batched_speed_without_altering_history() {
+    let sample = |ms: u64, tps: f64| {
+        serde_json::from_value::<tiangong_types::Message>(json!({
+            "role":"assistant", "id":"example", "created_at":"2026-01-01 12:00:00",
+            "content":[{"type":"text", "text":"测试"}], "text_elapsed_ms":ms,"text_tps":tps
+        }))
+        .unwrap()
+    };
+    let burst = sample(42, 5000.);
+    assert_eq!(display_tps(&burst), None);
+    assert_eq!(burst.text_tps(), Some(5000.));
+    assert_eq!(display_tps(&sample(300, 60.6)), Some(60.6));
+}
+
 struct Running {
     bot: BotRuntime,
     events: mpsc::Receiver<StreamEvent>,
@@ -38,7 +63,8 @@ pub(super) struct Chat {
     turn: u64,
     usage: Value,
     preview_id: String,
-    private_context: bool,
+    attachment_epoch: Option<u64>,
+    manager_context: bool,
     pending_tools: usize,
     text: String,
     failed: bool,
@@ -69,8 +95,17 @@ impl Chat {
             self.attention.notify(root, message);
         }
     }
+    fn private_context(&self) -> bool {
+        self.attachment_epoch.is_some() || self.manager_context
+    }
+    fn attachment_speech(&self) -> bool {
+        !self.manager_context
+            && self
+                .attachment_epoch
+                .is_some_and(|epoch| self.scene.lock().unwrap().allow_attachment_speech(epoch))
+    }
     pub(super) fn interruptible(&self) -> bool {
-        !self.private_context && self.pending_tools == 0 && !self.attention.maintenance
+        !self.private_context() && self.pending_tools == 0 && !self.attention.maintenance
     }
     pub(super) fn advance_speech(&mut self) {
         self.drain();
@@ -107,7 +142,7 @@ impl Chat {
                     }
                     StreamEvent::ToolCalls { names, .. } => {
                         self.pending_tools = names.len();
-                        self.private_context |=
+                        self.manager_context |=
                             names.iter().any(|name| name.starts_with("core_manager__"));
                     }
                     StreamEvent::ContextCompressing { .. } => self.attention.compressing = true,
@@ -144,7 +179,7 @@ impl Chat {
                             .iter()
                             .filter_map(ContentBlock::as_text)
                             .collect::<String>(),
-                        json!({"total":s.token_usage.total_tokens,"tps":m.text_tps()}),
+                        json!({"total":s.token_usage.total_tokens,"tps":display_tps(m)}),
                     ))
                 });
             if let Some((text, usage)) = reply {
@@ -178,16 +213,24 @@ impl Chat {
         }
         let epoch = self.scene.lock().unwrap().epoch;
         self.reset_expired(epoch);
+        self.narrate(busy);
+        busy
+    }
+    fn narrate(&mut self, busy: bool) {
+        if self.narrator.is_none() {
+            return;
+        }
+        let blocked =
+            self.failed || self.cancelled || (self.private_context() && !self.attachment_speech());
+        // 带资料时等最终正文，避免在后续 Manager 调用到来之前读出中间内容。
+        if busy && self.attachment_epoch.is_some() && !blocked {
+            return;
+        }
         if let Some(n) = self.narrator.as_mut()
-            && !n.update(
-                &self.text,
-                !busy,
-                self.failed || self.cancelled || self.private_context,
-            )
+            && !n.update(&self.text, !busy, blocked)
         {
             self.narrator = None;
         }
-        busy
     }
     fn snapshot(&mut self) -> Value {
         let busy = self.drain();
@@ -195,9 +238,9 @@ impl Chat {
             "attention":self.attention.view(), "tool_failed":self.tool_failed,
             "manager_attached":self.running.as_ref().is_some_and(|r| r.bot.manager_attached()),
             "manager_tools":self.running.as_ref().map(|r| r.bot.manager_tools()).unwrap_or_default(),
-            "private_context":self.private_context,"using_tools":busy && self.pending_tools > 0})
+            "private_context":self.private_context(),"attachment_speech":self.attachment_speech(),"using_tools":busy && self.pending_tools > 0})
     }
-    async fn open(&mut self) -> Result<Value> {
+    async fn open(&mut self, settings_only: bool) -> Result<Value> {
         let root = self
             .root
             .clone()
@@ -215,16 +258,22 @@ impl Chat {
             self.lease = Some(file);
             self.root = Some(root.clone());
         }
-        let mut view = self.snapshot();
-        if self.public_epoch.is_some() {
-            view["text"] = json!("");
-        }
+        let mut view = if settings_only {
+            let state = self.scene.lock().unwrap();
+            json!({"auto":self.attention.auto,"locked":self.pending || self.public.is_some() || self.attention.maintenance || (state.in_call && !state.transcribe)})
+        } else {
+            let mut view = self.snapshot();
+            if self.public_epoch.is_some() {
+                view["text"] = json!("");
+            }
+            view
+        };
         let entries = host_model::list().await;
         view["model_unavailable"] = json!(entries.is_err());
         // 保留宿主目录的供应商与组内顺序。跨供应商可重名，选择和持久化只使用 id。
-        self.models = entries.unwrap_or_default();
+        let entries = entries.unwrap_or_default();
         view["models"] = Value::Array(
-            self.models
+            entries
                 .iter()
                 .map(|m| {
                     let label = if m.label.is_empty() {
@@ -236,18 +285,32 @@ impl Chat {
                 })
                 .collect(),
         );
-        view["default_model"] = json!(self.models.iter().find(|m| m.is_default).map(|m| &m.id));
-        let saved = fs::read_to_string(root.join("model-ref")).ok();
+        view["default_model"] = json!(entries.iter().find(|m| m.is_default).map(|m| &m.id));
+        let saved = match fs::read(root.join("chat-preferences.json")) {
+            Ok(bytes) => {
+                let (model, effort): (String, ReasoningEffort) = serde_json::from_slice(&bytes)?;
+                view["effort"] = json!(effort);
+                Some(model)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::read_to_string(root.join("model-ref")).ok()
+            }
+            Err(e) => return Err(e.into()),
+        };
         let selected = saved
             .as_ref()
-            .filter(|id| self.models.iter().any(|m| &m.id == *id));
+            .filter(|id| entries.iter().any(|m| &m.id == *id));
         view["missing_model"] = json!(saved.is_some() && selected.is_none());
         view["selected_model"] = json!(selected);
+        if settings_only {
+            return Ok(view);
+        }
+        self.models = entries;
         let mut rows = Vec::new();
         if root.join("sessions/primary.json").exists() {
             let s = Session::load_from_storage(&root, BOT_SESSION_ID)
                 .map_err(|_| anyhow::anyhow!("Bot 历史读取失败"))?;
-            view["usage"] = json!({"total":s.token_usage.total_tokens,"tps":s.messages.iter().rev().find_map(|m|m.text_tps())});
+            view["usage"] = json!({"total":s.token_usage.total_tokens,"tps":s.messages.iter().rev().find(|m|s.is_final_reply(&m.id)).and_then(display_tps)});
             for m in s
                 .messages
                 .iter()
@@ -273,8 +336,8 @@ impl Chat {
         args: &Value,
         manager: Option<&HostManager>,
     ) -> Result<Value> {
-        if op == "chat_open" {
-            return self.open().await;
+        if matches!(op, "chat_open" | "chat_settings") {
+            return self.open(op == "chat_settings").await;
         }
         if op == "chat_attention" {
             if self.root.is_none() {
@@ -288,6 +351,21 @@ impl Chat {
             return Ok(self.attention.view());
         }
         let root = self.root.as_ref().context("请重新打开 Bot")?.clone();
+        if op == "chat_save_settings" {
+            ensure!(!self.drain(), "请等待当前回答结束");
+            let id = args["model"].as_str().context("请选择模型")?;
+            let effort: ReasoningEffort = serde_json::from_value(args["effort"].clone())?;
+            let entries = host_model::list().await?;
+            ensure!(entries.iter().any(|m| m.id == id), "模型已不可用");
+            let state = self.scene.lock().unwrap();
+            ensure!(!state.in_call || state.transcribe, "请先挂断再切换模型");
+            tiangong_core::session::atomic_replace_file(
+                &root.join("chat-preferences.json"),
+                &serde_json::to_vec(&(id, effort))?,
+            )?;
+            self.models = entries;
+            return Ok(json!({"selected_model":id,"effort":effort}));
+        }
         if op == "chat_read" {
             self.attention.read(&root, args["revision"].as_u64())?;
             return Ok(self.attention.view());
@@ -362,7 +440,8 @@ impl Chat {
                 self.failed = false;
                 self.cancelled = false;
                 self.tool_failed = false;
-                self.private_context = false;
+                self.manager_context = false;
+                self.attachment_epoch = None;
                 self.turn += 1;
                 self.public_epoch = Some(epoch);
                 self.public = Some(public::PublicReply::start(
@@ -432,7 +511,8 @@ impl Chat {
             self.turn += 1;
             self.pending = true;
             self.pending_tools = 0;
-            self.private_context = text.contains("【资料：");
+            self.manager_context = false;
+            self.attachment_epoch = text.contains("【资料：").then_some(epoch);
             self.anchor = None;
             self.failed = false;
             self.cancelled = false;
@@ -462,5 +542,147 @@ impl Chat {
             _ => anyhow::bail!("未知对话操作"),
         }
         Ok(self.snapshot())
+    }
+}
+
+#[cfg(test)]
+mod speech_tests {
+    use super::*;
+    use crate::{Control, Worker, narration::Narrator};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn attachment_speech_is_automatic_only_for_current_local_personal_turn() {
+        let mut scene = crate::scene::Scene::default();
+        for config in [
+            json!({"tts":"off"}),
+            json!({"tts":"external"}),
+            json!({"tts":"voxcpm4","listen_only":true}),
+            json!({"tts":"voxcpm4","discussion":true}),
+        ] {
+            scene.begin(&config);
+            assert!(!scene.allow_attachment_speech(scene.epoch));
+            scene.end();
+        }
+        scene.begin(&json!({"tts":"voxcpm4"}));
+        let epoch = scene.epoch;
+        assert!(scene.allow_attachment_speech(epoch));
+        scene.uncertain(1);
+        scene.reset_personal(2);
+        assert!(!scene.allow_attachment_speech(epoch));
+        assert!(scene.allow_attachment_speech(scene.epoch));
+        scene.end();
+        assert!(!scene.allow_attachment_speech(scene.epoch));
+        scene.begin(&json!({"tts":"voxcpm4"}));
+        assert!(!scene.allow_attachment_speech(epoch));
+        assert!(scene.allow_attachment_speech(scene.epoch));
+    }
+
+    fn call(mode: &str, capacity: usize) -> (Chat, Worker, mpsc::Receiver<crate::Reply>) {
+        let (tx, events) = tokio::sync::mpsc::channel(8);
+        let (replies, rx) = mpsc::sync_channel(capacity);
+        let chat = Chat::default();
+        chat.scene.lock().unwrap().begin(&json!({"tts":mode}));
+        let mut ctrl = Control::new(tx, true);
+        ctrl.scene = chat.scene.clone();
+        ctrl.speaker_online.store(true, Ordering::Release);
+        let w = Worker {
+            ctrl: Arc::new(ctrl),
+            events,
+            replies,
+            owner: "call".into(),
+            last: std::time::Instant::now(),
+            thread: None,
+        };
+        (chat, w, rx)
+    }
+    #[test]
+    fn attachment_final_only_then_manager_block_then_ordinary_speech() {
+        let (mut chat, w, rx) = call("voxcpm4", 8);
+        let attach = || Narrator::attach(&w, &json!({"voice_owner":"call"}));
+        chat.attachment_epoch = Some(chat.scene.lock().unwrap().epoch);
+        chat.narrator = attach();
+        chat.text = "中间内容。".into();
+        chat.narrate(true);
+        assert!(rx.try_recv().is_err());
+        assert!(!chat.interruptible());
+        chat.text = "最终回答。".into();
+        let view = chat.snapshot();
+        assert_eq!(view["private_context"], true);
+        assert_eq!(view["attachment_speech"], true);
+        assert_eq!(rx.try_recv().unwrap().text, "最终回答。");
+        assert!(rx.try_recv().unwrap().text.is_empty());
+        chat.narrator = attach();
+        chat.narrate(true);
+        chat.manager_context = true;
+        assert_eq!(chat.snapshot()["attachment_speech"], false);
+        assert!(rx.try_recv().is_err());
+        chat.manager_context = false;
+        chat.attachment_epoch = None;
+        chat.text = "普通回复。".into();
+        chat.narrator = attach();
+        chat.narrate(true);
+        assert_eq!(rx.try_recv().unwrap().text, "普通回复。");
+    }
+    #[test]
+    #[ignore = "requires local TTS pack, no audio devices"]
+    fn native_continuous_replies() -> Result<()> {
+        use crate::{synth, tts};
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let root =
+            PathBuf::from(std::env::var_os("LOCAL_BOT_TEST_VOICE").context("缺少本机测试资源")?);
+        let (mut chat, w, rx) = call(crate::resources::TTS, 128);
+        let ctrl = &w.ctrl;
+        let c = ctrl.clone();
+        let handle = thread::spawn(move || -> Result<()> {
+            synth(c, tts::Voice::load(&root)?, rx);
+            Ok(())
+        });
+        let mut opts = json!({"voice_owner":"call"});
+        for (i, body) in ["你好。欢迎回来。", "这是第二次回答。", "继续下一个问题。"]
+            .iter()
+            .enumerate()
+        {
+            if i == 2 {
+                let mut interrupted = Narrator::attach(&w, &opts).unwrap();
+                assert!(interrupted.update("这一轮被打断。", false, false));
+                interrupted.cancel();
+                opts["audio_turn"] = json!(ctrl.player.lock().unwrap().begin());
+            }
+            chat.attachment_epoch = (i == 1).then(|| chat.scene.lock().unwrap().epoch);
+            chat.narrator = Narrator::attach(&w, &opts);
+            chat.text = body.to_string();
+            chat.narrate(true);
+            assert_eq!(chat.snapshot()["attachment_speech"], i == 1);
+            assert!(chat.narrator.is_none());
+            let start = Instant::now();
+            let mut samples = Vec::new();
+            loop {
+                let mut p = ctrl.player.lock().unwrap();
+                while let Some(x) = p.next() {
+                    samples.push(x);
+                }
+                if !p.busy() {
+                    break;
+                }
+                drop(p);
+                ensure!(
+                    !handle.is_finished() && start.elapsed() < Duration::from_secs(60),
+                    "合成线程退出或超时"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            ensure!(
+                samples.iter().all(|x| x.is_finite()) && samples.iter().any(|x| x.abs() > 0.001),
+                "第 {} 轮无有效音频",
+                i + 1
+            );
+            println!("reply {}: {} samples", i + 1, samples.len());
+        }
+        drop(w);
+        handle.join().unwrap()
     }
 }

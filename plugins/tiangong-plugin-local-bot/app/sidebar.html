@@ -72,7 +72,13 @@ svg { flex:none } span { white-space:nowrap; overflow:hidden; text-overflow:elli
       close();
       button.querySelector('span').textContent = '暂时无法打开，请关闭弹窗后重试';
     };
-    if (!main || main.hasAttribute('data-star-replaced') || main.querySelector('[data-star-protected],[role="dialog"],[role="alertdialog"]')) return unavailable();
+    // InteractionPluginHost 在空闲时也会保留一个隐藏的 dialog（消息列的兄弟节点）。
+    // 不接管任何弹窗，仅在有可见交互或受保护的编辑区时保留普通会话。
+    const composer = main?.querySelectorAll('[data-chat-composer]');
+    if (!main || main.hasAttribute('data-star-replaced') || composer.length !== 1 ||
+        composer[0].matches('[data-star-replaced]') ||
+        composer[0].querySelector('[data-star-protected],[role=dialog],[role=alertdialog],input[type=password],[autocomplete=one-time-code]') ||
+        composer[0].parentElement.querySelector(':scope > [role=dialog]:not([aria-hidden=true]),:scope > [role=alertdialog]')) return unavailable();
     rename();
     button.setAttribute('aria-current', 'page');
     document.addEventListener('click', navigate, true);

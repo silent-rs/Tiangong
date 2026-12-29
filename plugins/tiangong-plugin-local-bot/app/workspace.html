@@ -1,6 +1,6 @@
 <!doctype html><html lang="zh-CN"><head>
 <meta charset="utf-8">
-<meta name="stars-ui" content="1" data-stars-op="replace" data-stars-selector="[data-local-bot-active] + main">
+<meta name="stars-ui" content="1" data-stars-op="replace" data-stars-selector="[data-local-bot-active] + main > div > div:first-child > .flex-1.overflow-hidden:has(~ [data-chat-composer])">
 <link rel="stylesheet" href="call.css">
 </head><body>
 <section id="workspace" aria-label="Local Bot">
@@ -34,7 +34,18 @@
     <div id="history" role="log" aria-label="本次对话" hidden></div>
   </div>
   <div id="composer">
-    <div id="input"></div>
+    <div id="input">
+      <slot name="botEditor" ref="[data-local-bot-active] + main [data-chat-composer] [role=textbox][contenteditable]"></slot>
+    </div>
   </div>
 </section>
+<!-- 原输入区仍由 React 持有；只借编辑器的空白副本，不接管宿主表单。 -->
+<template target="host:[data-local-bot-active] + main [data-chat-composer]" op="hide"></template>
+<star-bind target="botEditor:textarea" field="draft"></star-bind>
+<star-bind target="botEditor:textarea" field="disabled" property="disabled"></star-bind>
+<star-bind target="botEditor:textarea" field="placeholder" property="placeholder"></star-bind>
+<star-bind target="botEditor:textarea" field="label" property="label"></star-bind>
+<star-event target="botEditor:textarea" type="input" handler="botEdit"></star-event>
+<star-event target="botEditor:textarea" type="keydown" key="Enter" op="replace" handler="botSend"></star-event>
+<star-event target="botEditor:textarea" type="keydown" key="Escape" op="replace" handler="botBack"></star-event>
 <script src="call.js"></script></body></html>

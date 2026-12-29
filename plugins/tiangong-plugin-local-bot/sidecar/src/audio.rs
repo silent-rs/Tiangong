@@ -570,14 +570,14 @@ fn capture_session(
 }
 
 /// A fixed preview never opens a capture device or reads conversation history.
-pub fn preview(root: &std::path::Path, mode: &str, stop: Arc<AtomicBool>) -> Result<()> {
-    let mut voice = crate::tts::Voice::load(root, mode)?;
+pub fn preview(root: &std::path::Path, stop: Arc<AtomicBool>) -> Result<()> {
+    let mut voice = crate::tts::Voice::load(root)?;
     let mut pcm = VecDeque::new();
     for text in ["你好，我是天工。今天想先聊哪一件事？", ""] {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        voice.feed(1, text, &stop, |samples| {
+        voice.feed(text, &stop, |samples| {
             if pcm.len() + samples.len() > MIX_RATE as usize * 20 {
                 return false;
             }

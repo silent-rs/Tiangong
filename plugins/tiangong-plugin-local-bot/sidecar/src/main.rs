@@ -101,7 +101,6 @@ struct Control {
     partial: Lock<Option<String>>,
     listen_only: AtomicBool,
     tts_disabled: AtomicBool,
-    dual: AtomicBool,
     invitation: Lock<Vec<f32>>,
 }
 impl Control {
@@ -128,7 +127,6 @@ impl Control {
             partial: Lock::new(None),
             listen_only: AtomicBool::new(false),
             tts_disabled: AtomicBool::new(false),
-            dual: AtomicBool::new(false),
             invitation: Lock::default(),
         }
     }
@@ -203,10 +201,27 @@ struct Reply {
     text: String,
 }
 fn synth(ctrl: Arc<Control>, mut voice: tts::Voice, rx: mpsc::Receiver<Reply>) {
+    let mut prepared = false;
     'replies: while ctrl.running() {
         let r = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(v) => v,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // 多人点名可在通话中途开启。按需准备固定提示，失败不应关闭正常播报。
+                if !prepared && ctrl.scene.lock().unwrap().can_offer() && ctrl.can_play() {
+                    prepared = true;
+                    let mut samples = Vec::new();
+                    let result = ["我可以补充一句吗？", ""].into_iter().try_for_each(|text| {
+                        voice.feed(text, &ctrl.stop, |s| {
+                            samples.extend_from_slice(s);
+                            ctrl.running()
+                        })
+                    });
+                    if result.is_ok() {
+                        *ctrl.invitation.lock().unwrap() = samples;
+                    }
+                }
+                continue;
+            }
             Err(_) => break,
         };
         let cancel = loop {
@@ -228,7 +243,7 @@ fn synth(ctrl: Arc<Control>, mut voice: tts::Voice, rx: mpsc::Receiver<Reply>) {
             }
             break p.interrupt.clone();
         };
-        if let Err(e) = voice.feed(r.turn, &r.text, &cancel, |x| ctrl.enqueue(r.turn, x)) {
+        if let Err(e) = voice.feed(&r.text, &cancel, |x| ctrl.enqueue(r.turn, x)) {
             let mut p = ctrl.player.lock().unwrap();
             if p.turn == r.turn {
                 p.cancel();
@@ -276,7 +291,7 @@ fn route_discussion(
 
 struct Pipeline {
     vad: speech::Listener,
-    stream: Option<sherpa_onnx::OnlineStream>,
+    stream: Option<speech::Utterance>,
     asr: speech::Asr,
     diarizer: Option<discussion::Diarizer>,
     commands: bool,
@@ -401,15 +416,15 @@ impl Pipeline {
         if d.start && self.vad.active() {
             self.stream = Some(self.asr.stream());
         }
-        if let Some(stream) = self.stream.as_ref() {
-            let samples = if d.start { self.vad.onset_audio() } else { x };
-            if let Some(text) = self.asr.push(stream, samples)
-                && d.audio.is_none()
-                && !busy
-                && !echo(&text)
-            {
-                ctrl.preview(text);
-            }
+        if d.audio.is_none()
+            && !busy
+            && let Some(stream) = self.stream.as_mut()
+            && let Some(text) = self.asr.preview(stream, self.vad.onset_audio())
+            && !echo(&text)
+            && !ctrl.mic_muted.load(Ordering::Acquire)
+            && !ctrl.reset.load(Ordering::Acquire)
+        {
+            ctrl.preview(text);
         }
         {
             let mut state = ctrl.scene.lock().unwrap();
@@ -420,7 +435,7 @@ impl Pipeline {
                     .counts(at.saturating_duration_since(self.origin).as_millis() as u64);
                 if counts != self.counts {
                     self.counts = counts;
-                    ctrl.emit(json!({"kind":"people","confirmed":counts.0,"active":counts.1,"candidates":counts.2,"text":format!("已确认 {} 人 · 活跃 {} · 候选 {}",counts.0,counts.1,counts.2)}));
+                    ctrl.emit(json!({"kind":"people","confirmed":counts.0,"active":counts.1,"candidates":counts.2,"text":format!("近一分钟活跃 {} 人 · 本次累计 {} 个声纹",counts.1,counts.0)}));
                 }
             }
             if self.was_busy && !busy && !asking {
@@ -453,18 +468,24 @@ impl Pipeline {
         let Some(audio) = d.audio else { return Ok(()) };
         ctrl.activity.store(2, Ordering::Release);
         ctrl.preview(String::new());
-        let Some(stream) = self.stream.take() else {
+        let Some(_) = self.stream.take() else {
             return Ok(());
         };
-        let full_text = self.asr.finish(stream, d.gap);
         if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire) {
             return Ok(());
         }
         let end = now.saturating_sub(d.gap as u64);
         let (rows, distinct) = if let Some(diarizer) = &mut self.diarizer {
-            let rows = match diarizer.decode(&self.asr, &full_text, &audio, end, echo) {
+            let rows = match diarizer.decode(&self.asr, &audio, end, echo) {
                 Ok(rows) => rows,
                 Err(_) => {
+                    let full_text = self.asr.text(&audio);
+                    if ctrl.mic_muted.load(Ordering::Acquire)
+                        || ctrl.reset.load(Ordering::Acquire)
+                        || !ctrl.running()
+                    {
+                        return Ok(());
+                    }
                     // A failed speaker classification must not turn a bystander into a private request.
                     let mut state = ctrl.scene.lock().unwrap();
                     let now = state.now();
@@ -478,6 +499,7 @@ impl Pipeline {
             let (_, active, candidates) = diarizer.people.counts(now);
             (rows, active + candidates)
         } else {
+            let full_text = self.asr.text(&audio);
             (
                 (!echo(&full_text)).then(|| vec![("me".into(), full_text)]),
                 1,
@@ -554,6 +576,7 @@ impl Pipeline {
                             candidate = state.discussion.route(rows.clone(), now);
                         }
                     }
+                    // 未开启短追问时不经过 Meeting 的问题缓存，也不附带其他人的转写。
                     scene::Action::Reply(text) => candidate = Some(text),
                     _ => {}
                 }
@@ -647,38 +670,24 @@ impl Worker {
 fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply>) -> Result<()> {
     // 仅转写时不需要合成器，也不应访问外部语音服务。
     let mut pipeline = Pipeline::new(root, args)?;
-    let mode = args["tts"].as_str().unwrap_or("off");
-    let requested = !c.listen_only.load(Ordering::Acquire) && mode != "off";
-    c.dual.store(mode == "cosy", Ordering::Release);
-    let has_voice = requested && (mode == "external" || resources::ready(root, mode));
+    let requested = !c.listen_only.load(Ordering::Acquire) && args["tts"] == resources::TTS;
+    let has_voice = requested && resources::ready(root, resources::TTS);
     c.tts_disabled.store(!has_voice, Ordering::Release);
     if requested && !has_voice {
-        c.notice("所选播报资源未就绪，保留转写和文字回复。请在语音设置中下载");
+        c.notice("VoxCPM2 4bit 未就绪，保留转写和文字回复。请在中枢设置中下载");
     }
     if !c.running() {
         return Ok(());
     }
-    let (tx, rx) = mpsc::sync_channel(64);
+    // 给句末及多人分段解码留出有界缓冲（256 × 32ms），不阻塞设备回调。
+    let (tx, rx) = mpsc::sync_channel(256);
     thread::scope(|scope| {
         if has_voice {
             let ctrl = c.clone();
             scope.spawn(move || {
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                        let mut voice = tts::Voice::load(root, mode)?;
-                        if (args["discussion"] == true || args["sense"] == true)
-                            && args["share_named"] == true
-                            && ctrl.running()
-                        {
-                            let mut samples = Vec::new();
-                            for text in ["我可以补充一句吗？", ""] {
-                                voice.feed(0, text, &ctrl.stop, |s| {
-                                    samples.extend_from_slice(s);
-                                    ctrl.running()
-                                })?;
-                            }
-                            *ctrl.invitation.lock().unwrap() = samples;
-                        }
+                        let voice = tts::Voice::load(root)?;
                         synth(ctrl.clone(), voice, replies);
                         Ok(())
                     }))
@@ -829,7 +838,7 @@ impl Bot {
                         args["voice_owner"] == w.owner
                             && args["epoch"] == state.epoch
                             && !state.transcribe
-                            && (!state.public() || state.can_send()),
+                            && (!state.public() || state.can_send() || state.accepts_call()),
                         "语音状态已改变"
                     );
                     ensure!(
@@ -931,11 +940,10 @@ impl Bot {
         }
         if op == "voice_preview" {
             let root = models::root()?;
-            let cfg;
             let stop = Arc::new(AtomicBool::new(false));
             {
                 let slot = self.voice.lock().await;
-                cfg = resources::load(&root)?;
+                let cfg = resources::load(&root)?;
                 let mut preview = self.preview.lock().unwrap();
                 ensure!(
                     slot.is_none()
@@ -950,10 +958,7 @@ impl Bot {
                 *preview = Arc::downgrade(&stop);
             }
             let _guard = PreviewGuard(stop.clone());
-            let result = tokio::task::spawn_blocking(move || {
-                audio::preview(&root, cfg["tts"].as_str().unwrap_or("off"), stop)
-            })
-            .await;
+            let result = tokio::task::spawn_blocking(move || audio::preview(&root, stop)).await;
             result??;
             return Ok(json!({}));
         }
@@ -982,34 +987,25 @@ impl Bot {
             let cfg = resources::load(&root)?;
             let resources = self.resources.lock().unwrap();
             if resources.installing("asr")
+                || resources.installing(resources::TTS)
                 || (args["discussion"] == true && resources.installing("discussion"))
             {
                 return Ok(json!({"missing":true}));
             }
             let mut start = args.clone();
-            start["tts"] = if resources.installing(cfg["tts"].as_str().unwrap_or_default())
-                || (cfg["tts"] == "cosy" && resources.installing("piper"))
-            {
-                json!("off")
-            } else {
-                cfg["tts"].clone()
-            };
+            start["tts"] = cfg["tts"].clone();
             start["commands"] = cfg["commands"].clone();
+            let discussion_ready =
+                resources::ready(&root, "discussion") && !resources.installing("discussion");
+            start["sense"] =
+                json!(discussion_ready && (cfg["sense"] != false || args["discussion"] == true));
             start["listen_only"] =
                 json!(cfg["transcribe_only"] == true || args["listen_only"] == true);
             start["aec"] = cfg["aec"].clone();
-            if !resources::ready(&root, "asr")
-                || ((args["discussion"] == true || args["sense"] == true)
-                    && (!resources::ready(&root, "discussion")
-                        || resources.installing("discussion")))
+            if !resources::ready(&root, "asr") || (args["discussion"] == true && !discussion_ready)
             {
                 return Ok(json!({"missing":true}));
             }
-            start["sense"] = json!(
-                (args["sense"] == true || args["discussion"] == true)
-                    && resources::ready(&root, "discussion")
-                    && !resources.installing("discussion")
-            );
             let mut state = self.scene.lock().unwrap();
             *slot = Some(Worker::launch(
                 root,
@@ -1171,7 +1167,7 @@ async fn main() -> Result<()> {
             .context("请提供天工存储根目录")?
             .join("data/local-bot/voice");
         let cache = std::env::args_os().nth(3).map(PathBuf::from);
-        return tokio::task::spawn_blocking(move || models::prepare(&root, cache.as_deref()))
+        return tokio::task::spawn_blocking(move || resources::prepare(&root, cache.as_deref()))
             .await?;
     }
     tiangong_plugin_sidecar::run(SidecarConfig::new("local-bot"), || {

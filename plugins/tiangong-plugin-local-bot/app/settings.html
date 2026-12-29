@@ -1,0 +1,152 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+:host{display:block;color:inherit;--line:hsl(var(--border));--dim:hsl(var(--muted-foreground))}
+*{box-sizing:border-box}main{max-width:760px;padding:clamp(16px,4%,32px);margin:auto;font-size:14px;line-height:1.55}
+h2{font-size:19px;margin:0}h3{font-size:15px;margin:0 0 12px}section{border-top:1px solid var(--line);padding:20px 0}
+p,small,output{display:block;margin:6px 0 12px;color:var(--dim);font-size:12px;overflow-wrap:anywhere}
+label,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:12px 0;flex-wrap:wrap}
+select,button{font:inherit;font-size:13px;color:inherit;border:1px solid var(--line);background:hsl(var(--background));border-radius:7px;cursor:pointer;padding:7px 10px}
+select{width:min(100%,320px);text-overflow:ellipsis}button:hover:not(:disabled){background:hsl(var(--accent))}:disabled{opacity:.55;cursor:default}
+input{accent-color:hsl(var(--primary));width:16px;height:16px;margin:0}#pack-list .row{border-top:1px solid var(--line);padding-top:12px}#pack-list small{margin:2px 0}
+progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#message{color:hsl(var(--destructive))}
+</style></head><body>
+<main>
+<h2>天工·中枢</h2><p>只影响中枢的文字和语音对话，不改变普通会话。</p>
+<section><h3>对话</h3>
+<label>对话模型<select id="model" disabled aria-label="选择模型"><option>正在读取…</option></select></label>
+<label>思考强度<select id="effort" disabled aria-label="思考强度"><option value="none">不思考</option><option value="low">低强度</option><option value="medium" selected>中强度</option><option value="high">高强度</option><option value="max">最大强度</option></select></label>
+<output id="model-note"></output>
+<label>空闲 30 分钟后自动整理上下文<input type="checkbox" id="idle-auto" disabled></label>
+<p>达到上下文窗口一半后可调用模型整理，会消耗额度。关闭时仅提醒。</p></section>
+<section><h3>语音通话</h3>
+<p>点击语音按钮直接接通。单人通话会把定稿交给所选模型，使用本机声音时也会朗读带资料的最终回答。多人讨论默认只发送明确点名天工的当句，可在状态栏切换为只旁听。</p>
+<div id="voice-prefs">读取本地设置…</div><output id="message" role="alert"></output></section>
+</main>
+<script>
+(() => {
+  const at = selector => pluginRoot.querySelector(selector);
+  const call = async (op,args={}) => JSON.parse(await bridge.call(`sidecar.${op}`,JSON.stringify(args)) || '{}');
+  let disposed = false, settingsEpoch = 0, packTimer;
+  registerCleanup(()=>{
+    disposed = true;
+    clearTimeout(packTimer);
+    if(at('#preview')?.dataset.busy) void call('voice_preview_stop').catch(()=>{});
+  });
+  async function chatSettings() {
+    const model = at('#model'), effort = at('#effort'), auto = at('#idle-auto'), note = at('#model-note');
+    try {
+      const view = await call('chat_settings');
+      if (disposed) return;
+      const groups = new Map();
+      model.replaceChildren(new Option('请选择模型',''));
+      model.options[0].disabled = true;
+      for (const item of view.models || []) {
+        const provider = item.provider || '模型';
+        if (!groups.has(provider)) {
+          const group = document.createElement('optgroup');
+          group.label = provider; groups.set(provider,group); model.append(group);
+        }
+        groups.get(provider).append(new Option(item.label,item.key));
+      }
+      let savedModel = view.selected_model || (view.missing_model ? '' : view.default_model || '');
+      let savedEffort = view.effort || 'medium';
+      function restore() {
+        model.value = savedModel; effort.value = savedEffort;
+        model.disabled = !!view.locked || !groups.size;
+        effort.disabled = model.disabled || !model.value;
+      }
+      restore();
+      note.textContent = view.locked ? '请在回答或语音通话结束后重新打开设置。' : !groups.size ? '请先在天工模型设置中添加对话模型。' : view.missing_model ? '原模型已不可用，请重新选择。' : '自动保存。切换后，新模型会收到中枢的对话历史。';
+      model.onchange = effort.onchange = async () => {
+        model.disabled = effort.disabled = true;
+        note.textContent = '保存中…';
+        try {
+          const result = await call('chat_save_settings',{model:model.value,effort:effort.value});
+          savedModel = result.selected_model; savedEffort = result.effort;
+          window.dispatchEvent(new Event('tiangong:local-bot-settings'));
+          note.textContent = '已保存，下次提问生效。';
+        } catch { note.textContent = '未能保存。请检查模型是否可用，或等待本轮结束。'; }
+        finally { restore(); }
+      };
+      auto.disabled = false; auto.checked = !!view.auto;
+      auto.onchange = async () => {
+        auto.disabled = true;
+        try { await call('chat_auto',{enabled:auto.checked}); }
+        catch { auto.checked = !auto.checked; note.textContent = '自动整理设置保存失败。'; }
+        finally { auto.disabled = false; }
+      };
+    } catch { note.textContent = '读取失败，请重新打开设置。'; }
+  }
+  void chatSettings();
+  void voiceSettings();
+  async function voiceSettings(op = 'voice_settings', args = {}) {
+    const epoch = ++settingsEpoch;
+    clearTimeout(packTimer);
+    const host = at('#voice-prefs');
+    if (!host) return;
+    const current = () => !disposed && epoch === settingsEpoch && host.isConnected;
+    const size = n => n >= 1e9 ? `${(n/1e9).toFixed(2)} GB` : `${Math.ceil(n/1e6)} MB`;
+    for (const el of host.querySelectorAll('button,select,input')) el.disabled = true;
+    try {
+      const data = await call(op,args);
+      if (!current()) return;
+      if (!data.config || !data.packs) { host.textContent = '此版本不支持资源管理'; return; }
+      const active = data.active;
+      const { config, packs, transfer } = data;
+      const running = transfer?.running;
+
+      const vox = packs.find(pack=>pack.id==='voxcpm4');
+      host.innerHTML = `<p id="voice-help"></p><button id="preview">试听声音</button>
+        <div id="pack-list"></div><p id="transfer" role="status"></p>`;
+      const help=at('#voice-help');
+      help.textContent = !vox ? '当前平台仅支持识别与文字回复。' : !vox.ready ? '准备 VoxCPM2 4bit 后即可播报。' : '本机识别和播报，下载完成后下次通话生效。';
+      // Never silently opt a previous transcription-only user into model submission.
+      if (data.invalid || config.transcribe_only || (vox && config.tts==='off')) {
+        help.textContent = data.invalid ? '原语音配置异常，已暂停语音。' : config.transcribe_only ? '已保留原来的仅本地转写设置。' : '已保留原来的关闭播报设置。';
+        const restore=document.createElement('button');
+        restore.textContent=config.transcribe_only||data.invalid?'启用语音对话并将定稿发给模型':'恢复语音播报';
+        restore.disabled=!!active || !!running;
+        restore.onclick=()=>void voiceSettings('voice_save',{transcribe_only:false,tts:vox?'voxcpm4':'off'});
+        help.after(restore);
+      }
+      const preview=at('#preview');
+      preview.hidden=!vox;
+      preview.disabled=!!active || !!running || config.transcribe_only || config.tts==='off' || !vox?.ready;
+      preview.onclick=async()=>{
+        if (preview.dataset.busy) { await call('voice_preview_stop',{}).catch(()=>{}); return; }
+        preview.dataset.busy='true'; preview.textContent='停止试听';
+        for (const el of host.querySelectorAll('button:not(#preview)')) el.disabled=true;
+        try {await call('voice_preview',{});} catch {at('#message').textContent='试听失败，请检查模型、参考音色和扬声器';}
+        finally {if(current()) void voiceSettings();}
+      };
+      for (const pack of packs.filter(p=>['asr','discussion','voxcpm4'].includes(p.id))) {
+        const row = document.createElement('div'); row.className = 'row';
+        const title = document.createElement('span'); title.textContent = pack.label;
+        const info = document.createElement('small'); info.textContent = `${pack.ready?'已就绪':'未准备'} · ${size(pack.size)}`; title.append(info);
+        const action = document.createElement('button'); action.dataset.pack = pack.id;
+        if (running && transfer.pack === pack.id) {
+          action.textContent = '取消'; action.onclick = () => void voiceSettings('voice_cancel');
+          const bar = document.createElement('progress'); bar.max = pack.size; bar.value = transfer.bytes; title.append(bar);
+          info.textContent = `${Math.floor(transfer.bytes/pack.size*100)}% · ${transfer.file || '校验中'}`;
+        } else {
+          action.disabled = !!active || !!running;
+          action.textContent = pack.ready ? '校验修复' : '下载';
+          action.onclick = () => {
+            if (action.dataset.confirm === 'yes') return void voiceSettings('voice_prepare',{pack:pack.id,confirmed:true});
+            action.dataset.confirm = 'yes'; action.textContent = '确认下载';
+            at('#transfer').textContent = `缺失或损坏时将从模型源下载 ${pack.label}（最多 ${size(pack.size)}），保存到插件数据目录。`;
+          };
+        }
+        row.append(title,action); at('#pack-list').append(row);
+      }
+      at('#transfer').textContent = transfer?.message || (active ? '挂断后可准备或修复语音资源。' : running ? '下载中，关闭设置不影响后台任务。' : '回声消除自动启用；多人分声资源就绪后自动区分发言人。');
+
+      if (running) packTimer = setTimeout(()=>void voiceSettings(),750);
+    } catch {
+      if (!current()) return;
+      host.textContent = '操作失败，请检查存储权限或当前通话状态。';
+      const btn=document.createElement('button');btn.textContent='重试';btn.onclick=()=>void voiceSettings();host.append(btn);
+    }
+  }
+})();
+</script></body></html>

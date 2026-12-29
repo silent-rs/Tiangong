@@ -1,5 +1,5 @@
 //! Runtime preferences and private model packs. Only catalog entries may initiate transfers.
-use crate::models::{FILES, PIPER, ZIP, unpack_piper, verify};
+use crate::models::{FILES, verify};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -32,52 +32,63 @@ const VOX4_FILES: &[(&str, u64, &str)] = &[
         "25bddc99a7cc6d28214f12dd676ed0afa9b0a805d6477f85c275bb113cb8acee",
     ),
 ];
-const VOX: &str = "https://huggingface.co/mlx-community/VoxCPM2-8bit/resolve/d52725898a0675703f7f9ddc5a4d1a3cdbb99032/";
-const COSY: &str = "https://huggingface.co/mlx-community/Fun-CosyVoice3-0.5B-2512-8bit/resolve/177baf277ac75e04e810f7db7f0d9c0ce5a17854/";
-const VOX_FILES: &[(&str, u64, &str)] = &[
+// Qwen/Qwen3-ASR-1.7B (Apache-2.0), pinned sherpa-onnx export, including external decoder data.
+const QWEN: &str = "https://huggingface.co/chinayin/sherpa-onnx-qwen3-asr-1.7B-int8/resolve/6e24129ba1b2952c1219314da388725b9a4e11ac/";
+const QWEN_FILES: &[(&str, u64, &str)] = &[
     (
-        "config.json",
-        5332,
-        "005406ee534a26bc1821055f8c38ffa46fa6c3d3362bd04af5673a44689d92b8",
+        "qwen3-asr/conv_frontend.onnx",
+        48079460,
+        "2380318bb3a77d2851e72d7abac7b33ae589da121c21588a8a404cbc13ab49ff",
     ),
     (
-        "tokenizer.json",
-        3676772,
-        "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20",
+        "qwen3-asr/decoder.int8.onnx",
+        5461937,
+        "9389efd90eb0fcab1d77beb96113f9fce2a351c84affaaa35501293a8ef93f6a",
     ),
     (
-        "model.safetensors",
-        3221772935,
-        "c07c59aca742fe8f53384a3da4d8a3b3fd98ddc77066dd4bd35b51e08c34a72f",
+        "qwen3-asr/decoder.int8.onnx.data",
+        2032082944,
+        "76b4d62c16265eaeacefdf9ee329b189b94647b70e7c79d74b2978ea6575ca21",
+    ),
+    (
+        "qwen3-asr/encoder.int8.onnx",
+        314249262,
+        "c398a0edd089cc457299e5e32136e3293ec83745d55de1eb4e77a82d0ca0e27a",
+    ),
+    (
+        "qwen3-asr/tokenizer/config.json",
+        6194,
+        "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f",
+    ),
+    (
+        "qwen3-asr/tokenizer/generation_config.json",
+        142,
+        "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c",
+    ),
+    (
+        "qwen3-asr/tokenizer/merges.txt",
+        1671853,
+        "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+    ),
+    (
+        "qwen3-asr/tokenizer/tokenizer_config.json",
+        12487,
+        "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+    ),
+    (
+        "qwen3-asr/tokenizer/vocab.json",
+        2776833,
+        "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
     ),
 ];
-const COSY_FILES: &[(&str, u64, &str)] = &[
-    (
-        "config.json",
-        1505,
-        "246f963c180f8049933660555ed723a53a5e43eb8a7c53b3ca1d00e3a1d5aae7",
-    ),
-    (
-        "tokenizer.json",
-        10523354,
-        "5e3855f008ece7e02f09bad5c0aa492cd1594529a796b80193f4ef640200e58b",
-    ),
-    (
-        "model.safetensors",
-        1396984202,
-        "3852566b9d43eb9227e73998c289e90ce124869c5f9a3ec555b3942a8388d9e6",
-    ),
-];
+pub const TTS: &str = "voxcpm4";
 const PACKS: &[(&str, &str)] = &[
-    ("asr", "基础识别 · Zipformer"),
+    ("asr", "Qwen3-ASR 1.7B · 语音识别"),
     ("discussion", "多人分声"),
-    ("voxcpm4", "推荐 · VoxCPM2 4bit"),
-    ("voxcpm", "VoxCPM2 8bit"),
-    ("cosy", "双流 · CosyVoice3"),
-    ("piper", "轻量 · Piper"),
+    (TTS, "VoxCPM2 4bit · 语音播报"),
 ];
 fn supported(id: &str) -> bool {
-    NATIVE || !matches!(id, "voxcpm4" | "voxcpm" | "cosy")
+    matches!(id, "asr" | "discussion") || (NATIVE && id == TTS)
 }
 struct Asset {
     name: &'static str,
@@ -86,51 +97,44 @@ struct Asset {
     hash: &'static str,
 }
 fn assets(id: &str) -> Vec<Asset> {
-    if matches!(id, "voxcpm4" | "voxcpm" | "cosy") {
-        let (base, files) = if id == "voxcpm4" {
-            (VOX4, VOX4_FILES)
-        } else if id == "voxcpm" {
-            (VOX, VOX_FILES)
-        } else {
-            (COSY, COSY_FILES)
-        };
-        return files
+    if id == TTS {
+        return VOX4_FILES
             .iter()
             .map(|&(name, size, hash)| Asset {
                 name,
                 size,
                 hash,
-                url: format!("{base}{name}"),
+                url: format!("{VOX4}{name}"),
             })
             .collect();
     }
-    FILES
+    let mut files: Vec<_> = FILES
         .iter()
         .filter_map(|&(name, url, hash)| {
             let (group, size) = match name {
                 "vad.onnx" => ("asr", 2204103),
                 "turn.onnx" => ("asr", 8679182),
-                "encoder.onnx" => ("asr", 181895032),
-                "decoder-fp32.onnx" => ("asr", 13876452),
-                "joiner.onnx" => ("asr", 3228404),
-                "tokens.txt" => ("asr", 56317),
                 "speaker.onnx" => ("discussion", 28281139),
                 "segmentation.onnx" => ("discussion", 5986908),
-                "piper.tar.bz2" => ("piper", 67255926),
                 _ => return None,
             };
             (group == id).then(|| Asset {
                 name,
+                url: url.into(),
                 size,
                 hash,
-                url: if url.starts_with("https://") {
-                    url.into()
-                } else {
-                    format!("{ZIP}{url}")
-                },
             })
         })
-        .collect()
+        .collect();
+    if id == "asr" {
+        files.extend(QWEN_FILES.iter().map(|&(name, size, hash)| Asset {
+            name,
+            size,
+            hash,
+            url: format!("{QWEN}{}", name.trim_start_matches("qwen3-asr/")),
+        }));
+    }
+    files
 }
 fn regular(path: &Path) -> u64 {
     path.symlink_metadata()
@@ -140,74 +144,70 @@ fn regular(path: &Path) -> u64 {
 }
 fn dir(root: &Path, id: &str) -> std::path::PathBuf {
     let base = root.join("models");
-    if matches!(id, "voxcpm4" | "voxcpm" | "cosy") {
-        base.join(id)
-    } else {
-        base
-    }
+    if id == TTS { base.join(id) } else { base }
 }
 pub fn ready(root: &Path, id: &str) -> bool {
     if !supported(id) {
         return false;
     }
     let d = dir(root, id);
-    if id == "piper" {
-        return [
-            "tokens.txt",
-            "zh_CN-huayan-medium.onnx",
-            "espeak-ng-data/phondata",
-            "espeak-ng-data/lang/sit/cmn",
-            "espeak-ng-data/cmn_dict",
-            "espeak-ng-data/phontab",
-            "espeak-ng-data/phonindex",
-        ]
-        .iter()
-        .all(|f| regular(&d.join(PIPER).join(f)) > 0);
+    if d.is_symlink()
+        || root.join("models").is_symlink()
+        || (id == "asr"
+            && (d.join("qwen3-asr").is_symlink() || d.join("qwen3-asr/tokenizer").is_symlink()))
+    {
+        return false;
     }
     let files = assets(id);
     !files.is_empty() && files.iter().all(|f| regular(&d.join(f.name)) == f.size)
 }
-fn defaults(root: &Path) -> Value {
-    let tts = if !NATIVE {
-        "piper"
-    } else if ready(root, "voxcpm4") {
-        "voxcpm4"
-    } else if ready(root, "voxcpm") {
-        "voxcpm"
-    } else if ready(root, "piper") {
-        "piper"
-    } else {
-        "voxcpm4"
-    };
-    json!({"tts":tts,"aec":true,"commands":true,"transcribe_only":false})
+// Never silently re-enable cloud submission or playback for an existing local-only/muted user.
+fn defaults() -> Value {
+    json!({"tts":if NATIVE {TTS} else {"off"},"aec":true,"commands":true,"transcribe_only":false,"sense":true})
 }
-fn validated(value: &Value) -> Result<Value> {
-    let tts = value["tts"].as_str().context("请选择播报引擎")?;
-    ensure!(
-        matches!(
-            tts,
-            "off" | "piper" | "voxcpm4" | "voxcpm" | "cosy" | "external"
-        ) && supported(tts),
-        "当前设备不支持此引擎"
-    );
-    let mut cfg = json!({"tts":tts});
-    for key in ["commands", "aec", "transcribe_only"] {
-        cfg[key] = Value::Bool(value[key].as_bool().context("无效的语音设置")?);
+pub fn load(root: &Path) -> Result<Value> {
+    let mut cfg = defaults();
+    match fs::read(root.join("preferences.json")) {
+        Ok(bytes) => {
+            let saved: Value = serde_json::from_slice(&bytes)?;
+            cfg["transcribe_only"] = json!(
+                saved["transcribe_only"]
+                    .as_bool()
+                    .context("无效的转写偏好")?
+            );
+            if saved["tts"] == "off" {
+                cfg["tts"] = json!("off");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     Ok(cfg)
 }
-pub fn load(root: &Path) -> Result<Value> {
-    match fs::read(root.join("preferences.json")) {
-        Ok(bytes) => validated(&serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(defaults(root)),
-        Err(e) => Err(e.into()),
-    }
-}
 fn save(root: &Path, value: &Value) -> Result<()> {
-    let cfg = validated(value)?;
+    ensure!(
+        value.as_object().is_some_and(|o| o
+            .keys()
+            .all(|k| matches!(k.as_str(), "transcribe_only" | "tts"))),
+        "语音引擎固定，不支持其他配置"
+    );
+    let mut cfg = load(root).unwrap_or_else(|_| json!({"transcribe_only":true,"tts":"off"}));
+    if let Some(v) = value.get("transcribe_only") {
+        cfg["transcribe_only"] = json!(v.as_bool().context("无效的转写偏好")?);
+    }
+    if let Some(v) = value.get("tts") {
+        ensure!(
+            v == "off" || (NATIVE && v == TTS),
+            "播报仅支持 VoxCPM2 4bit"
+        );
+        cfg["tts"] = v.clone();
+    }
     fs::create_dir_all(root)?;
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut tmp, &cfg)?;
+    serde_json::to_writer(
+        &mut tmp,
+        &json!({"tts":cfg["tts"],"transcribe_only":cfg["transcribe_only"]}),
+    )?;
     tmp.flush()?;
     tmp.persist(root.join("preferences.json"))?;
     Ok(())
@@ -227,7 +227,7 @@ impl Transfer {
         p["file"] = json!(name);
         p["bytes"] = json!(n);
     }
-    fn install(&self, root: &Path, id: &str) -> Result<()> {
+    fn install(&self, root: &Path, id: &str, cache: Option<&Path>) -> Result<()> {
         let d = dir(root, id);
         fs::create_dir_all(root)?;
         ensure!(!root.is_symlink(), "语音目录不可为符号链接");
@@ -242,6 +242,13 @@ impl Transfer {
             "模型目录不可为符号链接"
         );
         fs::create_dir_all(&d)?;
+        if id == "asr" {
+            for folder in ["qwen3-asr", "qwen3-asr/tokenizer"] {
+                let folder = d.join(folder);
+                ensure!(!folder.is_symlink(), "识别目录不可为符号链接");
+                fs::create_dir_all(folder)?;
+            }
+        }
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(7200))
@@ -253,16 +260,26 @@ impl Transfer {
             self.progress(f.name, base);
             let path = d.join(f.name);
             if regular(&path) != f.size || verify(&path, f.hash).is_err() {
-                let part = d.join(format!(".{}.part", f.name));
+                let part = path.with_file_name(format!(
+                    ".{}.part",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
                 ensure!(!part.is_symlink(), "下载文件路径无效");
                 let partial = regular(&part);
-                let extra = if id == "piper" { 100 * 1024 * 1024 } else { 0 };
                 let needed = f.size - if partial <= f.size { partial } else { 0 };
                 ensure!(
-                    fs2::available_space(&d)? >= needed + extra,
+                    fs2::available_space(&d)? >= needed,
                     "磁盘空间不足，请释放空间后重试"
                 );
-                self.fetch(&client, &f, &part, base)?;
+                if let Some(source) = cache
+                    .map(|p| p.join(f.name))
+                    .filter(|p| regular(p) == f.size)
+                {
+                    verify(&source, f.hash)?;
+                    fs::copy(source, &part)?;
+                } else {
+                    self.fetch(&client, &f, &part, base)?;
+                }
                 self.check()?;
                 if let Err(e) = verify(&part, f.hash) {
                     fs::remove_file(&part)?;
@@ -272,9 +289,6 @@ impl Transfer {
                 fs::rename(part, &path)?;
             }
             self.check()?;
-            if id == "piper" {
-                unpack_piper(&d, fs::File::open(&path)?)?;
-            }
             base += f.size;
             self.progress(f.name, base);
         }
@@ -340,6 +354,16 @@ impl Transfer {
         Ok(())
     }
 }
+pub fn prepare(root: &Path, cache: Option<&Path>) -> Result<()> {
+    let task = Transfer::default();
+    for &(id, _) in PACKS {
+        if supported(id) {
+            let local = cache.map(|c| if id == TTS { c.join(id) } else { c.to_owned() });
+            task.install(root, id, local.as_deref())?;
+        }
+    }
+    Ok(())
+}
 #[derive(Default)]
 pub struct Manager(Arc<Transfer>);
 impl Manager {
@@ -374,7 +398,7 @@ impl Manager {
                 std::thread::Builder::new()
                     .name("local-bot-models".into())
                     .spawn(move || {
-                        let result = std::panic::catch_unwind(|| worker.install(&path, &id))
+                        let result = std::panic::catch_unwind(|| worker.install(&path, &id, None))
                             .unwrap_or_else(|_| Err(anyhow::anyhow!("资源准备意外中止")));
                         let mut p = worker.progress.lock().unwrap();
                         p["running"] = json!(false);
@@ -396,12 +420,9 @@ impl Manager {
             })
             .collect();
         let cfg = load(root);
-        let reference = ["tensa-voice.wav", "cosy-piper.wav"]
-            .iter()
-            .any(|name| regular(&root.join("assets").join(name)) > 0);
         Ok(json!({
-            "invalid":cfg.is_err(),"config":cfg.unwrap_or_else(|_|defaults(root)),"packs":packs,
-            "transfer":self.0.progress.lock().unwrap().clone(),"reference":reference
+            "active":active,"invalid":cfg.is_err(),"config":cfg.unwrap_or_else(|_|json!({"transcribe_only":true,"tts":"off"})),"packs":packs,
+            "transfer":self.0.progress.lock().unwrap().clone()
         }))
     }
 }
@@ -413,6 +434,49 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method},
     };
+    #[test]
+    fn fixed_catalog_and_legacy_privacy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut manager = Manager::default();
+        let status = manager.handle(root.path(), "voice_settings", &json!({}), false)?;
+        let packs = status["packs"].as_array().unwrap();
+        assert_eq!(packs.len(), if NATIVE { 3 } else { 2 });
+        assert!(
+            packs.iter().any(
+                |p| p["id"] == "asr" && p["label"].as_str().unwrap().contains("Qwen3-ASR 1.7B")
+            )
+        );
+        assert!(
+            assets("asr")
+                .iter()
+                .any(|a| a.name.ends_with("decoder.int8.onnx.data"))
+        );
+        for id in ["voxcpm", "piper", "cosy", "external"] {
+            assert!(
+                manager
+                    .handle(
+                        root.path(),
+                        "voice_prepare",
+                        &json!({"pack":id,"confirmed":true}),
+                        false
+                    )
+                    .is_err()
+            );
+            assert!(save(root.path(), &json!({"tts":id})).is_err());
+            let old = json!({"tts":id,"transcribe_only":true,"commands":false,"aec":false});
+            fs::write(
+                root.path().join("preferences.json"),
+                serde_json::to_vec(&old)?,
+            )?;
+            let migrated = load(root.path())?;
+            assert_eq!(migrated["tts"], defaults()["tts"]);
+            assert_eq!(migrated["transcribe_only"], true);
+        }
+        save(root.path(), &json!({"tts":"off"}))?;
+        assert_eq!(load(root.path())?["transcribe_only"], true);
+        assert_eq!(load(root.path())?["tts"], "off");
+        Ok(())
+    }
     #[test]
     fn catalog_and_guards() {
         let root = tempfile::tempdir().unwrap();
@@ -427,10 +491,15 @@ mod tests {
             );
         }
         assert!(
-            m.handle(root.path(), "voice_save", &defaults(root.path()), true)
-                .is_err()
+            m.handle(
+                root.path(),
+                "voice_save",
+                &json!({"transcribe_only":false}),
+                true
+            )
+            .is_err()
         );
-        let mut bad = defaults(root.path());
+        let mut bad = json!({});
         bad["tts"] = json!("../voice");
         assert!(save(root.path(), &bad).is_err());
         assert!(

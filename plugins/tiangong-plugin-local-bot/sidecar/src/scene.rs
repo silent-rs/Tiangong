@@ -57,6 +57,8 @@ pub struct Scene {
     habits: Vec<Value>,
     proposal: Option<Value>,
     pub share_named: bool,
+    calls_paused: bool,
+    local_speaker: bool,
     pub sensing: bool,
     pub in_call: bool,
     pub transcribe: bool,
@@ -88,6 +90,8 @@ impl Default for Scene {
             habits: vec![],
             proposal: None,
             share_named: false,
+            calls_paused: false,
+            local_speaker: false,
             sensing: false,
             in_call: false,
             transcribe: false,
@@ -177,6 +181,10 @@ impl Scene {
     pub fn can_offer(&self) -> bool {
         self.mode == Mode::Group && self.share_named && !self.transcribe && !self.notes.only
     }
+    // 单独点名只允许当前这一句；短追问、举手和未点名内容仍由 share_named 单独控制。
+    pub fn accepts_call(&self) -> bool {
+        self.in_call && self.group() && !self.calls_paused && !self.transcribe && !self.notes.only
+    }
     pub fn can_send(&self) -> bool {
         !self.transcribe && !self.notes.only && (!self.in_call || self.share_named)
     }
@@ -213,7 +221,7 @@ impl Scene {
             "isolated":self.public(),"meeting":self.mode==Mode::Meeting,
             "hosting":self.role==Role::Host,"paused":self.role==Role::Paused,
             "item":self.agenda.item,"seconds":self.agenda.remaining.map(|v|v.div_ceil(1000)),
-            "review":self.mode==Mode::Review,"sensing":self.sensing,"can_send":self.can_send(),
+            "review":self.mode==Mode::Review,"sensing":self.sensing,"share_named":self.share_named,"accepts_call":self.accepts_call(),"can_send":self.can_send(),
             "proposal":(!self.public()).then_some(&self.proposal),
             "habits":if self.public(){&[][..]}else{self.habits.as_slice()},"reminder":self.reminder
         })
@@ -242,6 +250,7 @@ impl Scene {
         self.in_call = true;
         self.transcribe = args["listen_only"] == true;
         self.sensing = args["sense"] == true;
+        self.calls_paused = false;
         self.share_named = args["share_named"] == true && !self.transcribe;
         self.speaking = false;
         self.pending_cue = None;
@@ -251,8 +260,19 @@ impl Scene {
             self.change(Mode::Group, "本次由你指定旁听", now);
             self.protect = true;
         }
+        // 私人资料只随当前单人通话在进程内合成，不转交外部服务。
+        self.local_speaker = args["tts"] == crate::resources::TTS;
+    }
+    pub fn allow_attachment_speech(&self, epoch: u64) -> bool {
+        self.in_call
+            && !self.public()
+            && !self.recording_only()
+            && self.epoch == epoch
+            && !self.transcribe
+            && self.local_speaker
     }
     pub fn end(&mut self) {
+        self.local_speaker = false;
         self.epoch += 1;
         self.in_call = false;
         self.notes.stop();
@@ -332,8 +352,11 @@ impl Scene {
             return;
         }
         self.last = now;
+        // 明确属于同一个人的轮内停顿不代表第二声源；未知和重叠仍优先保护。
+        let multiple =
+            rows.len() > 1 && (rows[0].0 == "S?" || rows.iter().any(|(id, _)| *id != rows[0].0));
         if matches!(self.mode, Mode::Listening | Mode::Review) {
-            if distinct >= 2 || rows.len() > 1 {
+            if distinct >= 2 || multiple {
                 self.protect = true;
                 if self.mode == Mode::Review {
                     self.change(Mode::Listening, "检测到其他声源，已停止收集评审陈述", now);
@@ -344,7 +367,7 @@ impl Scene {
         if now < self.manual_until || matches!(self.mode, Mode::Meeting | Mode::Group) {
             return;
         }
-        if distinct >= 2 || rows.len() > 1 {
+        if distinct >= 2 || multiple {
             self.protect = true;
             if self.mode != Mode::Observing {
                 self.change(Mode::Observing, "出现其他声源，先旁听并隔离私人上下文", now);
@@ -485,6 +508,13 @@ impl Scene {
     }
     pub fn control(&mut self, action: &str, now: u64) -> Result<()> {
         match action {
+            "share_named" | "stop_sharing" | "named_only"
+                if self.in_call && self.group() && !self.transcribe && !self.notes.only =>
+            {
+                self.calls_paused = action == "stop_sharing";
+                self.share_named = action == "share_named";
+                self.revise("已更改本次多人提问范围", now);
+            }
             "personal" => self.reset_personal(now),
             "end" => self.change(Mode::Personal, "本次活动结束，未自动保存或派工", now),
             "listen" => self.change(Mode::Listening, "你要求先听，不主动回应", now),
@@ -814,7 +844,7 @@ impl Scene {
         if !typed && (self.transcribe || self.notes.only) {
             return Action::Quiet;
         }
-        if !typed && self.public() && (!named || !self.share_named) {
+        if !typed && self.public() && (!named || !(self.accepts_call() || self.share_named)) {
             return Action::Quiet;
         }
         Action::Reply(raw.into())
@@ -934,18 +964,55 @@ mod tests {
         vec![(id.into(), s.into())]
     }
     #[test]
+    fn group_sharing_is_separate_from_start_and_does_not_survive_hangup() {
+        let mut s = Scene::default();
+        s.begin(&json!({"discussion":true}));
+        assert!(!s.can_send() && s.accepts_call());
+        assert!(matches!(
+            s.hear("天工，发表一下你的看法", false, 0),
+            Action::Reply(_)
+        ));
+        assert_eq!(s.hear("为什么", false, 0), Action::Quiet);
+        let epoch = s.epoch;
+        s.control("share_named", 1).unwrap();
+        assert!(s.can_send() && s.public() && s.epoch != epoch);
+        s.control("stop_sharing", 2).unwrap();
+        assert!(!s.can_send() && !s.accepts_call());
+        assert_eq!(s.hear("天工请回答", false, 2), Action::Quiet);
+        s.control("share_named", 3).unwrap();
+        s.end();
+        s.begin(&json!({"discussion":true,"listen_only":true}));
+        assert!(!s.share_named && !s.can_send());
+        assert!(s.control("share_named", 4).is_err());
+    }
+    #[test]
     fn turn_taking_is_not_a_meeting() {
         let mut s = Scene::default();
         s.begin(&json!({"sense":true}));
         s.observe(&row("S1", "进度"), 1, 10);
+        s.observe(
+            &[
+                ("S1".into(), "我想".into()),
+                ("S1".into(), "补充一下".into()),
+            ],
+            1,
+            20,
+        );
         assert!(!s.public());
         s.observe(&row("S?", "旁人"), 2, 2000);
         assert_eq!(s.mode, Mode::Observing);
+        assert!(matches!(
+            s.hear("天工说说你的看法", false, 2010),
+            Action::Reply(_)
+        ));
         for (ts, id) in [(3000, "S1"), (5000, "S2"), (8000, "S1")] {
             s.observe(&row(id, "聊天"), 2, ts);
         }
         assert_eq!(s.mode, Mode::Group);
-        assert_eq!(s.hear("天工你怎么看", false, 8100), Action::Quiet);
+        assert!(matches!(
+            s.hear("天工你怎么看", false, 8100),
+            Action::Reply(_)
+        ));
         s.share_named = true;
         assert!(matches!(
             s.hear("天工你怎么看", false, 8200),

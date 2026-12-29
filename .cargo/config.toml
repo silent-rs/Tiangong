@@ -1,2 +1,3 @@
 [build]
 target-dir = "target"
+rustc-wrapper = "cargo-autoprune"

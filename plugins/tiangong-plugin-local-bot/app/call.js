@@ -1,8 +1,8 @@
 (() => {
   const find = selector => pluginRoot.querySelector(selector);
   const proxy = pluginRoot.host.closest('star-mount-proxy');
-  const marker = proxy.parentElement.querySelector(':scope > [data-local-bot-active]');
-  if (!marker) return;
+  const marker = proxy.closest('main')?.previousElementSibling ?? proxy.previousElementSibling;
+  if (!marker?.matches('[data-local-bot-active]')) return;
   const panel = find('#calls');
   const caps = find('#capsules');
   caps.innerHTML = `<button id="mode" aria-expanded="false" title="当前状态与判断依据"><i class="dot"></i><span>普通对话</span><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
@@ -11,7 +11,7 @@
       <span id="phase"></span><span id="partial" hidden></span>
     </button>
     <button id="tasks" aria-expanded="false" aria-label="项目资料与后台任务" title="项目资料与后台任务"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="16" rx="3"/><path d="M9 5V3h6v2M8 11l1.5 1.5L12 10m2 2h2m-8 4h8"/></svg></button>
-    <button id="settings" aria-label="语音设置" title="语音设置" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg></button>
+    <button id="settings" aria-label="天工·中枢设置" title="天工·中枢设置" aria-haspopup="dialog"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg></button>
     <div class="pop" id="details" hidden></div>
     <div class="pop" id="notice" role="status" hidden><span></span><button id="dismiss" aria-label="关闭提示">×</button></div>`;
   const at = selector => caps.querySelector(selector);
@@ -23,7 +23,7 @@
   let speakerMuted = false;
 
   const names = new Map();
-  let discussion = false, micMuted = false, aec = false;
+  let discussion = false, micMuted = false;
   let active = null, disposed = false, open = '', timer, current, until, remaining, hovering = false;
   const queue = [], seen = new Map();
   function pause() {
@@ -62,12 +62,9 @@
   notice.onmouseenter = () => { hovering = true; pause(); };
   notice.onmouseleave = () => { hovering = false; resume(); };
   at('#dismiss').onclick = dismiss;
-  let voiceConfig, packTimer, settingsEpoch = 0;
   function toggle(id) {
-    if (open === 'settings' && at('#preview')?.dataset.busy) void call('sidecar.voice_preview_stop',{}).catch(()=>{});
-    clearTimeout(packTimer); settingsEpoch++;
     open = id === open ? '' : id;
-    for (const button of caps.querySelectorAll(':scope > button')) button.setAttribute('aria-expanded', String(open === button.id));
+    for (const button of caps.querySelectorAll(':scope > button[aria-expanded]')) button.setAttribute('aria-expanded', String(open === button.id));
     details.hidden = !open;
     if (!open) { details.replaceChildren(); present(); return; }
     if (current) { queue.unshift(current); dismiss(); }
@@ -113,91 +110,7 @@
       }
     }
   }
-  function acceptConfig(data) {
-    if (!data?.config) return;
-    sensingReady = !!data.packs?.some(p=>p.id==='discussion' && p.ready);
-    voiceConfig = data.config;
-    aec = voiceConfig.aec;
-  }
-  async function voiceSettings(op = 'voice_settings', args = {}) {
-    const epoch = ++settingsEpoch;
-    clearTimeout(packTimer);
-    const host = at('#voice-prefs');
-    if (!host) return;
-    const current = () => !disposed && epoch === settingsEpoch && open === 'settings' && host.isConnected;
-    const size = n => n >= 1e9 ? `${(n/1e9).toFixed(2)} GB` : `${Math.ceil(n/1e6)} MB`;
-    const controls = ['#aec','#engine','#local-only','#commands'];
-    for (const el of details.querySelectorAll('#voice-prefs button, #voice-prefs select, #voice-prefs input, #aec')) el.disabled = true;
-    try {
-      const data = await call(`sidecar.${op}`, args);
-      if (!current()) return;
-      if (!data.config || !data.packs) { host.textContent = '此版本不支持资源管理'; at('#aec').disabled = !!active; return; }
-      acceptConfig(data);
-      const { config, packs, transfer } = data;
-      const running = transfer?.running;
-      const scroll = details.scrollTop;
-      host.innerHTML = `<label class="row">仅本地转写<input type="checkbox" id="local-only"></label>
-        <label class="row">单人通话指令<input type="checkbox" id="commands"></label>
-        <label for="engine">回复播报</label><select id="engine"></select>
-        <p id="voice-help"></p><button id="preview">试听声音</button><h3>本机模型</h3><div id="pack-list"></div>
-        <p id="transfer" role="status"></p>`;
-      const select = at('#engine');
-      for (const [id,label] of [['off','关闭 · 保留文字回复'], ...packs.filter(p => !['asr','discussion'].includes(p.id)).map(p=>[p.id,p.label]), ['external','外部 Tensa · 127.0.0.1:8420']]) {
-        const option = document.createElement('option'); option.value = id; option.textContent = label; select.append(option);
-      }
-      select.value = config.tts;
-      at('#local-only').checked = config.transcribe_only;
-      at('#commands').checked = config.commands;
-      at('#aec').checked = config.aec;
-      for (const id of controls) {
-        const el = at(id);
-        el.disabled = !!active || (config.transcribe_only && id !== '#local-only');
-        el.onchange = () => void voiceSettings('voice_save',{tts:select.value,commands:at('#commands').checked,transcribe_only:at('#local-only').checked,aec:at('#aec').checked});
-      }
-      const selected = packs.find(p=>p.id===config.tts);
-      const hint = config.transcribe_only ? '仅转写，不向模型提交语音，不播报。' : config.tts === 'external' ? '播报内容会发送至本机 Tensa 服务。' : config.tts === 'off' ? '语音输入，文字回复。' : selected?.ready ? '下次通话使用所选声音。' : '尚未下载所选声音，通话时仅文字回复。';
-      at('#voice-help').textContent = hint + (config.tts === 'cosy' && !data.reference ? ' 首次双流需要参考音色，请准备 Piper 或先使用一次 VoxCPM2。' : '');
-      const preview=at('#preview');
-      preview.disabled=!!active || !!running || config.transcribe_only || config.tts==='off' || (config.tts!=='external' && !selected?.ready);
-      preview.onclick=async()=>{
-        if (preview.dataset.busy) { await call('sidecar.voice_preview_stop',{}).catch(()=>{}); return; }
-        preview.dataset.busy='true'; preview.textContent='停止试听';
-        for (const el of host.querySelectorAll('input,select,#pack-list button')) el.disabled=true;
-        at('#aec').disabled=true;
-        try {await call('sidecar.voice_preview',{});} catch {pop('试听失败，请检查模型、参考音色和扬声器',1);}
-        finally {if(current()) void voiceSettings();}
-      };
-      for (const pack of packs) {
-        const row = document.createElement('div'); row.className = 'row';
-        const title = document.createElement('span'); title.textContent = pack.label;
-        const info = document.createElement('small'); info.textContent = `${pack.ready?'已就绪':'未准备'} · ${size(pack.size)}`; title.append(info);
-        const action = document.createElement('button'); action.dataset.pack = pack.id;
-        if (running && transfer.pack === pack.id) {
-          action.textContent = '取消'; action.onclick = () => void voiceSettings('voice_cancel');
-          const bar = document.createElement('progress'); bar.max = pack.size; bar.value = transfer.bytes; title.append(bar);
-          info.textContent = `${Math.floor(transfer.bytes/pack.size*100)}% · ${transfer.file || '校验中'}`;
-        } else {
-          action.disabled = !!active || !!running;
-          action.textContent = pack.ready ? '校验修复' : '下载';
-          action.onclick = () => {
-            if (action.dataset.confirm === 'yes') return void voiceSettings('voice_prepare',{pack:pack.id,confirmed:true});
-            action.dataset.confirm = 'yes'; action.textContent = '确认下载';
-            at('#transfer').textContent = `缺失或损坏时将从模型源下载 ${pack.label}（最多 ${size(pack.size)}），保存到插件数据目录。`;
-          };
-        }
-        row.append(title,action); at('#pack-list').append(row);
-      }
-      at('#transfer').textContent = transfer?.message || (active ? '挂断后可更换引擎、准备模型。' : running ? '下载中，关闭设置不影响后台任务。' : '更改自动保存。单人指令支持“挂断电话”“停止播报”“麦克风静音”。');
-      if(data.invalid) at('#transfer').textContent='语音配置无效，请重新选择播报方式并保存。';
-      details.scrollTop = scroll;
-      if (running) packTimer = setTimeout(()=>void voiceSettings(),750);
-    } catch {
-      if (!current()) return;
-      host.textContent = '操作失败，请检查存储权限或当前通话状态。';
-      const btn=document.createElement('button');btn.textContent='重试';btn.onclick=()=>void voiceSettings();host.append(btn);
-    }
-  }
-  let scene = null, sceneTimer, sensingReady=false, pendingVoice=null;
+  let scene = null, sceneTimer, pendingVoice=null;
   const clock = seconds => seconds == null ? '' : `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
   function acceptScene(next) {
     if (disposed || !Number.isSafeInteger(next?.epoch) || next.epoch < (scene?.epoch ?? 0)) return;
@@ -250,12 +163,17 @@
   function renderScene(){
     details.innerHTML=`<h3>当前行为 · 自动判断</h3><p id="scene-reason"></p><p id="scene-privacy"></p><p id="scene-agenda"></p><div class="scene-actions"></div><div id="scene-rules"></div>`;
     at('#scene-reason').textContent=scene?.reason || '无需预选模式。正常交流即可，识别有误时在此纠正。';
-    at('#scene-privacy').textContent=scene?.isolated ? '不带私人历史或工具。'+(scene.can_send?'仅回应明确提问或已允许的补充。':'语音仅在本机旁听。') : (active?.listenOnly?'仅本地转写':active&&!scene?.sensing?'当前仅按对话内容判断，未启用分声。':'可根据语义和发言关系调整，未授权不记录会议。');
+    at('#scene-privacy').textContent=scene?.isolated ? '不带私人历史或工具。'+(scene.can_send?'可点名、同人短追问和确认补充。':scene.accepts_call?'说“天工，请发表意见”即可提问，只发送点名当句。':'语音仅在本机旁听。') : (active?.listenOnly?'仅本地转写':active&&!scene?.sensing?'当前仅按对话内容判断，未启用分声。':'可根据语义和发言关系调整，未授权不记录会议。');
     const add=(where,title,fn,cls='')=>{const b=document.createElement('button'); b.textContent=title;b.className=cls;b.onclick=fn;where.append(b);return b;};
     const actions=at('.scene-actions');
     add(actions,'判断有误 · 恢复普通',()=>changeScene('personal'),'choice');
     add(actions,'多人讨论 · 先旁听',()=>changeScene('group'),'choice');
     if (!scene) return;
+    if (scene.group && active && !active.listenOnly && !scene.notes?.only) {
+      if (!scene.accepts_call || scene.share_named) add(actions,'仅回应点名',()=>changeScene('named_only'));
+      if (scene.accepts_call) add(actions,'只旁听，不发送提问',()=>changeScene('stop_sharing'));
+      if (!scene.share_named) add(actions,'本次允许同人短追问和举手补充',()=>changeScene('share_named'));
+    }
     if (scene.meeting){
       add(actions,'结束会议',()=>changeScene('end'));
       const info=at('#scene-agenda');info.textContent=scene.reminder||'会议仅临时进行，不保存录音和纪要。';
@@ -301,26 +219,15 @@
     }
   }
   function renderDetails() {
-    const locked = active ? 'disabled' : '';
     if (open === 'mode') {
       renderScene();
-    } else if (open === 'settings') {
-      details.innerHTML = `<h3>语音设置</h3><label class="row">回声消除 / 外放打断<input id="aec" type="checkbox" ${locked}></label>
-        <p>${active ? '回声消除需挂断后修改。' : '开启后可插话，设备失步时自动退回半双工。'}</p><p>声纹仅用于本次区分发言人，不作为授权依据。</p>`;
-      if (active) {
-        details.insertAdjacentHTML('afterbegin', `<label for="input-device">音频输入设备</label>
-          <select id="input-device" disabled><option value="">跟随系统默认</option></select>
-          <div class="row"><button id="refresh-devices">刷新列表</button><button id="retry-input">重试拾音</button></div>
-          <p id="device-hint" role="status"></p>`);
-        details.prepend(details.querySelector('h3'));
-        bindDevices(active);
-      }
-      details.insertAdjacentHTML('beforeend','<section id="voice-prefs">读取本地设置…</section>');
-      void voiceSettings();
-      at('#aec').checked = aec;
-      at('#aec').onchange = e => { aec = e.target.checked; };
     } else if (open === 'signal') {
       details.innerHTML = '<h3>本次通话</h3><p id="counts"></p><div id="asr-detail" hidden></div><div id="people"></div>' + (discussion ? '<p>可修改本次通话的发言人名称。未确认与重叠片段不强行归属。</p>' : '');
+      details.insertAdjacentHTML('beforeend', `<h3>本次输入设备</h3>
+        <select id="input-device" aria-label="音频输入设备" disabled><option value="">跟随系统默认</option></select>
+        <div class="row"><button id="refresh-devices">刷新列表</button><button id="retry-input">重试拾音</button></div>
+        <p id="device-hint" role="status"></p>`);
+      bindDevices(active);
       renderCaption(active);
       updatePeople();
     } else if (open === 'tasks') {
@@ -331,20 +238,9 @@
         <h3>工具与上下文</h3>
         <p>仅使用本次对话和你选择的资料，不自动扫描工作区或其他会话。</p>
         <button class="choice" id="compact">立即整理上下文<small>使用当前对话模型生成摘要，保留原始历史</small></button>
-        <label class="row"><input id="idle-auto" type="checkbox">空闲 30 分钟后自动整理</label>
-        <p>上下文达到窗口一半且有多轮历史时仅执行一次，会消耗模型额度。关闭后仅提醒。通话期间不启动。</p>
         <p id="task-note"></p>`;
       const managerNote = managerStatus();
       at('#task-note').textContent = attention.maintenance ? '正在整理上下文…' : [attention.notice, managerNote].filter(Boolean).join(' ');
-      const auto = at('#idle-auto');
-      auto.checked = !!attention.auto;
-      auto.disabled = !connected;
-      auto.onchange = async () => {
-        auto.disabled = true;
-        try { showAttention(await call('sidecar.chat_auto',{enabled:auto.checked})); }
-        catch { auto.checked = !!attention.auto; pop('保存自动整理设置失败',0); }
-        finally { auto.disabled = false; }
-      };
       at('#compact').disabled = !connected || !marker.model || !!active || !!chatJob || !!attention.maintenance;
       at('#compact').onclick = async () => {
         toggle('');
@@ -420,10 +316,10 @@
       label.append(input); at('#people').append(label);
     }
   }
-  for (const button of caps.querySelectorAll(':scope > button')) button.onclick = () => toggle(button.id);
+  for (const button of caps.querySelectorAll(':scope > button[aria-expanded]')) button.onclick = () => toggle(button.id);
   function outside(event) { if (open && !event.composedPath().includes(caps)) toggle(''); }
   function escape(event) {
-    if (event.key !== 'Escape' || event.isComposing) return;
+    if (event.key !== 'Escape' || event.isComposing || !event.composedPath().includes(pluginRoot.host)) return;
     if (open || current) { event.stopPropagation(); if (open) toggle(''); else dismiss(); }
   }
   document.addEventListener('pointerdown', outside, true);
@@ -572,7 +468,7 @@
     if (changed || !state.micOnline) clearCaption(state);
     controls();
     if (recovered) pop(micMuted ? '麦克风已连接，仍保持静音' : '麦克风已连接', 2);
-    if (open === 'settings') at('#device-hint').textContent = state.micOnline
+    if (open === 'signal') at('#device-hint').textContent = state.micOnline
       ? '输入设备已连接。' : '请检查权限或切换设备，系统会自动重试。';
   }
   async function poll(state) {
@@ -641,25 +537,23 @@
   }
   async function start() {
     if (active || disposed) return;
-    const sense=!!at('#sense')?.checked;
-    const share_named=!!at('#share-named')?.checked;
-    // 确认框打开期间暂存的旧通话提示不应覆盖新卡片。
     const ended = queue.findIndex(item => item.key === 'call-ended');
     if (ended !== -1) queue.splice(ended,1);
+    if (current?.key === 'call-ended') dismiss();
     toggle('');
-    const state = {micRevision:0, listenOnly:!marker.model || !!voiceConfig?.transcribe_only, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
+    const state = {micRevision:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
     active = state;
     find('#call-mode').textContent = state.listenOnly ? '仅本地转写' : discussion ? '多人讨论 · 按需回答' : '语音通话';
     elapsed.textContent = '00:00';
     drawLevels(state.levels);
     showCall(); controls(); renderCaption(state); refresh();
-    // 确认按钮已移除。在本次点击内恢复输入焦点，不在轮询或识别回调中抢焦点。
+    // 在用户点击时恢复输入焦点，轮询不抢焦点。
     input.focus?.();
     try {
-      const result = await call('sidecar.start',{owner:state.owner,aec,discussion:discussion&&!scene,sense,share_named,listen_only:state.listenOnly,speaker_muted:speakerMuted});
+      const result = await call('sidecar.start',{owner:state.owner,discussion:discussion&&!scene,listen_only:state.listenOnly,speaker_muted:speakerMuted});
       if(live(state)) acceptScene(result.scene);
       if (result.missing) {
-        if (live(state)) { stop('请先准备基础识别资源，多人讨论还需分声模型',true); toggle('settings'); }
+        if (live(state)) { stop('请先准备 Qwen3-ASR 1.7B，多人讨论还需分声资源',true); openSettings(); }
         return;
       }
       if (result.listen_only && live(state)) { state.listenOnly=true; find('#call-mode').textContent='仅本地转写'; controls(); }
@@ -669,17 +563,8 @@
   }
   function toggleVoice() {
     if (active) return stop();
-
-    const speak = marker.model && !voiceConfig?.transcribe_only;
-    toggle('confirm');
-    details.innerHTML = `<h3>开启语音对话？</h3><p>请先取得在场人员同意。不保存原始录音。${speak?'普通发言会提交给所选模型并保存在主对话，回复可能外放。':'仅本地转写，不发送模型。'}</p>
-      <label class="row">本次自动区分发言人<input type="checkbox" id="sense" ${sensingReady?'checked':'disabled'}></label>
-      <p>${sensingReady?'仅在本机区分本次发言人。识别需要多段发言，可能误判；已知多人在场请先在状态栏选择旁听。':'未准备多人分声，不能按声音区分旁人。多人在场请先下载分声模型或选择旁听。'}</p>
-      ${speak?'<label class="row">允许发送多人点名提问、同人短追问和同意补充的问题给所选模型<input type="checkbox" id="share-named"></label>':''}
-      <div class="row"><button>取消</button><button>已告知并同意，开启</button></div>`;
-    details.querySelector('button').onclick = () => toggle('');
-    details.querySelector('button:last-child').onclick = start;
-  };
+    void start();
+  }
   const releases = [];
   proxy.style.flex = '1 1 0%'; proxy.style.minHeight = '0';
   const rename = () => {
@@ -691,7 +576,7 @@
   for (const key of ['storage','tiangong:local-bot-display-name']) {
     window.addEventListener(key,rename); releases.push(()=>window.removeEventListener(key,rename));
   }
-  let chatJob = null, chatTimer, connected = false, defaultModel = "", failed = false, models = [], usage;
+  let chatJob = null, chatTimer, connected = false, failed = false, usage;
   let attention = {}, reading = false, attentionTimer;
   let managerAvailable = false, managerAttached = false, managerTools = [];
   function managerStatus() {
@@ -755,20 +640,56 @@
     document.removeEventListener('visibilitychange',acknowledge);
   });
   const input = BotInput.mount(find('#input'),{
-    marker, send:submit, stop:cancel, voice:toggleVoice, selectModel, notify:pop, refresh,
+    marker, send:submit, stop:cancel, voice:toggleVoice, notify:pop, refresh,
+    ui:typeof starsUI === 'undefined' ? undefined : starsUI,
+    back:() => back(),
   });
   function refresh() {
     if (disposed) return;
     if (active) renderCall(active);
-    input.update({isolated:!!scene?.isolated, busy:!!chatJob || !!attention.maintenance, connected, talking:!!active, lockModel:!!active && !active.listenOnly, models, usage,
+    input.update({isolated:!!scene?.isolated, busy:!!chatJob || !!attention.maintenance, connected, talking:!!active, usage,
       status:attention.maintenance ? "整理上下文中" : failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model ? '仅转写' : undefined,
     });
   }
-  function selectModel(id) {
-    marker.model = id || defaultModel;
-    if (!marker.model) pop("请在天工设置中配置默认对话模型，或选择可用模型", 1);
-    refresh();
+  function applyModel(view) {
+    marker.model = view.selected_model || (view.missing_model ? '' : view.default_model || '');
+    marker.effort = view.effort || 'medium';
   }
+  // 只接受变更通知，模型和强度必须从本插件的侧车读取。
+  async function reloadSettings() {
+    try {
+      const view = await call('sidecar.chat_settings',{});
+      if (!disposed) { applyModel(view); refresh(); }
+    } catch { pop('设置读取失败，请重新打开中枢',1); }
+  }
+  window.addEventListener('tiangong:local-bot-settings', reloadSettings);
+  releases.push(()=>window.removeEventListener('tiangong:local-bot-settings',reloadSettings));
+
+  // 主线没有插件设置导航 API；限定为同一工作台的设置入口和本插件的 Radix 页签。
+  let stopNavigation;
+  function openSettings() {
+    toggle('');
+    stopNavigation?.();
+    const buttons = marker.closest('[data-workbench-body]')?.querySelectorAll(':scope > aside button:not(:disabled)') || [];
+    const targets = Array.from(buttons).filter(el=>el.textContent.trim()==='设置');
+    const help = () => pop('请从侧栏打开「设置 → 天工·中枢」',1);
+    if (targets.length !== 1) return help();
+    const select = () => {
+      const tabs = document.querySelectorAll('[role="tablist"] [role="tab"][id$="-trigger-plugin:local-bot"]');
+      if (tabs.length !== 1) return;
+      const tab = tabs[0];
+      stopNavigation();
+      tab.focus(); // Radix 自动激活聚焦的页签
+    };
+    const observer = new MutationObserver(select);
+    const timeout = setTimeout(()=>{ stopNavigation(); help(); },3000);
+    stopNavigation = () => { clearTimeout(timeout); observer.disconnect(); };
+    observer.observe(document.body,{childList:true,subtree:true});
+    targets[0].click();
+    select();
+  }
+  at('#settings').onclick = openSettings;
+  releases.push(()=>stopNavigation?.());
   async function interruptJob(job,state){
     if(job.interrupting || job.cancel || !job.turn) return;
     job.interrupting=true;
@@ -886,11 +807,12 @@
       const pending = view.attention?.compressing ? "正在整理上下文…" : view.using_tools ? '正在处理后台工作…' : '正在回答…';
       job.row.lastChild.textContent = stopped ? '已停止' : view.failed ? '回答失败，请检查模型配置和网络' : view.text || (view.busy ? pending : '未收到正文');
       if (follow) history.scrollTop = history.scrollHeight;
-      // 附加资料或查询工作不等于同意向周围的人播报；本轮只展示文字。
+      // 单人通话的资料回答只允许本机原生引擎朗读，不走前端文字回传。
       job.privateContext=!!view.private_context;
-      if (view.private_context && job.voice && job.voice.playback === job) {
+      const localReply = job.nativeSpeech && view.attachment_speech === true;
+      if (job.privateContext && !localReply && job.voice && job.voice.playback === job) {
         stopSpeech(job);
-        pop('本轮涉及附件或后台工作，仅显示文字，不外放');
+        pop('本轮涉及资料或后台工作，仅显示文字，不影响后续普通回复的播报。');
       }
       if (!job.nativeSpeech) updateSpeech(job,view);
       if (view.busy) { chatTimer = setTimeout(()=>watch(job),85); return; }
@@ -909,7 +831,7 @@
     void submit(next.text,next.state,next.turn,next.event);
   }
   async function submit(text,state,turn,event={}) {
-    if (!marker.model || disposed || (state && !live(state))) return false;
+    if (!marker.model || disposed || !marker.isConnected || (state && !live(state))) return false;
     if(state && event.epoch && event.epoch!==scene?.epoch){cancelAudio(state,turn);return false;}
     if (attention.maintenance) { if(state)cancelAudio(state,turn);pop("正在整理上下文，请稍后发送",1); return false; }
     if (chatJob) {
@@ -959,17 +881,13 @@
     }
   }
   refresh();
-  releases.push(()=>{clearTimeout(packTimer);if(at('#preview')?.dataset.busy) void call('sidecar.voice_preview_stop',{}).catch(()=>{});});
-  call('sidecar.voice_settings',{}).then(data=>{if (!disposed && !settingsEpoch) acceptConfig(data);}).catch(()=>{});
   call('sidecar.chat_open',{}).then(view=>{
     if (disposed) return;
     acceptScene(view.scene); usage = view.usage; connected = true; updateManager(view);
-    models = view.models;
-    defaultModel = view.default_model || "";
-    marker.model = view.selected_model || (view.missing_model ? "" : defaultModel);
+    applyModel(view);
     if (view.model_unavailable) pop("天工模型服务不可用，当前仅本地转写", 1);
-    else if (view.missing_model) pop("原模型已不可用，请重新选择。当前仅本地转写", 1);
-    else if (!marker.model) pop("请在天工设置中配置默认对话模型，或选择可用模型", 1);
+    else if (view.missing_model) pop("原模型已不可用，请在中枢设置中重新选择。当前仅本地转写", 1);
+    else if (!marker.model) pop("请在「设置 → 天工·中枢」选择对话模型", 1);
 
     for (const item of view.history) {
       const row = line(item.role,item.text);

@@ -8,6 +8,8 @@ struct Profile {
     center: Vec<f32>,
     last: u64,
     hits: u32,
+    required: u32,
+    last_turn: u64,
     ms: u64,
     id: usize,
 }
@@ -39,7 +41,17 @@ impl People {
             self.profiles.len() - self.known,
         )
     }
-    fn observe(&mut self, v: Vec<f32>, start: u64, end: u64) -> usize {
+    fn observe(&mut self, v: Vec<f32>, start: u64, end: u64, turn: u64) -> usize {
+        // 匹配、更新和新建分开判断。宁可暂不归属，也不因一次远场变声重复编号。
+        const STRONG: f32 = 0.68;
+        const WEAK: f32 = 0.66;
+        const NEW: f32 = 0.63;
+        if end.saturating_sub(start) < 1200
+            || !v.iter().all(|x| x.is_finite())
+            || cosine(&v, &v) < 0.99
+        {
+            return 0;
+        }
         self.counts(start);
         let mut scores: Vec<_> = self
             .profiles
@@ -49,13 +61,25 @@ impl People {
             .collect();
         scores.sort_by(|a, b| b.0.total_cmp(&a.0));
         if let Some(&(best, i)) = scores.first()
-            && best >= 0.68
+            && best >= NEW
         {
-            if scores.get(1).is_some_and(|s| best - s.0 < 0.045) {
+            if scores.get(1).is_some_and(|s| best - s.0 < 0.08) {
                 return 0;
             }
             let p = &mut self.profiles[i];
-            if start < p.last {
+            if start < p.last || best < WEAK {
+                return 0;
+            }
+            // 一次端点检测可能被切成多个区间，不能用同一次发言反复确认。
+            if p.last_turn == turn {
+                return p.id;
+            }
+            if best < STRONG {
+                // 弱匹配只能延续已确认编号，不能训练中心或增加确认次数。
+                if p.id != 0 && start.saturating_sub(p.last) < 60000 {
+                    p.last = end;
+                    return p.id;
+                }
                 return 0;
             }
             p.center = unit(
@@ -66,15 +90,24 @@ impl People {
                     .collect(),
             );
             p.last = end;
+            p.last_turn = turn;
             p.ms += end - start;
             p.hits += 1;
-            if p.id == 0 && p.hits >= 2 && p.ms >= 3000 {
+            if p.id == 0 && p.hits >= p.required && p.ms >= 3000 {
                 self.known += 1;
                 p.id = self.known;
             }
             return p.id;
         }
+        // 与已有声音仍有相似之处时，需要三段独立发言再确认；明显不同的声音沿用两段。
+        let required = if scores.first().is_some_and(|(score, _)| *score >= 0.36) {
+            3
+        } else {
+            2
+        };
         self.profiles.push(Profile {
+            required,
+            last_turn: turn,
             center: v,
             last: end,
             hits: 1,
@@ -169,7 +202,6 @@ impl Diarizer {
     pub fn decode(
         &mut self,
         asr: &Asr,
-        full_text: &str,
         x: &[f32],
         end: u64,
         echo: impl Fn(&str) -> bool,
@@ -177,10 +209,13 @@ impl Diarizer {
         let spans = self.regions(x)?;
         let mut parts = vec![];
         for &(a, b, overlap) in &spans {
-            let text = if spans.len() == 1 {
-                full_text.to_owned()
+            // 先分段再转写，避免完整解码后又为每个说话人重复推理。
+            let text = if overlap {
+                String::new()
+            } else if spans.len() == 1 {
+                asr.text(x)
             } else {
-                asr.text(&[&[0.; 3200], &x[a..b]].concat())
+                asr.text(&x[a..b])
             };
             if echo(&text) {
                 return Ok(None);
@@ -190,6 +225,9 @@ impl Diarizer {
         let start = end.saturating_sub(x.len() as u64 / 16);
         let mut rows = vec![];
         for (a, b, overlap, text) in parts {
+            if text.trim().is_empty() && !overlap {
+                continue;
+            }
             let audio = &x[a..b];
             let mut label = "S?".to_string();
             if overlap {
@@ -204,14 +242,12 @@ impl Diarizer {
                 let v = self.embed(audio)?;
                 let id = self
                     .people
-                    .observe(v, start + a as u64 / 16, start + b as u64 / 16);
+                    .observe(v, start + a as u64 / 16, start + b as u64 / 16, end);
                 if id > 0 {
                     label = format!("S{id}");
                 }
             }
-            if !text.is_empty() {
-                rows.push((label, text));
-            }
+            rows.push((label, text));
         }
         Ok(Some(rows))
     }
@@ -227,83 +263,132 @@ pub struct Meeting {
     pub follow_until: u64,
     last_addressed: Option<String>,
 }
-pub fn direct(t: &str) -> bool {
-    let t = t.trim_start_matches("请问");
-    if ["天工", "小助手", "bot", "BOT"].iter().any(|prefix| {
-        t.strip_prefix(prefix).is_some_and(|r| {
-            r.is_empty()
-                || [
-                    "你",
-                    "在吗",
-                    "你好",
-                    "请",
-                    "给",
-                    "帮",
-                    "说",
-                    "讲",
-                    "总结",
-                    "能",
-                    "来",
-                    "怎么",
-                    "为什么",
-                    "是否",
-                    "如何",
-                    "我想",
-                    "查",
-                    "分析",
-                    "解释",
-                    "介绍",
-                    "有什么",
-                    "回答",
-                    "提醒",
-                    "继续",
-                    "这个",
-                    "那个",
-                    "几点",
-                    "看",
-                    "等一下",
-                    "先",
-                    "接下来",
-                    "开始",
-                    "停止",
-                    "暂停",
-                    "今天",
-                    "现在",
-                    "我们",
-                    "还有",
-                    "把",
-                    "这次",
-                    "接着",
-                    "主持",
-                ]
-                .iter()
-                .any(|verb| r.starts_with(verb))
-        })
-    }) {
-        return true;
-    }
+// 仅在句首呼叫 + 明确请求时校正同音字。不对整段转写做字符串替换。
+fn request(t: &str) -> Option<(&str, &str)> {
     let name = t
-        .trim_start_matches(['那', '个', '喂', '诶', '哎'])
-        .trim_start_matches("请问");
-    ["天空", "天宫", "天公", "天功", "天攻"].iter().any(|s| {
-        name.strip_prefix(s).is_some_and(|r| {
-            [
-                "你",
-                "在吗",
-                "请",
-                "给我",
-                "给大家",
-                "帮我",
-                "总结",
-                "发表",
-                "说说",
-                "里怎么看",
-                "里有什么想说",
-            ]
-            .iter()
-            .any(|p| r.starts_with(p))
-        })
-    })
+        .trim_start_matches(['嗯', '喂', '诶', '哎', '啊'])
+        .trim_start_matches("那个")
+        .trim_start_matches("那")
+        .trim_start_matches("好的")
+        .trim_start_matches("请问")
+        .trim_start_matches("请");
+    let prefix = [
+        "天工",
+        "小助手",
+        "bot",
+        "BOT",
+        "天空",
+        "天宫",
+        "天公",
+        "天功",
+        "天攻",
+    ]
+    .into_iter()
+    .find(|prefix| name.starts_with(prefix))?;
+    let rest = &name[prefix.len()..];
+    let exact = matches!(prefix, "天工" | "小助手" | "bot" | "BOT");
+    let strong = [
+        "你",
+        "您",
+        "在吗",
+        "在不在",
+        "还在吗",
+        "请",
+        "给我",
+        "给大家",
+        "帮我",
+        "帮忙",
+        "总结",
+        "概括",
+        "发表",
+        "发言",
+        "说说",
+        "说一下",
+        "讲一下",
+        "谈谈",
+        "谈一下",
+        "来讲",
+        "来谈",
+        "来评价",
+        "来说",
+        "来分析",
+        "来总结",
+        "补充",
+        "分析一下",
+        "评价一下",
+        "回答一下",
+        "也说",
+        "也来",
+        "里怎么看",
+        "里有什么想说",
+        "里也说说",
+    ];
+    let other = [
+        "给",
+        "帮",
+        "说",
+        "讲",
+        "能",
+        "来",
+        "怎么",
+        "为什么",
+        "是否",
+        "如何",
+        "我想",
+        "查",
+        "分析",
+        "解释",
+        "介绍",
+        "有什么",
+        "回答",
+        "提醒",
+        "继续",
+        "这个",
+        "那个",
+        "几点",
+        "看",
+        "等一下",
+        "先",
+        "接下来",
+        "开始",
+        "停止",
+        "暂停",
+        "今天",
+        "现在",
+        "我们",
+        "还有",
+        "把",
+        "这次",
+        "接着",
+        "主持",
+    ];
+    (strong.iter().any(|p| rest.starts_with(p))
+        || (exact && (rest.is_empty() || other.iter().any(|p| rest.starts_with(p)))))
+    .then_some((prefix, rest))
+}
+pub fn direct(t: &str) -> bool {
+    request(t).is_some()
+}
+pub fn normalize_call(raw: &str) -> String {
+    let compact: String = raw.chars().filter(|c| c.is_alphanumeric()).collect();
+    let Some((prefix, rest)) = request(&compact) else {
+        return raw.to_owned();
+    };
+    if matches!(prefix, "小助手" | "bot" | "BOT") {
+        return raw.to_owned();
+    }
+    // 只修正呼叫部分，保留提问中的标点和空格。
+    let skip = compact.chars().count() - rest.chars().count();
+    let offset = raw
+        .char_indices()
+        .filter(|(_, c)| c.is_alphanumeric())
+        .nth(skip - 1)
+        .map_or(raw.len(), |(i, c)| i + c.len_utf8());
+    let body = &raw[offset..];
+    if rest.starts_with("里") && body.starts_with('里') {
+        return format!("天工你{}", &body['里'.len_utf8()..]);
+    }
+    format!("天工{body}")
 }
 impl Meeting {
     pub fn tick(&mut self, now: u64) -> bool {
@@ -410,5 +495,109 @@ impl Meeting {
             self.due = Some(end + 1500)
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+    #[test]
+    fn ambiguous_and_split_audio_cannot_inflate_speaker_count() {
+        let mut people = People::default();
+        let a = vec![1., 0., 0.];
+        let b = vec![0., 1., 0.];
+        assert_eq!(people.observe(a.clone(), 0, 1600, 3300), 0);
+        assert_eq!(people.observe(a.clone(), 1600, 3300, 3300), 0);
+        assert_eq!(people.observe(a, 3500, 5200, 5200), 1);
+        assert_eq!(people.observe(b.clone(), 5300, 7000, 7000), 0);
+        assert_eq!(people.observe(b, 7100, 8700, 8700), 2);
+        for (v, id) in [
+            (unit(vec![0.67, 0., 0.74]), 1),
+            (unit(vec![0.64, 0., 0.77]), 0),
+            (unit(vec![1., 1., 0.]), 0),
+            (vec![0.; 3], 0),
+            (vec![f32::NAN; 3], 0),
+        ] {
+            assert_eq!(people.observe(v, 9000, 11000, 11000), id);
+        }
+        assert_eq!(people.counts(12000), (2, 2, 0));
+        assert_eq!(people.counts(80000), (2, 0, 0));
+    }
+    #[test]
+    fn normalize_only_when_addressed() {
+        for raw in [
+            "天工，发表一下意见",
+            "天宫，你怎么看",
+            "天空帮我们总结一下",
+            "那个，天宫里怎么看",
+            "请天工发言",
+            "天公请谈谈你的看法",
+        ] {
+            let corrected = normalize_call(raw);
+            assert!(corrected.starts_with("天工"), "{raw}");
+            assert!(direct(
+                &corrected
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+            ));
+        }
+        for raw in [
+            "今天天空很蓝",
+            "天空有什么颜色",
+            "天空在下雨",
+            "天宫空间站",
+            "天宫里有谁",
+            "天哥你怎么看",
+            "他说天工请发言",
+            "天工空间站今天过境",
+            "你觉得天工怎么样",
+        ] {
+            assert_eq!(normalize_call(raw), raw);
+            assert!(!direct(raw), "{raw}");
+        }
+        assert_eq!(
+            normalize_call("天宫，请解释天空为什么是蓝色的"),
+            "天工，请解释天空为什么是蓝色的"
+        );
+    }
+    #[test]
+    #[ignore = "requires local ASR models and 16k mono multi-voice fixtures"]
+    fn native_speaker_variations() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var_os("LOCAL_BOT_TEST_VOICE").unwrap());
+        let base = std::path::PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").unwrap());
+        let mut d = Diarizer::new(&root)?;
+        let asr = Asr::new(&root)?;
+        let mut confirmed = 0;
+        let mut end = 0;
+        for (voice, n) in (0..12)
+            .flat_map(|n| [(0, n), (1, n)])
+            .chain((0..4).map(|n| (2, n)))
+        {
+            let mut reader = hound::WavReader::open(base.join(format!("{voice}-{n}.wav")))?;
+            let x: Vec<_> = reader
+                .samples::<i16>()
+                .map(|v| v.unwrap() as f32 / 32768.)
+                .collect();
+            end += 4500;
+            let rows = d.decode(&asr, &x, end, |_| false)?.unwrap();
+            let counts = d.people.counts(end);
+            // 第一轮各产生一个候选；第二轮按发言次序逐个确认。
+            if n == 1 && voice == 0 {
+                assert_eq!(counts, (1, 1, 1));
+            } else if voice < 2 && n > 0 {
+                assert_eq!(counts, (2, 2, 0));
+            }
+            for (id, _) in rows {
+                if id.starts_with('S') && id != "S?" {
+                    assert_eq!(id, format!("S{}", voice + 1), "voice {voice}, phrase {n}");
+                    confirmed += 1;
+                }
+            }
+        }
+        assert_eq!(d.people.counts(end), (3, 3, 0));
+        assert!(confirmed >= 22);
+        println!("stable two voices, third joined: {confirmed} labeled segments");
+        Ok(())
     }
 }

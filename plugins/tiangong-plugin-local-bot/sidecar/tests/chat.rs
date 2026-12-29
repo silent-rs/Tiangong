@@ -287,6 +287,39 @@ async fn finish(c: &mut Client, turn: Value) -> Value {
     }
 }
 #[tokio::test]
+async fn settings_do_not_open_history_and_survive_restart_before_first_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::start(dir.path()).await;
+    c.catalog = json!([{"id":"key:a","name":"测试","is_default":true,"capabilities":["chat"]}]);
+    let view = c.call("chat_settings", json!({})).await;
+    assert!(view.get("history").is_none() && view.get("text").is_none());
+    assert_eq!(view["default_model"], "key:a");
+    for args in [
+        json!({"model":"key:a","effort":"bad"}),
+        json!({"model":"missing","effort":"low"}),
+    ] {
+        assert_eq!(
+            c.response("chat_save_settings", args).await["success"],
+            false
+        );
+    }
+    c.call(
+        "chat_save_settings",
+        json!({"model":"key:a","effort":"high"}),
+    )
+    .await;
+    assert!(c.calls.is_empty());
+    let catalog = c.catalog.clone();
+    c.close().await;
+    let mut c = Client::start(dir.path()).await;
+    c.catalog = catalog;
+    let view = c.call("chat_open", json!({})).await;
+    assert_eq!(view["selected_model"], "key:a");
+    assert_eq!(view["effort"], "high");
+    assert_eq!(view["history"], json!([]));
+    c.close().await;
+}
+#[tokio::test]
 async fn project_requests_use_only_private_chat_and_explicit_attachments() {
     timeout(Duration::from_secs(12), async {
         let dir = tempfile::tempdir().unwrap();
@@ -526,8 +559,9 @@ async fn late_manager_injection_waits_for_next_private_turn() {
 async fn private_voice_settings_survive_restart_without_starting_capture() {
     let dir = tempfile::tempdir().unwrap();
     let mut client = Client::start(dir.path()).await;
-    let cfg = json!({"tts":"off","aec":false,"commands":false,"transcribe_only":true});
-    assert_eq!(client.call("voice_save", cfg.clone()).await["config"], cfg);
+    let cfg = json!({"tts":"off","aec":true,"commands":true,"transcribe_only":true,"sense":true});
+    let prefs = json!({"tts":"off","transcribe_only":true});
+    assert_eq!(client.call("voice_save", prefs).await["config"], cfg);
     assert_eq!(
         client
             .response("voice_prepare", json!({"pack":"asr"}))

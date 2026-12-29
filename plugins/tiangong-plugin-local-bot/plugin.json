@@ -14,6 +14,7 @@
   "resources": ["app"],
   "permissions": ["bridge.call", "sidecar.invoke", "model.list", "model.invoke"],
   "ui": {"sandbox": "shadow", "contributions": [
+    {"slot":"settings.plugin-page", "id":"settings", "title":"天工·中枢", "description":"对话模型、思考强度与语音通话", "entry":"app/settings.html", "sandbox":"shadow", "context":[]},
     {"slot":"global.command", "id":"primary-chat", "title":"天工·中枢", "description":"打开 Bot 工作区", "entry":"app/sidebar.html", "context":[]},
     {"slot":"global.command", "id":"bot-workspace", "title":"天工·中枢工作区", "description":"按需显示 Bot 工作区", "entry":"app/workspace.html", "context":[]}
   ]}

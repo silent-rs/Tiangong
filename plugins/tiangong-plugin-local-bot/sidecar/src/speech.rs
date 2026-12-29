@@ -16,55 +16,105 @@ pub fn session(root: &Path, name: &str) -> Result<Session> {
         .commit_from_file(file(root, name)?)?)
 }
 
-pub struct Asr(so::OnlineRecognizer);
+use std::sync::{Arc, Mutex, mpsc};
+
+// Qwen3-ASR uses one offline recognizer per call. A bounded, best-effort preview
+// shares that instance with final decoding, never blocking the capture loop.
+pub struct Asr {
+    model: Arc<Mutex<so::OfflineRecognizer>>,
+    previews: mpsc::SyncSender<(u64, Vec<f32>)>,
+    results: mpsc::Receiver<(u64, String)>,
+    generation: u64,
+}
+pub struct Utterance {
+    generation: u64,
+    next: usize,
+}
+fn recognize(model: &so::OfflineRecognizer, x: &[f32]) -> String {
+    if x.is_empty() {
+        return String::new();
+    }
+    let stream = model.create_stream();
+    let mut padded = Vec::with_capacity(x.len() + 5600);
+    padded.resize(2400, 0.);
+    padded.extend_from_slice(x);
+    padded.resize(x.len() + 5600, 0.);
+    stream.accept_waveform(16000, &padded);
+    model.decode(&stream);
+    stream
+        .get_result()
+        .map(|r| crate::discussion::normalize_call(r.text.trim()))
+        .unwrap_or_default()
+}
 impl Asr {
     pub fn new(root: &Path) -> Result<Self> {
-        let mut cfg = so::OnlineRecognizerConfig::default();
-        let m = &mut cfg.model_config;
-        m.transducer.encoder = Some(file(root, "encoder.onnx")?);
-        m.transducer.decoder = Some(file(root, "decoder-fp32.onnx")?);
-        m.transducer.joiner = Some(file(root, "joiner.onnx")?);
-        m.tokens = Some(file(root, "tokens.txt")?);
-        m.num_threads = 2;
+        ensure!(
+            crate::resources::ready(root, "asr"),
+            "请先准备 Qwen3-ASR 1.7B"
+        );
+        let mut cfg = so::OfflineRecognizerConfig::default();
+        cfg.feat_config.feature_dim = 128;
+        cfg.model_config.num_threads = 4;
+        cfg.model_config.provider = Some("cpu".into());
         cfg.decoding_method = Some("greedy_search".into());
-        Ok(Self(
-            so::OnlineRecognizer::create(&cfg).context("Zipformer 初始化失败")?,
-        ))
+        cfg.model_config.qwen3_asr = so::OfflineQwen3ASRModelConfig {
+            conv_frontend: Some(file(root, "qwen3-asr/conv_frontend.onnx")?),
+            encoder: Some(file(root, "qwen3-asr/encoder.int8.onnx")?),
+            decoder: Some(file(root, "qwen3-asr/decoder.int8.onnx")?),
+            tokenizer: Some(
+                root.join("models/qwen3-asr/tokenizer")
+                    .to_str()
+                    .context("分词目录编码无效")?
+                    .into(),
+            ),
+            max_total_len: 1024,
+            max_new_tokens: 320,
+            hotwords: Some("天工".into()),
+            ..Default::default()
+        };
+        let model = Arc::new(Mutex::new(
+            so::OfflineRecognizer::create(&cfg).context("Qwen3-ASR 初始化失败")?,
+        ));
+        let (previews, rx) = mpsc::sync_channel::<(u64, Vec<f32>)>(0);
+        let (tx, results) = mpsc::sync_channel(1);
+        let shared = model.clone();
+        std::thread::Builder::new()
+            .name("local-bot-asr-preview".into())
+            .spawn(move || {
+                while let Ok((id, x)) = rx.recv() {
+                    if let Ok(m) = shared.try_lock() {
+                        let _ = tx.try_send((id, recognize(&m, &x)));
+                    }
+                }
+            })?;
+        Ok(Self {
+            model,
+            previews,
+            results,
+            generation: 0,
+        })
     }
-    pub fn stream(&self) -> so::OnlineStream {
-        self.0.create_stream()
-    }
-    // Accept each capture block once. Only copy the hypothesis after a decoder step.
-    pub fn push(&self, stream: &so::OnlineStream, x: &[f32]) -> Option<String> {
-        stream.accept_waveform(16000, x);
-        if !self.0.is_ready(stream) {
-            return None;
+    pub fn stream(&mut self) -> Utterance {
+        self.generation += 1;
+        Utterance {
+            generation: self.generation,
+            next: 16000,
         }
-        Some(self.decode_ready(stream))
     }
-    fn decode_ready(&self, stream: &so::OnlineStream) -> String {
-        while self.0.is_ready(stream) {
-            self.0.decode(stream);
+    pub fn preview(&self, turn: &mut Utterance, audio: &[f32]) -> Option<String> {
+        // Do not repeatedly decode a long speech or queue obsolete partials.
+        if audio.len() >= turn.next && audio.len() <= 16000 * 8 {
+            turn.next = audio.len() + 19200;
+            let _ = self.previews.try_send((turn.generation, audio.to_vec()));
         }
-        self.0
-            .get_result(stream)
-            .map(|r| r.text.trim().to_owned())
-            .unwrap_or_default()
+        self.results
+            .try_recv()
+            .ok()
+            .filter(|(id, _)| *id == turn.generation)
+            .map(|(_, text)| text)
     }
-    pub fn finish(&self, stream: so::OnlineStream, silence_ms: usize) -> String {
-        // The endpoint detector normally already supplied the right context.
-        let padding = 9600usize.saturating_sub(silence_ms * 16);
-        if padding > 0 {
-            stream.accept_waveform(16000, &[0.; 9600][..padding]);
-        }
-        stream.input_finished();
-        self.decode_ready(&stream)
-    }
-    // Only split speaker regions require independent decoding after segmentation.
     pub fn text(&self, x: &[f32]) -> String {
-        let stream = self.stream();
-        stream.accept_waveform(16000, x);
-        self.finish(stream, 0)
+        recognize(&self.model.lock().unwrap(), x)
     }
 }
 // Whisper 80-bin Slaney log-mel, normalized last 8 seconds, left padded.

@@ -138,15 +138,14 @@ async fn protocol_and_lease() {
 #[ignore = "requires local models and fixtures"]
 fn native_roundtrip() -> Result<()> {
     let root = root();
-    let voice = tts::Voice::new(&root, false)?;
+    let mut voice = tts::Voice::load(&root)?;
     let mut pipeline = Pipeline::new(&root, &json!({}))?;
     let (ctrl, mut rx) = control();
     let mut audio = wav("dialog_single");
     audio.extend([0.; 16000]);
     let mut count = 0;
     let mut transcripts = 0;
-    let mut previews = Vec::new();
-    let mut first_ms = None;
+
     for (i, block) in audio.as_chunks::<512>().0.iter().enumerate() {
         pipeline.feed(
             &ctrl,
@@ -154,26 +153,10 @@ fn native_roundtrip() -> Result<()> {
             pipeline.origin + Duration::from_millis(i as u64 * 32),
             0,
         )?;
-        if let Some(text) = ctrl.partial.lock().unwrap().take()
-            && !text.is_empty()
-            && previews.last() != Some(&text)
-        {
-            assert!(pipeline.vad.active());
-            first_ms.get_or_insert(i * 32);
-            previews.push(text);
-        }
         while let Ok(e) = rx.try_recv() {
             if e["kind"] == "transcript" {
-                let first = first_ms.take().expect("发言中应有临时转写");
-                println!(
-                    "first={first}ms final={}ms updates={}",
-                    i * 32,
-                    previews.len()
-                );
-                assert!(first < i * 32 && previews.len() >= 2);
                 assert!(pipeline.stream.is_none());
                 transcripts += 1;
-                previews.clear();
             }
             if e["kind"] == "input" {
                 count += 1;
@@ -186,11 +169,15 @@ fn native_roundtrip() -> Result<()> {
     let text = pipeline.asr.text(&wav("s1_b"));
     assert!(text.contains("北京"));
     let mut pcm = vec![];
-    voice.stream("你好，这是天工的语音测试。", |s| {
-        pcm.extend_from_slice(s);
-        true
-    })?;
-    println!("Piper samples {}", pcm.len());
+    voice.feed(
+        "你好，这是天工的语音测试。",
+        &AtomicBool::new(false),
+        |s| {
+            pcm.extend_from_slice(s);
+            true
+        },
+    )?;
+    println!("VoxCPM2 samples {}", pcm.len());
     assert!(pcm.len() > 24000 && pcm.iter().any(|s| s.abs() > 0.01));
     Ok(())
 }
@@ -237,7 +224,7 @@ fn native_speakers() -> Result<()> {
             .flat_map(|n| wav(&format!("s{n}_{letter}")))
             .collect();
         let end = (i + 1) as u64 * 10000;
-        let rows = d.decode(&asr, &asr.text(&x), &x, end, |_| false)?.unwrap();
+        let rows = d.decode(&asr, &x, end, |_| false)?.unwrap();
         println!("{rows:?} {:?}", d.people.counts(end));
         if i > 0 {
             assert_eq!(
@@ -253,20 +240,6 @@ fn native_speakers() -> Result<()> {
     assert!(d.regions(&x)?.iter().any(|r| r.2));
     Ok(())
 }
-#[test]
-#[ignore = "requires local Tensa"]
-fn native_tensa() -> Result<()> {
-    let v = tts::Voice::new(&root(), true)?;
-    let mut n = 0;
-    v.stream("你好，我是天工。", |x| {
-        n += x.len();
-        true
-    })?;
-    println!("Tensa samples {n}");
-    assert!(n > 12000);
-    Ok(())
-}
-
 #[test]
 fn follow_up_needs_a_confirmed_speaker_and_current_consent() {
     let row = |id: &str, text: &str| vec![(id.to_owned(), text.to_owned())];
@@ -421,6 +394,7 @@ fn native_live_preview_mute_and_discussion() -> Result<()> {
         for (i, block) in utterance.as_chunks::<512>().0.iter().enumerate() {
             now += Duration::from_millis(32);
             pipeline.feed(&ctrl, block, now, 0)?;
+            thread::sleep(Duration::from_millis(32));
             if !seen
                 && ctrl
                     .partial
@@ -456,14 +430,14 @@ fn native_live_preview_mute_and_discussion() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires local Piper model"]
+#[ignore = "requires local VoxCPM2 4bit model"]
 fn native_stream_before_end() -> Result<()> {
-    let voice = tts::Voice::new(&root(), false)?;
+    let dir = root();
     let (ctrl, _notices) = control();
     let turn = ctrl.player.lock().unwrap().begin();
     let (tx, rx) = mpsc::sync_channel(4);
     let worker = ctrl.clone();
-    let handle = thread::spawn(move || synth(worker, voice, rx));
+    let handle = thread::spawn(move || synth(worker, tts::Voice::load(&dir).unwrap(), rx));
     let start = Instant::now();
     tx.send(Reply {
         turn,
@@ -480,7 +454,10 @@ fn native_stream_before_end() -> Result<()> {
         assert!(start.elapsed() < Duration::from_secs(10), "首段未产生音频");
         thread::sleep(Duration::from_millis(10));
     };
-    println!("Piper before EOF: {first} samples in {:?}", start.elapsed());
+    println!(
+        "VoxCPM2 before EOF: {first} samples in {:?}",
+        start.elapsed()
+    );
     tx.send(Reply {
         turn,
         text: "这是第二段回答。".into(),
@@ -542,9 +519,9 @@ fn native_narration_deduplicates_and_respects_backpressure_and_privacy() {
 #[test]
 #[ignore = "requires selected native pack under LOCAL_BOT_TEST_VOICE, no audio device"]
 fn native_selected_engine() -> Result<()> {
-    let mode = std::env::var("LOCAL_BOT_TEST_ENGINE")?;
+    let mode = resources::TTS;
     let start = Instant::now();
-    let mut voice = tts::Voice::load(&root(), &mode)?;
+    let mut voice = tts::Voice::load(&root())?;
     let load = start.elapsed();
     let start = Instant::now();
     let mut first = None;
@@ -555,7 +532,7 @@ fn native_selected_engine() -> Result<()> {
         "今天想先聊哪一件事？",
         "",
     ] {
-        voice.feed(42, text, &AtomicBool::new(false), |chunk| {
+        voice.feed(text, &AtomicBool::new(false), |chunk| {
             if !chunk.is_empty() {
                 first.get_or_insert(start.elapsed());
             }
@@ -576,41 +553,41 @@ fn native_selected_engine() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires local ONNX resources and verified Piper archive; no devices or network"]
-fn native_resources_without_tts() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let dir = temp.path().join("models");
-    std::fs::create_dir(&dir)?;
-    let cache = root().join("models");
-    for &(file, _, _) in models::FILES {
-        if file.ends_with(".onnx") || file == "tokens.txt" {
-            std::fs::copy(cache.join(file), dir.join(file))?;
+#[ignore = "requires Qwen3-ASR and a local 16 kHz mono speech fixture"]
+fn native_fixed_asr_preview_and_final() -> Result<()> {
+    let mut asr = speech::Asr::new(&root())?;
+    let base = PathBuf::from(
+        std::env::var_os("LOCAL_BOT_VARIATIONS").context("missing LOCAL_BOT_VARIATIONS")?,
+    );
+    let mut reader = hound::WavReader::open(base.join("0-6.wav"))?;
+    let x = reader
+        .samples::<i16>()
+        .map(|v| v.map(|s| s as f32 / 32768.))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut turn = asr.stream();
+    let started = Instant::now();
+    let mut partial = None;
+    for (i, _) in x.chunks(512).enumerate() {
+        let end = ((i + 1) * 512).min(x.len());
+        if let Some(text) = asr.preview(&mut turn, &x[..end])
+            && !text.is_empty()
+        {
+            partial = Some(text);
+            break;
         }
+        thread::sleep(Duration::from_millis(32));
     }
-    assert!(resources::ready(temp.path(), "asr"));
-    assert!(resources::ready(temp.path(), "discussion"));
-    assert!(!resources::ready(temp.path(), "piper"));
-    let _pipeline = Pipeline::new(temp.path(), &json!({"tts":"piper"}))?;
-    let archive = std::env::var("LOCAL_BOT_PIPER_ARCHIVE")?;
-    let hash = models::FILES
-        .iter()
-        .find(|f| f.0 == "piper.tar.bz2")
-        .unwrap()
-        .2;
-    models::verify(Path::new(&archive), hash)?;
-    std::fs::create_dir(dir.join(models::PIPER))?;
-    models::unpack_piper(&dir, std::fs::File::open(archive)?)?;
-    assert!(resources::ready(temp.path(), "piper"));
-    // eSpeak caches its first data directory process-wide. Keep the tempdir alive until the child exits.
-    let child = std::process::Command::new(std::env::current_exe()?)
-        .args(["--ignored", "--exact", "tests::native_selected_engine"])
-        .env("LOCAL_BOT_TEST_VOICE", temp.path())
-        .env("LOCAL_BOT_TEST_ENGINE", "piper")
-        .status()?;
-    ensure!(child.success(), "重装后独立合成失败");
+    println!("preview {:?} at {:?}", partial, started.elapsed());
+    ensure!(partial.is_some(), "没有收到预览");
+    let t = Instant::now();
+    let text = asr.text(&x);
+    println!("final {text} at {:?}", t.elapsed());
+    ensure!(
+        text.contains("天工") && text.contains("看法"),
+        "未正确识别点名或正文"
+    );
     Ok(())
 }
-
 #[test]
 #[ignore = "requires prepared ASR, speaker and segmentation packs; no physical devices"]
 fn native_auto_discussion_replay() -> Result<()> {
@@ -646,5 +623,52 @@ fn native_auto_discussion_replay() -> Result<()> {
         }
     }
     ensure!(group, "未识别稳定交替发言");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local ASR and 16 kHz mono discussion fixtures; no device or network"]
+fn native_named_dialogue() -> Result<()> {
+    let base = PathBuf::from(
+        std::env::var_os("LOCAL_BOT_VARIATIONS").context("missing LOCAL_BOT_VARIATIONS")?,
+    );
+    let args = json!({"sense":true,"commands":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (ctrl, mut rx) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    let mut at = pipe.origin;
+    let mut hits = 0;
+    for n in 0..12 {
+        for voice in 0..2 {
+            let mut reader = hound::WavReader::open(base.join(format!("{voice}-{n}.wav")))?;
+            let mut input = vec![0.; 6400];
+            input.extend(reader.samples::<i16>().map(|v| v.unwrap() as f32 / 32768.));
+            input.extend([0.; 25600]);
+            for block in input.as_chunks::<512>().0 {
+                at += Duration::from_millis(32);
+                pipe.feed(&ctrl, block, at, 0)?;
+            }
+            let mut calls = 0;
+            while let Ok(event) = rx.try_recv() {
+                if event["kind"] == "input" && (n > 0 || voice > 0) {
+                    assert_eq!(event["isolated"], true, "public turn reached private route");
+                }
+                if event["kind"] == "input" && event["isolated"] == true {
+                    assert!(
+                        matches!(n, 6 | 7 | 8 | 11),
+                        "ordinary turn triggered a request: {voice}-{n}"
+                    );
+                    assert!(event["text"].as_str().unwrap().starts_with("天工"));
+                    calls += 1;
+                }
+            }
+            assert!(calls <= 1);
+            hits += calls;
+        }
+    }
+    println!("named calls {hits}/8; counts {:?}", pipe.counts);
+    assert_eq!(pipe.counts, (2, 2, 0));
+    assert!(ctrl.scene.lock().unwrap().group());
+    assert_eq!(hits, 8);
     Ok(())
 }

@@ -1,7 +1,7 @@
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 :host{font:inherit;color:inherit;--line:hsl(var(--border));--dim:hsl(var(--muted-foreground));--panel:hsl(var(--popover));--tint:color-mix(in srgb,currentColor 5%,transparent)}
-#workspace{display:flex;flex-direction:column;height:100%;min-height:0;width:100%;background:hsl(var(--background));container-type:inline-size}
+#workspace{--chat-width:48rem;display:flex;flex-direction:column;height:100%;min-height:0;width:100%;background:hsl(var(--background));container-type:inline-size}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
 #messages{flex:1;min-height:0;position:relative;display:flex;flex-direction:column;container-type:size;--edge:16px;--pill:38px;--safe-top:calc(var(--edge) + var(--pill) + 10px)}
 button,select,input{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
@@ -11,17 +11,35 @@ button:focus-visible,input:focus-visible{outline:2px solid #0ea5e9;outline-offse
 #empty{flex:1;min-height:0;overflow:auto;display:grid;place-items:center;text-align:center;padding:var(--safe-top) 18px 18px}
 h2{font-size:22px;margin:12px 0;overflow-wrap:anywhere}
 p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output{flex:1;min-width:120px}
-#composer{position:relative;flex:none;font-size:12px;padding:0 16px 14px}
-.bot-input{max-width:960px;margin:auto;border:1px solid var(--line);border-radius:16px;padding:9px 12px;background:var(--tint)}
-.bot-input:focus-within{border-color:color-mix(in srgb,#0ea5e9 55%,var(--line))}
-.bot-selects,.bot-actions{display:flex;align-items:center;gap:6px;min-width:0}
-.bot-selects output,.bot-actions span{flex:1;min-width:0;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bot-selects select,.bot-actions button{padding:5px 8px;border-color:transparent;font-size:12px}
-.bot-selects select{max-width:52%;min-width:0;text-overflow:ellipsis}
-.bot-selects option,.bot-selects optgroup{background:var(--panel);color:hsl(var(--popover-foreground))}
-.bot-input textarea{resize:vertical;display:block;width:100%;min-height:48px;max-height:25vh;font:inherit;font-size:14px;line-height:1.55;color:inherit;border:0;outline:none;background:transparent;padding:3px;margin:5px 0}
-.bot-actions .submit{background:hsl(var(--primary));color:hsl(var(--primary-foreground));padding:6px 14px}
-.bot-actions .submit:hover:not(:disabled){background:hsl(var(--primary));filter:brightness(.9)}
+#composer{position:relative;flex:none;border-top:1px solid var(--line);padding:10px 16px;font-size:12px;line-height:16px;color:var(--dim)}
+.bot-input{max-width:var(--chat-width);margin-inline:auto;min-width:0}
+.bot-input svg{display:block;flex:none;width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+.bot-selects,.bot-actions,.bot-footer,.bot-usage{display:flex;align-items:center;min-width:0}
+.bot-selects{gap:2px;margin-bottom:4px;height:24px}
+.bot-selects output{flex:1 0 auto;min-width:0;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;line-height:16px;margin-right:auto}
+.bot-selects output::before{content:'';display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;vertical-align:2px}
+.bot-selects output[data-state=ready]{color:#16a34a}
+.bot-selects output[data-state=busy]{color:#ca8a04}
+.bot-actions button:not(.submit):hover:not(:disabled){background:hsl(var(--accent));color:hsl(var(--accent-foreground))}
+.bot-field{position:relative;min-width:0;--action-space:128px}
+.bot-field:has(.voice[hidden]){--action-space:92px}
+/* 副本与回退框共用一种编辑器外观。宿主样式快照位于内层 ShadowRoot。 */
+.bot-field slot[name=botEditor],star-bind,star-event{display:none}
+.bot-field slot[name=botEditor][data-resolved=true]{display:block}
+.bot-field>textarea{display:block}
+.bot-field slot[name=botEditor][data-resolved=true]+textarea{display:none}
+.bot-field:focus-within{border-radius:calc(var(--radius,8px) - 2px);box-shadow:0 0 0 1px hsl(var(--ring))}
+.bot-actions{position:absolute;right:8px;bottom:8px;gap:4px}
+.bot-actions button{border:0;height:32px;width:32px;display:grid;place-items:center;border-radius:6px;padding:0;font-size:16px}
+.bot-actions .submit{background:#16a34a;color:white}
+.bot-actions .submit:hover:not(:disabled){background:#15803d}
+.bot-actions .submit:disabled{background:hsl(var(--muted));color:var(--dim)}
+.bot-actions .submit[data-stop]{background:transparent;color:hsl(var(--destructive))}
+.bot-actions .submit[data-stop]:hover{background:hsl(var(--destructive) / .12)}
+.bot-footer{margin-top:6px;min-height:20px;justify-content:flex-end;gap:8px;white-space:nowrap}
+.bot-usage{padding:2px 8px;gap:4px;border-radius:6px;background:hsl(var(--muted) / .4);font-variant-numeric:tabular-nums}
+.bot-usage .bot-rate:not([hidden]) ~ .bot-total{border-left:1px solid var(--line);padding-left:8px;margin-left:4px}
+@container(max-width:420px){.bot-footer .bot-hint{display:none}}
 .caps{right:var(--edge);width:max-content;max-width:calc(100% - var(--edge) * 2);padding:3px;gap:2px;font-size:12px;white-space:nowrap}
 .caps>button{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:999px;height:100%;padding:0 10px;white-space:nowrap;transition:background .16s,color .16s}
 .caps>button[aria-expanded=true],.caps>button:hover{background:var(--tint)}
@@ -83,10 +101,10 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
 @keyframes connect{from{opacity:0;transform:translateY(6px)}}
 @keyframes breathe{from{transform:scale(.97);opacity:.6}to{transform:scale(1.035);opacity:1}}
 @keyframes dial{to{transform:rotate(360deg)}}
-#history{flex:1;min-height:0;overflow:auto;margin-top:var(--safe-top);padding:0 max(4%,calc((100% - 768px)/2)) 12px;scrollbar-width:thin}
+#history{flex:1;min-height:0;overflow:auto;margin-top:var(--safe-top);padding:0 max(16px,calc((100% - var(--chat-width))/2)) 12px;scrollbar-width:thin}
 #calls:not([hidden]) ~ #history{
   margin-right:calc(var(--card) + 2 * var(--edge));
-  padding-inline:max(12px,calc((100% - var(--card) - 2 * var(--edge) - 768px)/2));
+  padding-inline:max(12px,calc((100% - var(--card) - 2 * var(--edge) - var(--chat-width))/2));
 }
 /* 小窗口改用横向卡片，实际占位而不是盖在消息上。 */
 @container(max-width:699px) or (max-height:430px){
@@ -147,17 +165,6 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
 #device-hint{border-bottom:1px solid var(--line);padding-bottom:8px}
 #unread{position:absolute;right:16px;bottom:12px;z-index:2;background:var(--panel);border-color:#0284c7;color:inherit;font-size:12px;box-shadow:0 2px 10px #0002}
 #details #idle-auto{width:auto;min-width:0;flex:none;accent-color:#0284c7}
-
-#voice-prefs{border-top:1px solid var(--line);margin-top:12px;padding-top:2px}
-#voice-prefs select{display:block;width:100%;margin-top:5px;font-size:13px}
-#voice-prefs label[for=engine]{display:block;margin-top:12px;font-size:12px}
-#voice-prefs small,#voice-prefs progress{display:block;color:var(--dim);font-size:11px}
-#voice-prefs progress{height:5px;margin-top:4px;width:125px;accent-color:#0d9488}
-#voice-prefs p{color:var(--dim);font-size:12px;line-height:1.5}
-#voice-prefs h3{margin:16px 0 6px}
-#pack-list .row{border-top:1px solid var(--line);padding-top:8px;gap:4px}
-#pack-list button{padding:4px 8px}
-#voice-prefs input,#aec{width:auto;accent-color:#0d9488}
 
 #scene-reason{font-size:13px;line-height:1.6}
 #scene-privacy,#scene-rules p{font-size:12px;color:var(--dim);line-height:1.55}
