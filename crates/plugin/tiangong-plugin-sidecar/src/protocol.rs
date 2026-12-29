@@ -17,8 +17,10 @@ pub fn dock_notification(pid: u32, window: isize, stack: bool) -> std::ffi::CStr
 
 /// 通用 sidecar 协议版本。
 pub const PROTOCOL_VERSION: &str = "0.1.0";
-/// stdio 握手响应中表示申请，业务请求信封中表示宿主可提供该插件。
+/// stdio 握手响应中的接收意愿；旧版同名请求标记不代表授权。
 pub const CORE_MANAGER_PLUGIN: &str = "core_manager_plugin";
+/// 宿主校验清单及签名后，在业务请求信封上整体授予 Manager。
+pub const CORE_MANAGER_GRANTED: &str = "core_manager_granted";
 /// 由运行时发起的健康检查操作。
 pub const HANDSHAKE_OPERATION: &str = "runtime.handshake";
 

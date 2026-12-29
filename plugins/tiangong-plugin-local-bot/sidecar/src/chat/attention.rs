@@ -25,6 +25,7 @@ pub(super) struct Attention {
     pub revision: u64,
     pub unread: u64,
     pub notice: String,
+    pub reports: std::collections::VecDeque<String>,
 }
 
 impl Attention {
@@ -38,6 +39,14 @@ impl Attention {
             unread: data["unread"].as_u64().unwrap_or_default(),
             auto: data["auto"].as_bool().unwrap_or_default(),
             notice: data["notice"].as_str().unwrap_or_default().to_owned(),
+            reports: data["reports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(20)
+                .map(str::to_owned)
+                .collect(),
             ..Default::default()
         }
     }
@@ -45,12 +54,36 @@ impl Attention {
         json!({"revision":self.revision,"unread":self.unread,"notice":self.notice,"auto":self.auto,
                "maintenance":self.maintenance,"compressing":self.compressing,"compression":self.compression.as_ref().map(|a|a.display_text())})
     }
+    pub fn report(&mut self, root: &Path, text: &str, notice: &str) -> Result<()> {
+        let old = (
+            self.revision,
+            self.unread,
+            std::mem::replace(&mut self.notice, notice.into()),
+        );
+        self.revision = self.revision.saturating_add(1);
+        self.unread = self.unread.saturating_add(1);
+        self.reports.push_front(text.to_owned());
+        let removed = if self.reports.len() > 20 {
+            self.reports.pop_back()
+        } else {
+            None
+        };
+        if let Err(error) = self.save(root) {
+            (self.revision, self.unread, self.notice) = old;
+            self.reports.pop_front();
+            if let Some(last) = removed {
+                self.reports.push_back(last);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
     fn save(&self, root: &Path) -> Result<()> {
-        atomic_replace_file(
-            &root.join("attention.json"),
-            &serde_json::to_vec(&self.view())?,
-        )
-        .context("无法保存提醒状态")
+        // 摘要只在私人任务面板按需读取，不进入侧栏快照、模型历史或工具回执。
+        let mut saved = self.view();
+        saved["reports"] = json!(self.reports);
+        atomic_replace_file(&root.join("attention.json"), &serde_json::to_vec(&saved)?)
+            .context("无法保存提醒状态")
     }
     pub fn notify(&mut self, root: &Path, notice: &str) {
         self.revision = self.revision.saturating_add(1);

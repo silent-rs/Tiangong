@@ -83,6 +83,9 @@ pub struct TiangongCore {
     workspace_dir: String,
     /// 事件输出通道(会话级,跨 turn;clone 给每个 turn task 的 forwarder)。
     stream_tx: Sender<StreamEvent>,
+    /// 不接收外部事件的独立 Core 可关闭合成注入工具，普通会话默认保留。
+    #[builder(default = true)]
+    plugin_injection: bool,
     /// 进程内插件(会话级,跨 turn)。
     #[builder(setter(transform = |plugins: Vec<Arc<dyn Plugin>>| Arc::new(std::sync::Mutex::new(plugins))))]
     plugins: Arc<std::sync::Mutex<Vec<Arc<dyn Plugin>>>>,
@@ -363,8 +366,13 @@ impl TiangongCore {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let prepared_plugins =
-            crate::core::plugin::prepare_plugins(&plugins, &config, trust_mode, &session);
+        let prepared_plugins = crate::core::plugin::prepare_plugins(
+            &plugins,
+            &config,
+            trust_mode,
+            &session,
+            self.plugin_injection,
+        );
         // 恢复本轮归属：最近一个带状态的起轮消息仍为 `Processing`，说明该轮没有
         // 正常收尾（进程意外退出等），接续它；否则由首条用户消息起新轮。
         let turn_id = session

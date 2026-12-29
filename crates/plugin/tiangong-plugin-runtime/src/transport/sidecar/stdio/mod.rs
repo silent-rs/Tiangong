@@ -1185,7 +1185,7 @@ impl StdioSidecarConnection {
             }
             let mut payload = serde_json::to_value(request).context("序列化 sidecar 请求失败")?;
             if offer {
-                payload[CORE_MANAGER_PLUGIN] = Value::Bool(true);
+                payload[crate::protocol::CORE_MANAGER_GRANTED] = Value::Bool(true);
             }
             if let Some(context) = process.pending.lock().ok().and_then(|pending| {
                 pending

@@ -507,6 +507,20 @@ it('后台工具结果不自动外放，普通下一轮仍正常播报', async (
   expect(replies().map(r => r.text)).toEqual(['你好。', '']);
 });
 
+it('Manager 原生播报等待最终回答，不取消音频轮次或将正文回传', async () => {
+  const { get, send, call, responses, replies } = await mountCall(false, true);
+  call.mockResolvedValueOnce(JSON.stringify({turn:7, native_speech:true}));
+  responses.push(
+    {busy:true,private_context:true,using_tools:true,text:'正在查找。'},
+    {busy:false,private_context:true,text:'目前有两个任务。'},
+  );
+  expect(await send('查看任务')).toBe(true);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(get('#history').textContent).toContain('目前有两个任务。');
+  expect(get('#notice span').textContent).not.toContain('仅显示文字');
+  expect(call.mock.calls.some(([op,args]) => op === 'sidecar.begin_reply' && JSON.parse(args).cancel)).toBe(false);
+  expect(replies()).toEqual([]);
+});
 it('直接接通并连续播报单人资料回答，不向前端重传音频正文', async () => {
   const { get, send, call, responses, replies } = await mountCall(false, true);
   expect(get('#speak-attachments')).toBeNull();
@@ -841,4 +855,67 @@ it('称呼按需查看，二次确认后才忘记',async()=>{
   forget.click();await vi.advanceTimersByTimeAsync(0);
   expect(JSON.parse(ops()[1][1])).toEqual({action:'forget',id:'example',confirmed:true});
   expect(get('#saved-people').textContent).not.toContain('王工');
+});
+
+it('侧栏不监听普通会话终态，仅在宿主切换会话时收起通话', async () => {
+  vi.useFakeTimers();
+  document.body.innerHTML = '<div><aside><star-mount-proxy><div></div></star-mount-proxy></aside><main><div><div data-chat-composer></div></div></main></div>';
+  const root = document.querySelector('star-mount-proxy div')!.attachShadow({mode:'open'});
+  const doc = new DOMParser().parseFromString(resource('sidebar.html'), 'text/html');
+  root.innerHTML = doc.body.innerHTML;
+  const handlers = new Map<string, (data:string)=>Promise<void>>();
+  const on = (channel:string, handler:(data:string)=>Promise<void>) => {
+    handlers.set(channel,handler);
+    return () => handlers.delete(channel);
+  };
+  const call = vi.fn(async () => "{}");
+  new Function('pluginRoot','bridge','registerCleanup',doc.querySelector('script')!.textContent!)(
+    root,{call,on},(fn:()=>void)=>{ cleanup=fn; },
+  );
+  expect([...handlers.keys()]).toEqual(["state.session.meta"]);
+  const change=handlers.get('state.session.meta')!;
+  await change('{"sessionId":"a"}');
+  root.querySelector('button')!.click();
+  const marker=document.querySelector<HTMLElement>('[data-local-bot-active]')!;
+  marker.setAttribute('data-in-call','');
+  await change('{"sessionId":"a","runPhase":"idle"}');
+  expect(marker.hidden).toBe(false);
+  await change('{"sessionId":"b"}');
+  expect(marker.hidden && marker.isConnected).toBe(true);
+  cleanup?.(); cleanup=undefined;
+  expect(handlers.size).toBe(0);
+  expect(marker.isConnected).toBe(false);
+});
+
+it('私人面板按需读取任务回报，只显示文本，进入多人场景立即移除', async () => {
+  const { get, push, call } = await mountCall(false, true);
+  await push({scene:{epoch:2, isolated:false, label:'普通对话'}});
+  expect(call.mock.calls.some(([op]) => op === 'sidecar.chat_reports')).toBe(false);
+  call.mockResolvedValueOnce(JSON.stringify({epoch:2, reports:['任务完成：<b>测试</b>']}));
+  get('#tasks').click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(call).toHaveBeenCalledWith('sidecar.chat_reports', JSON.stringify({epoch:2}));
+  expect(get('#reports').textContent).toBe('任务完成：<b>测试</b>');
+  expect(get('#reports').querySelector('b')).toBeNull();
+  await push({scene:{epoch:3, isolated:true, group:true, label:'多人旁听'}});
+  expect(get('#details').textContent).not.toContain('测试');
+  expect(get('#details').hidden).toBe(true);
+});
+
+it('私人面板直接查询 Manager，并在多人场景清除查询结果', async () => {
+  const {get, push, call, send, responses} = await mountCall(false, true);
+  await push({scene:{epoch:2,isolated:false,label:'普通对话'}});
+  responses.push({busy:false, text:'收到', manager_available:true, manager_attached:true, manager_tools:['work','control']});
+  await send('你好');
+  await vi.advanceTimersByTimeAsync(100);
+  get('#tasks').click();
+  await vi.advanceTimersByTimeAsync(0);
+  const before = call.mock.calls.filter(([op]) => op === 'sidecar.chat_send').length;
+  call.mockResolvedValueOnce(JSON.stringify({total:1,items:[{workspace:'/demo',sessions:2}]}));
+  get('#manager-projects').click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(get('#manager-result').textContent).toContain('/demo · 2 个会话');
+  expect(call.mock.calls.filter(([op]) => op === 'sidecar.chat_send')).toHaveLength(before);
+  await push({scene:{epoch:3,isolated:true,group:true,label:'多人旁听'}});
+  expect(get('#details').textContent).not.toContain('/demo');
 });

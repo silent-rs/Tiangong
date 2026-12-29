@@ -55,6 +55,7 @@ pub(super) struct Chat {
     public_epoch: Option<u64>,
     pub(super) narrator: Option<crate::narration::Narrator>,
     attention: attention::Attention,
+    feedback_ids: std::collections::VecDeque<(String, String)>,
     tool_failed: bool,
     root: Option<PathBuf>,
     lease: Option<File>,
@@ -63,8 +64,8 @@ pub(super) struct Chat {
     turn: u64,
     usage: Value,
     preview_id: String,
-    attachment_epoch: Option<u64>,
-    manager_context: bool,
+    turn_epoch: Option<u64>,
+    final_only: bool,
     pending_tools: usize,
     text: String,
     failed: bool,
@@ -144,23 +145,27 @@ impl Chat {
             self.attention.notify(root, message);
         }
     }
-    fn private_context(&self) -> bool {
-        self.attachment_epoch.is_some() || self.manager_context
-    }
-    fn attachment_speech(&self) -> bool {
-        !self.manager_context
+    fn private_speech(&self) -> bool {
+        self.final_only
             && self
-                .attachment_epoch
+                .turn_epoch
                 .is_some_and(|epoch| self.scene.lock().unwrap().allow_attachment_speech(epoch))
     }
+    fn defer_until_final(&mut self) {
+        self.final_only = true;
+        if let Some(n) = self.narrator.as_mut() {
+            n.wait_for_final();
+        }
+    }
     pub(super) fn interruptible(&self) -> bool {
-        !self.private_context() && self.pending_tools == 0 && !self.attention.maintenance
+        !self.final_only && self.pending_tools == 0 && !self.attention.maintenance
     }
     pub(super) fn advance_speech(&mut self) {
         self.drain();
     }
     fn drain(&mut self) -> bool {
         let mut busy = self.poll_public();
+        let mut manager_called = false;
         if self.public_epoch.is_none()
             && let Some(r) = &self.running
         {
@@ -191,7 +196,7 @@ impl Chat {
                     }
                     StreamEvent::ToolCalls { names, .. } => {
                         self.pending_tools = names.len();
-                        self.manager_context |=
+                        manager_called |=
                             names.iter().any(|name| name.starts_with("core_manager__"));
                     }
                     StreamEvent::ContextCompressing { .. } => self.attention.compressing = true,
@@ -208,6 +213,9 @@ impl Chat {
                     _ => {}
                 }
             }
+        }
+        if manager_called {
+            self.defer_until_final();
         }
         // Non-streaming providers may only produce a persisted final reply.
         let completed = !busy && std::mem::take(&mut self.pending);
@@ -269,10 +277,9 @@ impl Chat {
         if self.narrator.is_none() {
             return;
         }
-        let blocked =
-            self.failed || self.cancelled || (self.private_context() && !self.attachment_speech());
-        // 带资料时等最终正文，避免在后续 Manager 调用到来之前读出中间内容。
-        if busy && self.attachment_epoch.is_some() && !blocked {
+        let blocked = self.failed || self.cancelled || (self.final_only && !self.private_speech());
+        // 资料和 Manager 调用只延迟到最终回答，不取消原生播报。
+        if busy && self.final_only && !blocked {
             return;
         }
         if let Some(n) = self.narrator.as_mut()
@@ -287,9 +294,9 @@ impl Chat {
             "attention":self.attention.view(), "tool_failed":self.tool_failed,
             "manager_attached":self.running.as_ref().is_some_and(|r| r.bot.manager_attached()),
             "manager_tools":self.running.as_ref().map(|r| r.bot.manager_tools()).unwrap_or_default(),
-            "private_context":self.private_context(),"attachment_speech":self.attachment_speech(),"using_tools":busy && self.pending_tools > 0})
+            "private_context":self.final_only,"attachment_speech":self.private_speech(),"using_tools":busy && self.pending_tools > 0})
     }
-    async fn open(&mut self, settings_only: bool) -> Result<Value> {
+    fn acquire_storage(&mut self) -> Result<PathBuf> {
         let root = self
             .root
             .clone()
@@ -307,6 +314,50 @@ impl Chat {
             self.lease = Some(file);
             self.root = Some(root.clone());
         }
+        Ok(root)
+    }
+    pub(super) fn idle_for_feedback(&self) -> bool {
+        !self.pending
+            && self.public.is_none()
+            && self.narrator.is_none()
+            && !self.attention.maintenance
+    }
+    // 上报只能来自宿主工具调用上下文；业务参数不接受来源或去重标识。
+    pub(super) fn report(&mut self, args: &Value) -> Result<Option<&'static str>> {
+        let ctx = tiangong_plugin_sidecar::invocation_context()
+            .filter(|c| !c.session_id.trim().is_empty() && !c.invocation_id.trim().is_empty())
+            .context("缺少宿主工具调用上下文")?;
+        ensure!(
+            args.as_object().is_some_and(|m| m.len() == 2),
+            "只允许状态与摘要"
+        );
+        let label = match args["status"].as_str() {
+            Some("done") => "任务完成",
+            Some("error") => "任务出错",
+            Some("blocked") => "任务受阻",
+            _ => anyhow::bail!("无效的任务状态"),
+        };
+        let summary = args["summary"]
+            .as_str()
+            .filter(|s| {
+                !s.trim().is_empty() && s.chars().count() <= 120 && !s.chars().any(char::is_control)
+            })
+            .context("请提供 1 到 120 字的单行摘要")?;
+        let root = self.acquire_storage()?;
+        let key = (ctx.session_id, ctx.invocation_id);
+        if self.feedback_ids.contains(&key) {
+            return Ok(None);
+        }
+        let text = format!("{label}：{}", summary.trim());
+        self.attention.report(&root, &text, label)?;
+        if self.feedback_ids.len() >= 128 {
+            self.feedback_ids.pop_front();
+        }
+        self.feedback_ids.push_back(key);
+        Ok(Some(label))
+    }
+    async fn open(&mut self, settings_only: bool) -> Result<Value> {
+        let root = self.acquire_storage()?;
         let mut view = if settings_only {
             let state = self.scene.lock().unwrap();
             json!({"auto":self.attention.auto,"locked":self.pending || self.public.is_some() || self.attention.maintenance || (state.in_call && !state.transcribe)})
@@ -387,6 +438,14 @@ impl Chat {
             return Ok(self.attention.view());
         }
         let root = self.root.as_ref().context("请重新打开 Bot")?.clone();
+        if op == "chat_reports" {
+            let state = self.scene.lock().unwrap();
+            ensure!(
+                !state.public() && args["epoch"] == state.epoch,
+                "当前不能访问任务回报"
+            );
+            return Ok(json!({"reports":self.attention.reports,"epoch":state.epoch}));
+        }
         if op == "chat_history" {
             let state = self.scene.lock().unwrap();
             ensure!(
@@ -492,8 +551,8 @@ impl Chat {
                 self.failed = false;
                 self.cancelled = false;
                 self.tool_failed = false;
-                self.manager_context = false;
-                self.attachment_epoch = None;
+                self.final_only = false;
+                self.turn_epoch = None;
                 self.turn += 1;
                 self.public_epoch = Some(epoch);
                 self.public = Some(public::PublicReply::start(
@@ -568,8 +627,8 @@ impl Chat {
             self.turn += 1;
             self.pending = true;
             self.pending_tools = 0;
-            self.manager_context = false;
-            self.attachment_epoch = text.contains("【资料：").then_some(epoch);
+            self.turn_epoch = Some(epoch);
+            self.final_only = text.contains("【资料：");
             self.anchor = None;
             self.failed = false;
             self.cancelled = false;
@@ -654,10 +713,56 @@ mod speech_tests {
         (chat, w, rx)
     }
     #[test]
-    fn attachment_final_only_then_manager_block_then_ordinary_speech() {
+    fn manager_after_spoken_preface_replaces_only_its_own_audio() {
+        for interrupted in [false, true] {
+            let (mut chat, w, rx) = call(crate::resources::TTS, 8);
+            chat.turn_epoch = Some(chat.scene.lock().unwrap().epoch);
+            chat.narrator = Narrator::attach(&w, &json!({"voice_owner":"call"}));
+            chat.text = "我先查询。".repeat(18);
+            chat.narrate(true);
+            let preface = rx.try_recv().unwrap();
+            if interrupted {
+                w.ctrl.player.lock().unwrap().cancel();
+            }
+            chat.defer_until_final();
+            assert!(!w.ctrl.enqueue(preface.turn, &[1.]));
+            chat.text = "中间过程。".into();
+            chat.narrate(true);
+            assert!(rx.try_recv().is_err());
+            chat.text = "还有两个任务正在执行。".into();
+            chat.narrate(false);
+            if !interrupted {
+                assert_eq!(rx.try_recv().unwrap().text, chat.text);
+                assert!(rx.try_recv().unwrap().text.is_empty());
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(chat.narrator.is_none());
+        }
+    }
+    #[test]
+    fn manager_final_never_replays_after_mute_or_scene_change() {
+        for muted in [false, true] {
+            let (mut chat, w, rx) = call(crate::resources::TTS, 8);
+            chat.turn_epoch = Some(chat.scene.lock().unwrap().epoch);
+            chat.narrator = Narrator::attach(&w, &json!({"voice_owner":"call"}));
+            chat.defer_until_final();
+            if muted {
+                w.ctrl.speaker_muted.store(true, Ordering::Release);
+            } else {
+                chat.scene.lock().unwrap().uncertain(1);
+            }
+            chat.text = "不应外放的最终回答。".into();
+            chat.narrate(false);
+            assert!(rx.try_recv().is_err());
+            assert!(chat.narrator.is_none());
+        }
+    }
+    #[test]
+    fn attachment_and_manager_final_only_then_ordinary_speech() {
         let (mut chat, w, rx) = call("voxcpm4", 8);
         let attach = || Narrator::attach(&w, &json!({"voice_owner":"call"}));
-        chat.attachment_epoch = Some(chat.scene.lock().unwrap().epoch);
+        chat.turn_epoch = Some(chat.scene.lock().unwrap().epoch);
+        chat.final_only = true;
         chat.narrator = attach();
         chat.text = "中间内容。".into();
         chat.narrate(true);
@@ -671,15 +776,22 @@ mod speech_tests {
         assert!(rx.try_recv().unwrap().text.is_empty());
         chat.narrator = attach();
         chat.narrate(true);
-        chat.manager_context = true;
-        assert_eq!(chat.snapshot()["attachment_speech"], false);
+        chat.defer_until_final();
+        chat.text = "工具处理中。".into();
+        chat.narrate(true);
         assert!(rx.try_recv().is_err());
-        chat.manager_context = false;
-        chat.attachment_epoch = None;
+        chat.text = "项目进度已更新。".into();
+        assert_eq!(chat.snapshot()["attachment_speech"], true);
+        assert_eq!(rx.try_recv().unwrap().text, "项目进度已更新。");
+        assert!(rx.try_recv().unwrap().text.is_empty());
+        chat.final_only = false;
         chat.text = "普通回复。".into();
         chat.narrator = attach();
         chat.narrate(true);
-        assert_eq!(rx.try_recv().unwrap().text, "普通回复。");
+        assert!(rx.try_recv().is_err());
+        chat.text.push_str("继续回答。");
+        chat.narrate(false);
+        assert_eq!(rx.try_recv().unwrap().text, "普通回复。继续回答。");
     }
     #[test]
     #[ignore = "requires local TTS pack, no audio devices"]
@@ -709,11 +821,15 @@ mod speech_tests {
                 interrupted.cancel();
                 opts["audio_turn"] = json!(ctrl.player.lock().unwrap().begin());
             }
-            chat.attachment_epoch = (i == 1).then(|| chat.scene.lock().unwrap().epoch);
+            chat.turn_epoch = Some(chat.scene.lock().unwrap().epoch);
+            chat.final_only = i == 1;
             chat.narrator = Narrator::attach(&w, &opts);
+            if i == 2 {
+                chat.defer_until_final();
+            }
             chat.text = body.to_string();
             chat.narrate(true);
-            assert_eq!(chat.snapshot()["attachment_speech"], i == 1);
+            assert_eq!(chat.snapshot()["attachment_speech"], i != 0);
             assert!(chat.narrator.is_none());
             let start = Instant::now();
             let mut samples = Vec::new();

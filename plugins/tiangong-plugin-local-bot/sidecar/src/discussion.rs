@@ -508,6 +508,45 @@ impl Meeting {
 #[cfg(test)]
 mod speaker_tests {
     use super::*;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires local VoxCPM2 and CAM++ packs; no audio device"]
+    fn native_sentence_identity() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var_os("LOCAL_BOT_TEST_VOICE").unwrap());
+        let d = Diarizer::new(&root)?;
+        let mut voice = crate::tts::Voice::load(&root)?;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut embeddings = Vec::new();
+        for text in [
+            "今天的任务已经处理完了。",
+            "我再帮你看看其他项目。",
+            "接下来我们可以继续讨论。",
+            "今天的任务已经处理完了。",
+        ] {
+            let mut pcm = Vec::new();
+            voice.feed(text, &stop, |chunk| {
+                pcm.extend_from_slice(chunk);
+                true
+            })?;
+            let x: Vec<f32> = pcm
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|c| c.iter().sum::<f32>() / 3.)
+                .collect();
+            anyhow::ensure!(x.len() >= 16000, "合成片段过短");
+            embeddings.push(d.embed(&x)?);
+        }
+        let scores: Vec<_> = embeddings
+            .windows(2)
+            .map(|v| cosine(&v[0], &v[1]))
+            .collect();
+        let repeat = cosine(&embeddings[0], &embeddings[3]);
+        println!("adjacent={scores:?}, repeat={repeat}");
+        assert!(scores.iter().all(|s| *s >= 0.68));
+        assert!(repeat >= 0.97);
+        Ok(())
+    }
     #[test]
     fn ambiguous_and_split_audio_cannot_inflate_speaker_count() {
         let mut people = People::default();

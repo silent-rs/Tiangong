@@ -245,6 +245,25 @@ fn run_gui() {
             let manager = Arc::new(state.core_manager.clone());
             tiangong_plugin_runtime::registry::manager_service::register(&manager)?;
             app.manage(manager);
+            let handle = app.handle().clone();
+            let control: Arc<tiangong_plugin_runtime::registry::manager_service::SessionControl> =
+                Arc::new(move |id, action| {
+                    // 仅从 stdio 反向调用工作线程进入，不阻塞 UI 或 IPC 读线程。
+                    let state = handle.state::<tiangong_app::TiangongApp>();
+                    match action {
+                        "open" => handle.emit_to("main", "desktop_notification_open_session", id)?,
+                        "cancel" => anyhow::ensure!(tauri::async_runtime::block_on(
+                            tiangong_app::commands::cancel_turn(id, state)
+                        ).map_err(anyhow::Error::msg)?, "没有可取消的活跃轮次"),
+                        "resume" => tauri::async_runtime::block_on(
+                            tiangong_app::commands::resume_failed_turn(id, handle.clone(), state)
+                        ).map_err(anyhow::Error::msg)?,
+                        _ => anyhow::bail!("不支持此会话操作"),
+                    }
+                    Ok(())
+                });
+            tiangong_plugin_runtime::registry::manager_service::register_control(&control)?;
+            app.manage(control);
 
             // 远程访问：按配置接入中继，向手机 H5 提供对话侧能力。
             app.state::<tiangong_app::remote::RemoteService>()

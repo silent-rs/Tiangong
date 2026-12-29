@@ -24,6 +24,7 @@ let savedVoice = false;
 const storedScene = { epoch: 21, isolated: false, label: '普通对话', notes: {active: false, count: 0} };
 const storedRecord = {id:'v1',role:'voice',at:'2026-01-02 12:34:56.100',text:'周五我验收',voice:{speaker:'S2',name:'林工',batch:'saved'}};
 let cancellations = 0;
+const audio = vi.fn();
 const view = (owner: string) => document.querySelector(`[data-star-owner="${owner}"] [data-star-shadow-host]`)?.shadowRoot;
 const bot = () => document.querySelector('main [data-star-owner="local-bot"] [data-star-shadow-host]')!.shadowRoot!;
 const copy = () => bot().querySelector('slot[name=botEditor]')?.firstElementChild?.shadowRoot?.querySelector('textarea');
@@ -52,6 +53,7 @@ beforeEach(async () => {
   react = createRoot(composer);
   await renderEditor('first');
   host = await Stars.attach(document.body, { bridge: { async call(_ctx, op, args) {
+    if (["sidecar.start","sidecar.poll","sidecar.stop","sidecar.controls"].includes(op)) audio(op,JSON.parse(args));
     if (op === 'sidecar.chat_open' && savedVoice) return JSON.stringify({default_model:'bot',models:[],scene:storedScene,history:[storedRecord]});
     if (op === 'sidecar.scene' && JSON.parse(args).action==='stored_preview') {
       const request=JSON.parse(args);
@@ -65,6 +67,9 @@ beforeEach(async () => {
     if (op === 'sidecar.chat_poll') return JSON.stringify({ busy:hold, text:hold ? '' : '已回答' });
     return '{}';
   } } });
+  host.engine.stateHub.registerDomain('state.session.meta', {
+    getSnapshot: () => ({sessionId:'ordinary', isNewConversation:false, runPhase:'idle'}),
+  });
 });
 afterEach(async () => {
   await act(async () => { host?.dispose(); });
@@ -96,7 +101,7 @@ it('只替换消息列，编辑器副本不带原草稿，Enter 仅交给 Bot，
   const extension = document.querySelector('#extension');
   await open();
   expect(document.querySelector('main')!.hasAttribute('data-star-replaced')).toBe(false);
-  expect(document.querySelector('#messages')!.hasAttribute('data-star-replaced')).toBe(true);
+  expect(document.querySelector<HTMLElement>("#messages")!.style.display).toBe("none");
   expect(document.querySelector('#extension')).toBe(extension);
   expect(document.querySelector('[role=dialog]')!.getAttribute('aria-hidden')).toBe('true');
   expect(composer.style.display).toBe('none');
@@ -291,4 +296,34 @@ it('从宿主列表回查指定的通话消息，打开核对不发起推理', a
     expect(bot().querySelector('#scene-notes input')).toBeNull();
     expect(sends).toEqual([]);
   } finally { savedVoice = false; }
+});
+
+it('切到普通任务保持同一次通话，复用轮询，后台可以静音和挂断', async () => {
+  await act(async () => { await open(); });
+  const root = bot();
+  const click = async (button: HTMLButtonElement) => act(async () => { button.click(); await tick(); });
+  await click(root.querySelector<HTMLButtonElement>(".voice")!);
+  await vi.waitFor(() => expect(audio.mock.calls.some(([op]) => op === 'sidecar.poll')).toBe(true));
+  const owner = audio.mock.calls.find(([op]) => op === 'sidecar.start')![1].owner;
+  const task = document.createElement('button');
+  task.innerHTML = '<span class="truncate">普通任务</span>';
+  document.querySelector('aside')!.append(task);
+  await click(task);
+  expect(bot()).toBe(root);
+  expect(composer.style.display).toBe('');
+  expect(document.querySelector<HTMLElement>('#messages')!.style.display).toBe('');
+  expect(root.querySelector<HTMLElement>('#mini')!.hidden).toBe(false);
+  const count = audio.mock.calls.length;
+  await click(root.querySelector<HTMLButtonElement>("#mute")!);
+  expect(audio).toHaveBeenCalledWith('sidecar.controls', {owner, mic_muted:true});
+  await vi.waitFor(() => expect(audio.mock.calls.slice(count).some(([op, args]) => op === 'sidecar.poll' && args.owner === owner)).toBe(true));
+  await click(root.querySelector<HTMLButtonElement>("#return")!);
+  expect(bot()).toBe(root);
+  expect(composer.style.display).toBe('none');
+  expect(audio.mock.calls.filter(([op]) => op === 'sidecar.start')).toHaveLength(1);
+  expect(audio.mock.calls.filter(([op]) => op === 'sidecar.stop')).toHaveLength(0);
+  await click(task);
+  await click(root.querySelector<HTMLButtonElement>("#end")!);
+  expect(audio).toHaveBeenCalledWith('sidecar.stop', {owner});
+  expect(document.querySelector('[data-local-bot-active]')).toBeNull();
 });

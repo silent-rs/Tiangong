@@ -5,6 +5,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tensa_voxcpm::{SynthesisRequest, VoicePrompt, VoxCpm2Model};
+const VOICE_SEED: u64 = 42;
 const GREETING: &str = "你好，我是天工，很高兴和你聊天。今天想聊些什么呢？";
 pub struct Voice {
     model: Box<VoxCpm2Model>,
@@ -21,7 +22,7 @@ impl Voice {
         if !path.exists() {
             let request = SynthesisRequest::builder()
                 .text(GREETING)
-                .seed(42)
+                .seed(VOICE_SEED)
                 .build()
                 .with_preset("customer-assistant")?;
             let samples = model.synthesize(&request)?.0;
@@ -49,6 +50,9 @@ impl Voice {
         if !text.is_empty() && !stop.load(Ordering::Acquire) {
             let request = SynthesisRequest::builder()
                 .text(text)
+                .seed(VOICE_SEED)
+                .temperature(0.65)
+                .auto_chunk(text.chars().count() > 80)
                 .voice_prompt((*self.prompt).clone())
                 .build();
             self.model.synthesize_streaming(&request, |chunk| {

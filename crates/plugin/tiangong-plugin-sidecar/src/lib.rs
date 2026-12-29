@@ -39,7 +39,7 @@
 pub mod docking;
 pub mod endpoint;
 pub mod env;
-#[cfg(feature = "host-model")]
+#[cfg(any(feature = "host-model", feature = "host-manager"))]
 mod host_call;
 #[cfg(feature = "host-manager")]
 pub mod host_manager;

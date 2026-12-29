@@ -589,6 +589,9 @@ impl crate::sidecar::SidecarEvents for RegistrySidecarEvents {
         method: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        if method.starts_with("manager.") {
+            return self.manager_call(plugin, method, payload);
+        }
         let permission = match method {
             "model.list" => "model.list",
             "model.invoke" | "model.next" | "model.cancel" => "model.invoke",

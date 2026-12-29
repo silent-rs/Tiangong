@@ -43,6 +43,22 @@ impl Narrator {
             fenced: false,
         })
     }
+    // 若模型在调用工具前已说出开场白，换到同一通话的最终正文。
+    // 只接管自己的播放器轮次，不复活已打断、静音或已切换的轮次。
+    pub fn wait_for_final(&mut self) {
+        if self.sent.is_empty() {
+            return;
+        }
+        self.sent.clear();
+        self.waiting = None;
+        self.fenced = false;
+        if let Some(c) = self.ctrl.upgrade() {
+            let mut p = c.player.lock().unwrap();
+            if self.turn == Some(p.turn) && p.pending && c.can_play() {
+                self.turn = Some(p.begin());
+            }
+        }
+    }
     pub fn cancel(&self) {
         if let Some(c) = self.ctrl.upgrade() {
             let mut p = c.player.lock().unwrap();
@@ -103,15 +119,31 @@ impl Narrator {
     }
 }
 fn part(s: &str, done: bool, wait: Duration) -> &str {
-    let mut end = 0;
+    // 优先在一个请求里读完相邻短句，避免在句号处重新采样。长段仍在自然边界切开。
+    let mut boundary = None;
+    let mut long_boundary = None;
     for (n, (i, c)) in s.char_indices().enumerate() {
-        end = i + c.len_utf8();
-        if "。！？!?；;\n".contains(c) || n >= 95 || (n >= 15 && "，、：".contains(c)) {
-            return &s[..end];
+        let end = i + c.len_utf8();
+        if "。！？!?；;\n".contains(c) || (n >= 15 && "，、：".contains(c)) {
+            boundary = Some(end);
+            if n >= 23 {
+                long_boundary = boundary;
+            }
+        }
+        if n >= 79 {
+            return &s[..long_boundary.unwrap_or(end)];
         }
     }
-    if done || wait >= Duration::from_millis(420) {
-        &s[..end]
+    if done {
+        return s;
+    }
+    if let Some(end) = boundary
+        && wait >= Duration::from_millis(160)
+    {
+        return &s[..end];
+    }
+    if wait >= Duration::from_millis(420) {
+        s
     } else {
         ""
     }
@@ -176,6 +208,22 @@ mod tests {
         assert_eq!(command("天工，再见，挂断电话吧。"), Some("hangup"));
         assert_eq!(command("帮我实现挂断电话"), None);
         assert_eq!(command("不要挂断电话"), None);
+    }
+    #[test]
+    fn nearby_sentences_share_one_request() {
+        let text = "你好。欢迎回来。";
+        assert_eq!(part("你好。", false, Duration::ZERO), "");
+        assert_eq!(part(text, true, Duration::ZERO), text);
+        assert_eq!(
+            part("你好。欢迎", false, Duration::from_millis(180)),
+            "你好。"
+        );
+        assert_eq!(
+            part(&"天".repeat(100), true, Duration::ZERO)
+                .chars()
+                .count(),
+            80
+        );
     }
     #[test]
     fn filter_code() {

@@ -1,8 +1,9 @@
 <!doctype html><html lang="zh-CN"><head>
 <meta charset="utf-8">
-<meta name="stars-ui" content="1" data-stars-op="replace" data-stars-selector="[data-local-bot-active] + main > div > div:first-child > .flex-1.overflow-hidden:has(~ [data-chat-composer])">
+<meta name="stars-ui" content="1" data-stars-op="insert" data-stars-position="before" data-stars-selector="[data-local-bot-active] + main > div > div:first-child > .flex-1.overflow-hidden">
 <link rel="stylesheet" href="call.css">
 </head><body>
+<div id="mini" role="group" aria-label="后台通话" hidden><button id="return">通话中 · 返回中枢</button><button id="mute">静音</button><button id="end">挂断</button></div>
 <section id="workspace" aria-label="Local Bot">
   <div id="messages">
     <div id="capsules" class="caps" role="group" aria-label="对话和语音控制"></div>
@@ -35,12 +36,13 @@
   </div>
   <div id="composer">
     <div id="input">
-      <slot name="botEditor" ref="[data-local-bot-active] + main [data-chat-composer] [role=textbox][contenteditable]"></slot>
+      <slot name="botEditor" ref="[data-local-bot-active]:not([hidden]) + main [data-chat-composer] [role=textbox][contenteditable]"></slot>
     </div>
   </div>
 </section>
 <!-- 原输入区仍由 React 持有；只借编辑器的空白副本，不接管宿主表单。 -->
-<template target="host:[data-local-bot-active] + main [data-chat-composer]" op="hide"></template>
+<template target="host:[data-local-bot-active]:not([hidden]) + main > div > div:first-child > .flex-1.overflow-hidden" op="hide"></template>
+<template target="host:[data-local-bot-active]:not([hidden]) + main [data-chat-composer]" op="hide"></template>
 <star-bind target="botEditor:textarea" field="draft"></star-bind>
 <star-bind target="botEditor:textarea" field="disabled" property="disabled"></star-bind>
 <star-bind target="botEditor:textarea" field="placeholder" property="placeholder"></star-bind>

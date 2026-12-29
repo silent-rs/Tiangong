@@ -65,6 +65,7 @@ pub struct Scene {
     pub transcribe: bool,
     pub speaking: bool,
     pub reminder: Option<&'static str>,
+    feedback: Option<(u64, u64, &'static str)>,
     pending_cue: Option<&'static str>,
     offered: bool,
     reviews: u8,
@@ -98,6 +99,7 @@ impl Default for Scene {
             transcribe: false,
             speaking: false,
             reminder: None,
+            feedback: None,
             pending_cue: None,
             offered: false,
             reviews: 0,
@@ -189,6 +191,35 @@ impl Scene {
     pub fn can_send(&self) -> bool {
         !self.transcribe && !self.notes.only && (!self.in_call || self.share_named)
     }
+    // 只保留当前通话的固定提示，短时间多个终态合并，不累积语音队列。
+    pub fn queue_feedback(&mut self, text: &'static str) {
+        if self.allow_attachment_speech(self.epoch) {
+            let notice = if self
+                .feedback
+                .is_some_and(|(epoch, until, _)| epoch == self.epoch && self.now() < until)
+            {
+                "收到多条任务回报，请查看中枢。"
+            } else {
+                text
+            };
+            self.feedback = Some((self.epoch, self.now() + 30_000, notice));
+        }
+    }
+    pub fn clear_feedback(&mut self) {
+        self.feedback = None;
+    }
+    pub fn take_feedback(&mut self, now: u64) -> Option<&'static str> {
+        let (epoch, until, text) = self.feedback?;
+        if !self.allow_attachment_speech(epoch) || now >= until {
+            self.clear_feedback();
+            return None;
+        }
+        if self.speaking || now.saturating_sub(self.last_valid_speech) < 1200 {
+            return None;
+        }
+        self.clear_feedback();
+        Some(text)
+    }
     pub fn take_cue(&mut self, now: u64) -> Option<&'static str> {
         if self.speaking
             || self.notes.only
@@ -277,6 +308,7 @@ impl Scene {
             && self.local_speaker
     }
     pub fn end(&mut self) {
+        self.clear_feedback();
         self.local_speaker = false;
         self.epoch += 1;
         self.in_call = false;
@@ -1045,6 +1077,29 @@ mod tests {
     use super::*;
     fn row(id: &str, s: &str) -> Vec<(String, String)> {
         vec![(id.into(), s.into())]
+    }
+    #[test]
+    fn private_feedback_waits_for_silence_and_expires_on_scene_change() {
+        let mut s = Scene::default();
+        let options = json!({"tts":crate::resources::TTS});
+        s.begin(&options);
+        s.queue_feedback("完成");
+        s.speaking = true;
+        assert_eq!(s.take_feedback(2000), None);
+        s.speaking = false;
+        assert_eq!(s.take_feedback(2000), Some("完成"));
+        assert_eq!(s.take_feedback(2100), None);
+        s.queue_feedback("完成");
+        assert_eq!(s.take_feedback(60000), None);
+        s.queue_feedback("完成");
+        s.end();
+        s.begin(&options);
+        assert_eq!(s.take_feedback(3000), None);
+        s.queue_feedback("完成");
+        s.uncertain(3000);
+        assert_eq!(s.take_feedback(5000), None);
+        s.queue_feedback("不播");
+        assert_eq!(s.take_feedback(6000), None);
     }
     #[test]
     fn group_sharing_is_separate_from_start_and_does_not_survive_hangup() {

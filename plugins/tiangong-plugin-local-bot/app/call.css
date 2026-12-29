@@ -197,3 +197,6 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
 #people section p{font-size:12px;color:var(--dim);overflow-wrap:anywhere}
 #people section small{display:block;color:var(--dim);margin-top:5px;font-size:11px}
 #people section button{font-size:12px;margin:3px 5px 0 0}
+
+#mini{display:flex;align-items:center;gap:6px;padding:6px 12px;border-bottom:1px solid var(--line);background:var(--panel);font-size:13px;flex-wrap:wrap}
+#return{margin-right:auto;color:#0d9488}#end{color:#dc2626}

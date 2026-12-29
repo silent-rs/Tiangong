@@ -867,7 +867,7 @@ impl Bot {
                 "sidecar_version": env!("CARGO_PKG_VERSION"),
                 "protocol_version": PROTOCOL_VERSION,
                 "business_protocol": 1,
-                "capabilities": [],
+                "capabilities": ["tool:report"],
                 "instance_id": format!("local-bot-{}",std::process::id()),
                 "status": "ready"
             }));
@@ -901,6 +901,40 @@ impl Bot {
         }
         if op == "scene" {
             return self.scene_operation(&args).await;
+        }
+        if op == "manager_list" {
+            // 只读，不能通过面板构造任意宿主调用。异步等待前后均核对私人场景。
+            let check = || -> Result<()> {
+                let state = self.scene.lock().unwrap();
+                ensure!(
+                    !state.public() && args["epoch"] == state.epoch,
+                    "当前不能查看任务"
+                );
+                Ok(())
+            };
+            check()?;
+            let manager = self.manager.get().context("宿主未提供 Core Manager")?;
+            let data = manager.list(args["workspaces"] == true).await?;
+            check()?;
+            return Ok(data);
+        }
+        if op == "report" {
+            let notice = self.chat.lock().await.report(&args)?;
+            if let Some(text) = notice
+                && let Some(w) = self.voice.lock().await.as_ref()
+                && w.ctrl.can_play()
+                && !w.ctrl.mic_muted.load(Ordering::Acquire)
+            {
+                self.scene.lock().unwrap().queue_feedback(text);
+            }
+            let summary = if notice.is_some() {
+                "中枢已接收任务回报"
+            } else {
+                "该回报已接收"
+            };
+            return Ok(
+                json!({"ok":true,"summary":summary,"stdout":summary,"stderr":"","exit_code":0}),
+            );
         }
         if op.starts_with("chat_") {
             let mut chat = self.chat.lock().await;
@@ -1193,6 +1227,9 @@ impl Bot {
             }
             "controls" => {
                 let c = &w.ctrl;
+                if args["mic_muted"] == true || args["speaker_muted"] == true {
+                    c.scene.lock().unwrap().clear_feedback();
+                }
                 if args["retry_output"] == true && !c.speaker_online.load(Ordering::Acquire) {
                     c.retry_output.store(true, Ordering::Release);
                 }
@@ -1294,6 +1331,7 @@ async fn main() -> Result<()> {
                 last = Instant::now();
                 bot.reap_expired().await;
                 let voice_active = {
+                    let chat = bot.chat.try_lock().ok();
                     let slot = bot.voice.lock().await;
                     let mut state = bot.scene.lock().unwrap();
                     let before = state.epoch;
@@ -1314,7 +1352,11 @@ async fn main() -> Result<()> {
                         let mut p = w.ctrl.player.lock().unwrap();
                         if !p.busy()
                             && Instant::now() >= p.tail
-                            && let Some(text) = state.take_cue(now)
+                            && let Some(text) = state.take_cue(now).or_else(|| {
+                                chat.as_ref()
+                                    .filter(|c| c.idle_for_feedback())
+                                    .and_then(|_| state.take_feedback(now))
+                            })
                         {
                             let turn = p.begin();
                             if w.replies

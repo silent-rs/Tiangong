@@ -50,9 +50,22 @@ svg { flex:none } span { white-space:nowrap; overflow:hidden; text-overflow:elli
   marker.hidden = true;
   marker.setAttribute('data-local-bot-active', '');
   let timer;
-  function close() {
+  // 从系统通知或 Manager 打开普通任务时也要让出消息列，不能只监听鼠标。
+  let lastSession;
+  const offSession = bridge.on?.('state.session.meta', raw => {
+    try {
+      const {sessionId} = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (disposed || !sessionId) return;
+      if (lastSession && lastSession !== sessionId && marker.isConnected && !marker.hidden) close();
+      lastSession = sessionId;
+    } catch { /* 忽略不完整的投影 */ }
+  });
+  function close(force = false) {
     clearTimeout(timer);
-    marker.remove();
+    if (!force && marker.hasAttribute('data-in-call')) {
+      marker.hidden = true;
+      marker.dispatchEvent(new Event('local-bot:visibility'));
+    } else marker.remove();
     button.removeAttribute('aria-current');
     document.removeEventListener('click', navigate, true);
   }
@@ -65,7 +78,7 @@ svg { flex:none } span { white-space:nowrap; overflow:hidden; text-overflow:elli
   marker.addEventListener('local-bot:back', () => { close(); button.focus(); });
   marker.addEventListener('local-bot:ready', () => clearTimeout(timer));
   button.onclick = () => {
-    if (marker.isConnected) return;
+    if (marker.isConnected && !marker.hidden) return;
     const aside = proxy.closest('aside');
     const main = aside.parentElement.querySelector(':scope > main');
     const unavailable = () => {
@@ -82,17 +95,20 @@ svg { flex:none } span { white-space:nowrap; overflow:hidden; text-overflow:elli
     rename();
     button.setAttribute('aria-current', 'page');
     document.addEventListener('click', navigate, true);
-    timer = setTimeout(unavailable, 2500);
-    main.before(marker);
+    marker.hidden = false;
+    if (marker.isConnected) marker.dispatchEvent(new Event("local-bot:visibility"));
+    else { timer = setTimeout(unavailable, 2500); main.before(marker); }
     const backdrop = aside.previousElementSibling;
     if (aside.getAttribute('aria-hidden') === 'false' && backdrop?.matches('div.fixed.inset-x-0.top-12')) backdrop.click();
   };
+  marker.addEventListener("local-bot:return", () => button.click());
   registerCleanup(() => {
     disposed = true;
     clearTimeout(checkTimer);
     window.removeEventListener('tiangong:local-bot-display-name', rename);
     window.removeEventListener('storage', rename);
-    close();
+    offSession?.();
+    close(true);
   });
 })();
 </script></body></html>

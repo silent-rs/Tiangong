@@ -59,7 +59,12 @@ impl SidecarService for EchoService {
             "manager_probe" => {
                 let reply = if let Some(manager) = self.0.get() {
                     let plugin = manager.plugin();
-                    assert!(plugin.tool_specs().is_empty());
+                    let tools: Vec<_> = plugin
+                        .tool_specs()
+                        .into_iter()
+                        .map(|spec| spec.name)
+                        .collect();
+                    assert_eq!(tools, ["control", "work"]);
                     serde_json::json!({"status":"injected", "id":plugin.id()})
                 } else {
                     serde_json::json!({"status":"absent"})

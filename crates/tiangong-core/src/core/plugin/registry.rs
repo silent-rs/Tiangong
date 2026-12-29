@@ -25,6 +25,7 @@ pub(crate) fn prepare_plugins(
     config: &CoreConfig,
     trust_mode: TrustMode,
     session: &Session,
+    plugin_injection: bool,
 ) -> PreparedPlugins {
     // 提示与工具共用固定顺序，避免加载顺序变化改写请求前缀。
     let mut sorted: Vec<Arc<dyn Plugin>> = plugins.to_vec();
@@ -54,7 +55,10 @@ pub(crate) fn prepare_plugins(
         plugin.set_execution_context(workspace, trust_mode);
     }
 
-    let mut tools = vec![injection_tool_spec()];
+    let mut tools: Vec<_> = plugin_injection
+        .then(injection_tool_spec)
+        .into_iter()
+        .collect();
     let mut tool_overrides: HashMap<String, Arc<dyn ToolOverrideHandler>> = HashMap::new();
     // 插件工具一律以 `{插件id}__{工具名}` 暴露（自行命名的聚合桥除外），
     // 调用时还原原名转发。插件 id 唯一，正常不会冲突；万一仍冲突保留先注册者。
@@ -152,6 +156,7 @@ mod tests {
             &CoreConfig::default(),
             TrustMode::default(),
             &session,
+            true,
         );
         let names: Vec<&str> = prepared.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(

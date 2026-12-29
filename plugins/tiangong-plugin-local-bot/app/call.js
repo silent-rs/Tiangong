@@ -316,14 +316,54 @@
       renderCaption(active);
       updatePeople();
     } else if (open === 'tasks') {
-      details.innerHTML = `<h3>项目资料</h3>
+      details.innerHTML = `<h3>任务管理</h3><p id="task-note"></p>
+        <div class="row"><button id="manager-jobs">查看任务</button><button id="manager-projects">历史工作区</button></div>
+        <div id="manager-result" role="status"></div>
+        <h3>最近任务回报</h3><div id="reports"></div><h3>项目资料</h3>
         <p>只插入文字草稿。检查后发送，资料才会进入 Bot 历史并交给所选模型。</p>
         <button class="choice" id="pick-project">选择项目目录<small>只取根目录和 docs 下的 TODO、PROGRESS、PLAN、README 等进度文档</small></button>
         <button class="choice" id="pick-files">选择文件<small>手选存档、日志或说明，最多 10 个文本文件，合计 64 KB</small></button>
         <h3>工具与上下文</h3>
-        <p>仅使用本次对话和你选择的资料，不自动扫描工作区或其他会话。</p>
-        <button class="choice" id="compact">立即整理上下文<small>使用当前对话模型生成摘要，保留原始历史</small></button>
-        <p id="task-note"></p>`;
+        <p>可询问“我最近在哪些工作区工作？”或“打开上次的项目”。查询会向所选模型提供任务标题、状态和目录，不读取会话正文或项目文件。</p>
+        <button class="choice" id="compact">立即整理上下文<small>使用当前对话模型生成摘要，保留原始历史</small></button>`;
+      const reports = at('#reports');
+      const epoch = scene?.epoch;
+      const output = at('#manager-result');
+      const buttons = [at('#manager-jobs'), at('#manager-projects')];
+      for (const button of buttons) {
+        button.disabled = !managerAvailable || !Number.isSafeInteger(epoch) || scene.isolated;
+        button.onclick = async () => {
+          const workspaces = button === buttons[1];
+          const current = () => output.isConnected && !disposed && !scene?.isolated && scene?.epoch === epoch;
+          buttons.forEach(el => { el.disabled = true; });
+          output.textContent = '正在查询…';
+          try {
+            const data = await call('sidecar.manager_list',{epoch,workspaces});
+            if (!current()) return;
+            if (!Array.isArray(data.items)) throw Error('invalid response');
+            output.textContent = data.items.length ? `显示 ${data.items.length} / ${data.total} 条` : '暂无记录';
+            for (const item of data.items) {
+              const row = document.createElement('p');
+              row.textContent = workspaces ? `${item.workspace} · ${item.sessions} 个会话`
+                : `${item.title || item.task || '未命名任务'} · ${{running:'执行中',idle:'空闲',completed:'已完成',failed:'失败'}[item.state] || item.state}`;
+              output.append(row);
+            }
+          } catch { if (current()) output.textContent = '查询未成功，请检查宿主连接与插件授权。'; }
+          finally { if (current()) buttons.forEach(el => { el.disabled = false; }); }
+        };
+      }
+      reports.textContent = '暂无回报';
+      if (Number.isSafeInteger(epoch) && !scene.isolated) {
+        void call('sidecar.chat_reports',{epoch}).then(view => {
+          if (!reports.isConnected || disposed || scene?.isolated || scene?.epoch !== epoch || view.epoch !== epoch || !view.reports?.length) return;
+          reports.replaceChildren();
+          for (const text of view.reports) {
+            const row = document.createElement('p');
+            row.textContent = text;
+            reports.append(row);
+          }
+        }).catch(() => { reports.textContent = '无法读取回报'; });
+      }
       const managerNote = managerStatus();
       at('#task-note').textContent = attention.maintenance ? '正在整理上下文…' : [attention.notice, managerNote].filter(Boolean).join(' ');
       at('#compact').disabled = !connected || !marker.model || !!active || !!chatJob || !!attention.maintenance;
@@ -543,6 +583,7 @@
     const offline = active.micOnline === false;
     mic.setAttribute('aria-pressed',String(micMuted));
     mic.querySelector('span').textContent = micMuted ? '取消静音' : offline ? '未连接' : '静音';
+    find("#mute").textContent = micMuted ? "取消静音" : "静音";
     mic.title = micMuted ? '取消麦克风静音' : '麦克风静音';
     speaker.hidden = active.listenOnly || !!active.ttsDisabled;
     const retry = active.speakerOnline === false;
@@ -572,6 +613,7 @@
     const state = active;
     if (!state) return;
     clearCaption(state);
+    marker.removeAttribute("data-in-call");
     active = null; pendingVoice=null; if (!disposed) refresh();
     clearTimeout(state.timer);
     call('sidecar.stop',{owner:state.owner}).then(r=>{if(!active)acceptScene(r.scene);}).catch(()=>{});
@@ -583,6 +625,7 @@
     showCall();
     paint();
     pop(message,error ? 0 : 2,'call-ended');
+    if (!disposed && marker.hidden) marker.remove();
   }
   function fail(state) { if (live(state)) stop('通话失败，请检查音频设备、权限和语音模型',true); }
   function change(key, value) {
@@ -738,6 +781,7 @@
     toggle('');
     const state = {examples:new Map(), saved:new Set(), recognized:new Set(), manual:new Set(), micRevision:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
     active = state;
+    marker.setAttribute("data-in-call", "");
     paint();
     find('#call-mode').textContent = state.listenOnly ? '仅本地转写' : discussion ? '多人讨论 · 按需回答' : '语音通话';
     elapsed.textContent = '00:00';
@@ -762,7 +806,24 @@
     void start();
   }
   const releases = [];
-  proxy.style.flex = '1 1 0%'; proxy.style.minHeight = '0';
+  proxy.setAttribute('data-star-block','true');
+  proxy.style.minHeight = '0';
+  function visibilityMode() {
+    const mini = marker.hidden && !!active;
+    if (mini && open) toggle('');
+    find('#workspace').hidden = mini;
+    find('#mini').hidden = !mini;
+    proxy.style.flex = mini ? '0 0 auto' : '1 1 0%';
+    if (!mini) void acknowledge();
+  }
+  marker.addEventListener('local-bot:visibility',visibilityMode);
+  releases.push(()=>{
+    marker.removeEventListener('local-bot:visibility',visibilityMode);
+  });
+  find('#return').onclick = () => marker.dispatchEvent(new Event('local-bot:return'));
+  find('#mute').onclick = () => mic.click();
+  find('#end').onclick = () => stop();
+  proxy.style.flex = '1 1 0%';
   const rename = () => {
     let name;
     try { name = localStorage.getItem('tiangong-local-bot-display-name')?.trim(); } catch {}
@@ -781,8 +842,8 @@
       : '宿主未提供 Core Manager，当前仅跟踪本次对话。';
     const enabled = [];
     if (managerTools.includes('dispatch_work')) enabled.push('申请派工');
-    if (managerTools.includes('work')) enabled.push('查询工作');
-    if (managerTools.includes('control')) enabled.push('控制工作');
+    if (managerTools.includes('work')) enabled.push('查询工作及历史工作区');
+    if (managerTools.includes('control')) enabled.push('控制工作（打开、取消或继续普通会话）');
     return enabled.length ? `已接入 Core Manager，可用操作：${enabled.join('、')}。`
       : '已接入 Core Manager，当前未开放后台派工、查询或控制。';
   }
@@ -811,7 +872,7 @@
     void acknowledge();
   }
   async function acknowledge() {
-    if (scene?.isolated || reading || disposed || !connected || !attention.unread || document.hidden || !document.hasFocus() || !marker.isConnected || chatJob || open || history.scrollHeight - history.scrollTop - history.clientHeight >= 48) return;
+    if (scene?.isolated || marker.hidden || reading || disposed || !connected || !attention.unread || document.hidden || !document.hasFocus() || !marker.isConnected || chatJob || open || history.scrollHeight - history.scrollTop - history.clientHeight >= 48) return;
     reading = true;
     try { showAttention(await call('sidecar.chat_read',{revision:attention.revision})); }
     catch { /* 保留未读，下次进入前台重试 */ }
@@ -1003,14 +1064,12 @@
       const pending = view.attention?.compressing ? "正在整理上下文…" : view.using_tools ? '正在处理后台工作…' : '正在回答…';
       setBody(job.row,stopped ? '已停止' : view.failed ? '回答失败，请检查模型配置和网络' : view.text || (view.busy ? pending : '未收到正文'));
       if (follow) history.scrollTop = history.scrollHeight;
-      // 单人通话的资料回答只允许本机原生引擎朗读，不走前端文字回传。
+      // 原生引擎在当前通话内处理最终回答；前端不取消、不重复发送正文。
       job.privateContext=!!view.private_context;
-      const localReply = job.nativeSpeech && view.attachment_speech === true;
-      if (job.privateContext && !localReply && job.voice && job.voice.playback === job) {
-        stopSpeech(job);
-        pop('本轮涉及资料或后台工作，仅显示文字，不影响后续普通回复的播报。');
+      if (!job.nativeSpeech) {
+        if (job.privateContext) stopSpeech(job);
+        else updateSpeech(job,view);
       }
-      if (!job.nativeSpeech) updateSpeech(job,view);
       if (view.busy) { chatTimer = setTimeout(()=>watch(job),85); return; }
       if (view.usage) usage = view.usage;
       if (view.tool_failed) pop("部分工具未完成，请检查授权或重试",1);
