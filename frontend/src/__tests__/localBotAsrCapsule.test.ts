@@ -12,7 +12,7 @@ afterEach(() => {
 });
 
 // 执行插件真实控制器，仅替代繁星挂载接口和设备事件，不启动麦克风。
-async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = []) {
+async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = [], identity=false) {
   vi.useFakeTimers();
   document.body.innerHTML = '<div data-local-bot-active></div><star-mount-proxy><div></div></star-mount-proxy>';
   const root = document.querySelector('star-mount-proxy div')!.attachShadow({ mode: 'open' });
@@ -21,6 +21,8 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
   const events: object[] = ready ? [{ kind: 'ready' }] : [];
   const responses: object[] = [], acknowledgements: object[] = [];
   const call = vi.fn(async (method: string, _args: string) => {
+    if (method === 'sidecar.start') return JSON.stringify({identity});
+    if (method === 'sidecar.identity') { const args=JSON.parse(_args);return JSON.stringify({remembered:true,name:args.name||'我'}); }
     if (method === 'sidecar.reply') return JSON.stringify(acknowledgements.shift() ?? {});
     if (method === 'sidecar.chat_open') return JSON.stringify({ models: [], history, default_model: model ? 'key:test' : null });
     if (method === 'sidecar.chat_send') return JSON.stringify({ turn: 7 });
@@ -760,4 +762,83 @@ it('双人讨论默认只传点名当句，能切换为只旁听', async () => {
   expect(get('#scene-privacy').textContent).toContain('仅在本机旁听');
   await push({kind:'input',epoch:3,turn:22,isolated:true,text});
   expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_send')).toHaveLength(1);
+});
+
+it('会议核对按原句纠正，重确认后只发整理请求，不让模型输入回流前端或外放',async()=>{
+  const {get,call,push,responses,replies}=await mountCall(false,true);
+  const recording={...sensed(8,true),meeting:true,notes:{active:true,count:2}};
+  await push({scene:recording,kind:'transcript',rows:[['S1','我负责验收']]});
+  get('#signal').click();
+  const name=get('#people input') as HTMLInputElement;
+  name.value='小林';name.dispatchEvent(new Event('change'));
+  const ops=()=>call.mock.calls.filter(([op])=>op==='sidecar.scene').map(([,raw])=>JSON.parse(raw));
+  expect(ops()[0]).toMatchObject({action:'notes_name',speaker:'S1',name:'小林',epoch:8});
+  const stopped={...recording,epoch:9,notes:{active:false,count:2}};
+  await push({scene:stopped});get('#mode').click();
+  const rows=[{speaker:'S1',name:'小林',call:1,seq:1,text:'我负责验收',ms:6000},{speaker:'S?',name:'',call:1,seq:2,text:'<未确认>',ms:9000}];
+  const page={rows,total:2,page:20,offset:0};
+  call.mockResolvedValueOnce(JSON.stringify({...stopped,page}));
+  get('#review-notes').click();await vi.advanceTimersByTimeAsync(0);
+  expect(get('#scene-notes').textContent).toContain('<未确认>');
+  expect(get('#scene-notes section:last-child').querySelectorAll('button')).toHaveLength(1);
+  const field=get('#scene-notes section:last-child input') as HTMLInputElement;
+  field.value='小周';field.dispatchEvent(new Event('input'));
+  expect((get('#share-notes') as HTMLButtonElement).disabled).toBe(true);
+  const revised={...stopped,epoch:10};
+  call.mockResolvedValueOnce(JSON.stringify({...revised,page:{...page,rows:[rows[0],{...rows[1],name:'小周',corrected:true}]}}));
+  get('#scene-notes section:last-child button').click();await vi.advanceTimersByTimeAsync(0);
+  expect(ops().at(-1)).toMatchObject({action:'notes_edit',epoch:9,seq:2,scope:'line',name:'小周'});
+  get('#share-notes').click();
+  expect(get('#scene-notes').textContent).toContain('全部 2 段');
+  const sends=()=>call.mock.calls.filter(([op])=>op==='sidecar.chat_send').map(([,raw])=>JSON.parse(raw));
+  expect(sends()).toHaveLength(0);
+  call.mockResolvedValueOnce(JSON.stringify({isolated:true,turn:7,scene:revised}));
+  responses.push({scene:revised,text:'行动项：小林负责验收 [#1]',busy:false});
+  get('#share-notes').click();await vi.advanceTimersByTimeAsync(0);
+  expect(sends()).toHaveLength(1);
+  expect(sends()[0]).toMatchObject({share_notes:true,confirmed:true,epoch:10,model:'key:test',text:'整理会议材料'});
+  expect(sends()[0].native_speech).toBeUndefined();expect(replies()).toHaveLength(0);
+  expect(get('#history').textContent).toContain('小林负责验收');
+  await push({scene:sensed(11)});
+  expect(get('#history').textContent).not.toContain('小林负责验收');
+});
+
+it('自然通话只在用户标记后记住本人或经同意的同事，匹配不覆盖本场更正',async()=>{
+  const {get,push,call}=await mountCall(false,true,true,[],true);
+  const scene=sensed(3,true);
+  const ops=()=>call.mock.calls.filter(([op])=>op==='sidecar.identity').map(([,raw])=>JSON.parse(raw));
+  await push({scene:sensed(2),kind:'transcript',rows:[['S?','还没听清']]});get('#signal').click();
+  expect(get('#people button')).toBeNull();
+  await push({scene:sensed(2),kind:'transcript',rows:[['S1','我是第一位说话的人']]});
+  expect(get('#people p').textContent).toContain('第一位');
+  get('#people button').click();await vi.advanceTimersByTimeAsync(0);
+  expect(ops()[0]).toMatchObject({action:'remember',speaker:'S1',mine:true,epoch:2,confirmed:true});
+  expect(get('#phase').textContent).toBe('我');
+  await push({scene,kind:'transcript',rows:[['S2','另外一位同事']]});
+  const input=get('#people [data-person=S2] input') as HTMLInputElement;
+  input.value='林工';input.dispatchEvent(new Event('input'));input.dispatchEvent(new Event('change'));
+  const remember=get('#people section:last-child button:last-of-type');
+  remember.click();expect(ops()).toHaveLength(1);
+  remember.click();await vi.advanceTimersByTimeAsync(0);
+  expect(ops()[1]).toMatchObject({name:'林工',speaker:'S2',mine:false,consent:true,epoch:3});
+  expect(JSON.stringify(ops())).not.toContain('另外一位同事');
+  await push({scene,kind:'transcript',rows:[['S3','今天先看进度']],recognized:{S3:'王工'}});
+  expect(get('#phase').textContent).toBe('王工');
+  const renamed=get('#people [data-person=S3] input') as HTMLInputElement;
+  renamed.value='小王';renamed.dispatchEvent(new Event('change'));
+  await push({scene,kind:'transcript',rows:[['S3','继续']],recognized:{S3:'王工'}});
+  expect(get('#phase').textContent).toBe('小王');expect(ops()).toHaveLength(2);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+});
+it('称呼按需查看，二次确认后才忘记',async()=>{
+  vi.useFakeTimers();
+  const call=vi.fn(async(op:string,raw:string)=>op==='sidecar.identity'?JSON.stringify({people:JSON.parse(raw).action==='list'?[{name:'王工',id:'example'}]:[]}):'{}');
+  const get=await mountSettings(call);
+  const ops=()=>call.mock.calls.filter(([op])=>op==='sidecar.identity');
+  expect(ops()).toHaveLength(0);
+  get('#show-people').click();await vi.advanceTimersByTimeAsync(0);
+  const forget=get('#saved-people button');forget.click();expect(ops()).toHaveLength(1);
+  forget.click();await vi.advanceTimersByTimeAsync(0);
+  expect(JSON.parse(ops()[1][1])).toEqual({action:'forget',id:'example',confirmed:true});
+  expect(get('#saved-people').textContent).not.toContain('王工');
 });

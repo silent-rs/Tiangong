@@ -251,7 +251,7 @@ impl Transfer {
         }
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(7200))
+            .timeout(Duration::from_secs(45))
             .https_only(true)
             .build()?;
         let mut base = 0;
@@ -302,56 +302,123 @@ impl Transfer {
         part: &Path,
         base: u64,
     ) -> Result<()> {
+        const CHUNK: u64 = 4 * 1024 * 1024;
+        let mut buf = vec![0; 128 * 1024];
+        let mut failures = 0;
         let mut n = regular(part);
-        if n == f.size {
-            return Ok(());
-        }
         if n > f.size {
             n = 0;
         }
-        let mut req = client.get(&f.url);
-        if n > 0 {
-            req = req.header("Range", format!("bytes={n}-"));
-        }
-        let mut resp = req
-            .send()
-            .map_err(|e| e.without_url())?
-            .error_for_status()
-            .map_err(|e| e.without_url())?;
-        match resp.status().as_u16() {
-            200 => n = 0,
-            206 => {
-                let range = format!("bytes {n}-{}/{}", f.size - 1, f.size);
-                ensure!(
-                    resp.headers()
-                        .get("content-range")
-                        .is_some_and(|v| v == range.as_str()),
-                    "服务器返回的续传区间不匹配"
-                )
-            }
-            _ => bail!("下载响应无效"),
-        }
-        let mut out = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(n != 0)
-            .truncate(n == 0)
-            .open(part)?;
-        let mut buf = vec![0; 128 * 1024];
-        loop {
+        self.progress(f.name, base + n);
+        while n < f.size {
             self.check()?;
-            let count = resp.read(&mut buf)?;
-            if count == 0 {
-                break;
+            let end = (n + CHUNK).min(f.size) - 1;
+            // Use the pinned origin each time: redirects may be signed and expire.
+            let mut req = client.get(&f.url).header("Accept-Encoding", "identity");
+            if n > 0 || f.size > CHUNK {
+                req = req.header("Range", format!("bytes={n}-{end}"));
             }
-            n += count as u64;
-            ensure!(n <= f.size, "模型超出预期大小");
-            out.write_all(&buf[..count])?;
-            self.progress(f.name, base + n);
+            let mut resp = match req.send() {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let reason = if e.is_timeout() {
+                        "连接超时"
+                    } else {
+                        "网络或 TLS 连接中断"
+                    };
+                    self.retry(&mut failures, reason, None)?;
+                    continue;
+                }
+            };
+            let status = resp.status().as_u16();
+            let limit = match status {
+                200 => {
+                    // Ignored Range must never silently truncate or redownload a large prefix.
+                    ensure!(
+                        n == 0,
+                        "服务器未接受续传（HTTP 200），已保留断点，请切换网络后重试"
+                    );
+                    f.size
+                }
+                206 => {
+                    let last = resp
+                        .headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix(&format!("bytes {n}-")))
+                        .and_then(|v| v.strip_suffix(&format!("/{}", f.size)))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|v| (n..=end).contains(v))
+                        .context("服务器返回的续传区间不匹配，未写入该响应")?;
+                    last + 1
+                }
+                408 | 429 | 500 | 502 | 503 | 504 => {
+                    let after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok());
+                    drop(resp);
+                    self.retry(&mut failures, &format!("模型源 HTTP {status}"), after)?;
+                    continue;
+                }
+                _ => bail!("模型源 HTTP {status}，请检查网络或模型源"),
+            };
+            ensure!(
+                resp.content_length().is_none_or(|len| len == limit - n),
+                "响应长度与请求区间不符，未写入该响应"
+            );
+            self.check()?;
+            let mut out = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(n != 0)
+                .truncate(n == 0)
+                .open(part)
+                .context("无法打开下载临时文件")?;
+            ensure!(out.metadata()?.len() == n, "临时文件已变化，停止写入");
+            while n < limit {
+                self.check()?;
+                let len = buf.len().min((limit - n) as usize);
+                let count = match resp.read(&mut buf[..len]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => count,
+                };
+                out.write_all(&buf[..count])
+                    .context("写入模型失败，请检查磁盘和权限")?;
+                n += count as u64;
+                self.progress(f.name, base + n);
+            }
+            out.flush().context("保存下载进度失败")?;
+            drop(out);
+            drop(resp);
+            if n < limit {
+                self.retry(&mut failures, "读取中断或响应不完整", None)?;
+            } else {
+                failures = 0;
+                self.progress.lock().unwrap()["message"] = Value::Null;
+            }
         }
-        out.flush()?;
-        ensure!(n == f.size, "下载中断，请继续下载");
         Ok(())
+    }
+    fn retry(&self, failures: &mut u32, reason: &str, after: Option<u64>) -> Result<()> {
+        const RETRIES: u32 = 5;
+        self.check()?;
+        ensure!(
+            *failures < RETRIES,
+            "{reason}，重试已达上限，请稍后继续下载"
+        );
+        let seconds = after.unwrap_or(0).max(1 << *failures);
+        ensure!(seconds <= 60, "{reason}，请在 {seconds} 秒后继续下载");
+        *failures += 1;
+        self.progress.lock().unwrap()["message"] = json!(format!(
+            "{reason}，{seconds} 秒后自动续传（{failures}/{RETRIES}）"
+        ));
+        for _ in 0..seconds * 10 {
+            self.check()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.check()
     }
 }
 pub fn prepare(root: &Path, cache: Option<&Path>) -> Result<()> {
@@ -404,7 +471,7 @@ impl Manager {
                         p["running"] = json!(false);
                         p["message"] = json!(match result {
                             Ok(()) => "已校验并就绪".to_owned(),
-                            Err(e) => format!("{e}"),
+                            Err(e) => format!("{}：{e}", p["file"].as_str().unwrap_or("准备资源")),
                         });
                     })?;
                 self.0 = task;
@@ -513,10 +580,138 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn bounded_ranges_resume_after_disconnect_and_rate_limit() -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        // A real short body exercises reqwest's read error path, not just header parsing.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/model", listener.local_addr()?);
+        let server = std::thread::spawn(move || -> Result<()> {
+            for (range, response) in [
+                (
+                    "bytes=0-4194303",
+                    "206 Partial Content\r\nContent-Range: bytes 0-4194303/4194306\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\nab",
+                ),
+                (
+                    "bytes=2-4194305",
+                    "429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                (
+                    "bytes=2-4194305",
+                    "206 Partial Content\r\nContent-Range: bytes 2-3/4194306\r\nContent-Length: 2\r\nConnection: close\r\n\r\ncd",
+                ),
+                (
+                    "bytes=4-4194305",
+                    "206 Partial Content\r\nContent-Range: bytes 4-4194305/4194306\r\nContent-Length: 4194302\r\nConnection: close\r\n\r\n",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map_while(|line| line.ok().filter(|s| !s.is_empty()))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    headers
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&format!("range: {range}"))),
+                    "unexpected offset, expected {range}"
+                );
+                write!(stream, "HTTP/1.1 {response}")?;
+                if range == "bytes=4-4194305" {
+                    stream.write_all(&vec![7; 4194302])?;
+                }
+            }
+            Ok(())
+        });
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let part = temp.path().join("decoder.part");
+            let item = Asset {
+                name: "decoder",
+                size: 4194306,
+                url,
+                hash: "",
+            };
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()?;
+            let job = Transfer::default();
+            job.fetch(&client, &item, &part, 10)?;
+            let bytes = fs::read(part)?;
+            assert_eq!(&bytes[..4], b"abcd");
+            assert_eq!(bytes.len(), 4194306);
+            assert!(bytes[4..].iter().all(|b| *b == 7));
+            assert_eq!(job.progress.lock().unwrap()["bytes"], 4194316);
+            assert!(job.progress.lock().unwrap()["message"].is_null());
+            Ok(())
+        })
+        .await??;
+        server.join().unwrap()
+    }
+    #[tokio::test]
+    async fn rejected_ranges_preserve_existing_prefix() -> Result<()> {
+        for response in [
+            ResponseTemplate::new(200).set_body_bytes(b"abc"),
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-1/3")
+                .set_body_bytes(b"ab"),
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-2/4")
+                .set_body_bytes(b"bc"),
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-2/3")
+                .set_body_bytes(b"b"),
+            ResponseTemplate::new(404),
+            ResponseTemplate::new(503).insert_header("retry-after", "120"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(header("range", "bytes=1-2"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let url = server.uri();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let temp = tempfile::tempdir()?;
+                let part = temp.path().join("decoder.part");
+                fs::write(&part, b"a")?;
+                let item = Asset {
+                    name: "decoder",
+                    size: 3,
+                    url,
+                    hash: "",
+                };
+                let client = reqwest::blocking::Client::builder().no_proxy().build()?;
+                let job = Transfer::default();
+                assert!(job.fetch(&client, &item, &part, 0).is_err());
+                assert_eq!(fs::read(part)?, b"a");
+                assert_eq!(job.progress.lock().unwrap()["bytes"], 1);
+                Ok(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+    #[test]
+    fn retry_budget_and_cancel_are_bounded() {
+        let job = Transfer::default();
+        assert!(job.retry(&mut 5, "中断", None).is_err());
+        job.cancel.store(true, Ordering::Release);
+        assert!(
+            job.retry(&mut 0, "中断", None)
+                .unwrap_err()
+                .to_string()
+                .contains("取消")
+        );
+    }
+    #[tokio::test]
     async fn resume_cancel_and_verify() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(header("range", "bytes=1-"))
+            .and(header("range", "bytes=1-2"))
             .respond_with(
                 ResponseTemplate::new(206)
                     .insert_header("content-range", "bytes 1-2/3")

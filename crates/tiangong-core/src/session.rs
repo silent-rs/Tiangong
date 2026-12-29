@@ -318,6 +318,50 @@ impl Session {
             .map_err(|err| format!("session 持久化写入失败：{err}"))
     }
 
+    /// Append display-only text without creating a user turn or rebuilding context.
+    /// The session owner serializes this operation with turn startup (as for set_model_ref).
+    /// A live turn owns its own snapshot; never overwrite it from the idle path.
+    pub fn append_display_messages(
+        root: &Path,
+        id: &str,
+        rows: Vec<Message>,
+    ) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let path = Self::session_file_path(root, id)?;
+        if path.is_symlink() || root.join("sessions").is_symlink() {
+            return Err("无效的会话路径".into());
+        }
+        if crate::shared_runtime::is_running(id) {
+            return Err("会话正在执行，请稍后保存".into());
+        }
+        let mut session = if path.try_exists().map_err(|e| e.to_string())? {
+            Self::load_from_storage(root, id)?
+        } else {
+            let mut s = Self::new("新对话").with_storage_root(root);
+            s.id = id.to_owned();
+            s
+        };
+        let mut ids: std::collections::HashSet<_> =
+            session.messages.iter().map(|m| m.id.as_str()).collect();
+        for row in &rows {
+            if !matches!(row.role, Role::Notice { usage: None })
+                || row.content.len() != 1
+                || row.content[0].as_text().is_none_or(|t| t.trim().is_empty())
+                || row.id.is_empty()
+                || !ids.insert(&row.id)
+            {
+                return Err("展示消息格式或标识无效".into());
+            }
+            if let Some(render) = &row.meta.render {
+                render.validate()?;
+            }
+        }
+        session.messages.extend(rows);
+        session.updated_at = now_text();
+        session.try_persist_to_disk()
+    }
     pub fn append_message(&mut self, role: MessageRole, content: impl Into<String>) {
         self.append_message_with_reasoning(role, content, String::new());
     }
@@ -568,6 +612,47 @@ mod persistence_tests {
 
     use super::*;
 
+    #[test]
+    fn display_batch_is_atomic_and_never_a_model_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = new_id();
+        let mut s = Session::new("原有会话").with_storage_root(root);
+        s.id = id.clone();
+        s.append_message(MessageRole::User, "原有提问");
+        s.try_persist_to_disk().unwrap();
+        let row = Message::new(MessageRole::Notice, "只给界面").with_render(Some(MessageRender {
+            plugin: "example".into(),
+            view: "item".into(),
+            data: serde_json::json!({"speaker":"甲"}),
+        }));
+        assert!(
+            Session::append_display_messages(
+                root,
+                &id,
+                vec![row.clone(), Message::new(MessageRole::User, "拒绝")]
+            )
+            .is_err()
+        );
+        Session::append_display_messages(root, &id, vec![row.clone()]).unwrap();
+        assert!(Session::append_display_messages(root, &id, vec![row]).is_err());
+        let reopened = Session::load_from_storage(root, &id).unwrap();
+        assert_eq!(reopened.messages.len(), 2);
+        assert_eq!(
+            reopened.messages[1].meta.render.as_ref().unwrap().data["speaker"],
+            "甲"
+        );
+        assert_eq!(reopened.context().len(), 1);
+        assert_eq!(reopened.context()[0].id, s.messages[0].id);
+        assert!(!crate::shared_runtime::is_running(&id));
+        let path = Session::session_file_path(root, &id).unwrap();
+        std::fs::write(&path, "broken").unwrap();
+        assert!(
+            Session::append_display_messages(root, &id, vec![Message::notice("测试", "不覆盖")])
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
+    }
     #[test]
     fn atomic_replace_file_serializes_complete_replacements() -> io::Result<()> {
         let temp_dir = tempfile::tempdir()?;

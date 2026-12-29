@@ -1402,6 +1402,12 @@ async fn resume_failed_turn_rejects_busy_session() {
     let (core, _events) = core_for(&env, &sid, &server.uri());
     send_message(&core, "msg-1", "BUSY-SLOW 开始一个长任务");
     wait_requests(&server, 1).await;
+    let busy_write = crate::session::Session::append_display_messages(
+        &env.root,
+        &sid,
+        vec![tiangong_types::Message::notice("测试", "忙时不写入")],
+    );
+    assert!(busy_write.unwrap_err().contains("正在执行"));
     let error = core.resume_failed_turn().unwrap_err();
     assert!(error.contains("正在执行"), "运行中必须拒绝接续：{error}");
     core.deliver(AgentInputKind::cancel()).ok();

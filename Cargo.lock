@@ -11903,7 +11903,11 @@ dependencies = [
  "hound",
  "ort",
  "reqwest 0.13.5",
+ "ring",
  "rustfft",
+ "scru128",
+ "security-framework",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "sherpa-onnx",
@@ -11916,6 +11920,7 @@ dependencies = [
  "tiangong-types",
  "tokio",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

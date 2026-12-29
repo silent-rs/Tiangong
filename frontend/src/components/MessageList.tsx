@@ -1,3 +1,4 @@
+import { SourceMessages, VirtualMessageRows, type MessageSource } from './message/MessageSource';
 import { useStore } from "@/store/useStore";
 import { useSearchStore } from "@/store/useSearchStore";
 import { findSearchMatches } from "@/utils/search";
@@ -79,7 +80,11 @@ function shortDir(path: string): string {
   return parts.slice(-2).join('/');
 }
 
-export function MessageList({
+export function MessageList({ source, suppressWelcome }: { source?: MessageSource; suppressWelcome?: boolean } = {}) {
+  return source ? <SourceMessages source={source} /> : <SessionMessageList suppressWelcome={suppressWelcome} />;
+}
+
+function SessionMessageList({
   suppressWelcome = false,
 }: {
   /** 抑制内置空态欢迎语 */
@@ -1326,47 +1331,26 @@ export function MessageList({
               )}
 
               {/* 虚拟化渲染已完成消息 */}
-              <div
-                style={{
-                  height: virtualizer.getTotalSize(),
-                  width: "100%",
-                  position: "relative",
-                }}
-              >
-                {virtualizer.getVirtualItems().map((virtualItem) => {
+              <VirtualMessageRows list={virtualizer}>{virtualItem => {
                   const group = completedGroups[virtualItem.index];
                   if (group.type === "user") {
                     return (
-                      <div
-                        key={virtualItem.key}
-                        data-index={virtualItem.index}
-                        ref={virtualizer.measureElement}
-                        style={{
-                          position: "absolute",
-                          top: 0,
-                          left: 0,
-                          width: "100%",
-                          transform: `translateY(${virtualItem.start}px)`,
-                          scrollMarginTop: '0.5rem',
-                        }}
-                      >
-                        <UserMessageGroup
-                          group={group}
-                          runStatus={runStatus}
-                          nonEditableIds={nonEditableIds}
-                          editingMessageId={editingMessageId}
-                          editingContent={editingContent}
-                          editingAttachments={editingAttachments}
-                          editingTextareaRef={editingTextareaRef}
-                          onStartEdit={handleStartEdit}
-                          onConfirmEdit={handleConfirmEdit}
-                          onCancelEdit={handleCancelEdit}
-                          onSetEditingContent={handleSetEditingContent}
-                          onSetEditingAttachments={handleSetEditingAttachments}
-                          onAttachFiles={handleAttachFilesForEdit}
-                          onEditPaste={handleEditPaste}
-                        />
-                      </div>
+                    <UserMessageGroup
+                      group={group}
+                      runStatus={runStatus}
+                      nonEditableIds={nonEditableIds}
+                      editingMessageId={editingMessageId}
+                      editingContent={editingContent}
+                      editingAttachments={editingAttachments}
+                      editingTextareaRef={editingTextareaRef}
+                      onStartEdit={handleStartEdit}
+                      onConfirmEdit={handleConfirmEdit}
+                      onCancelEdit={handleCancelEdit}
+                      onSetEditingContent={handleSetEditingContent}
+                      onSetEditingAttachments={handleSetEditingAttachments}
+                      onAttachFiles={handleAttachFilesForEdit}
+                      onEditPaste={handleEditPaste}
+                    />
                     );
                   }
 
@@ -1377,39 +1361,23 @@ export function MessageList({
                     isThinking
                     && virtualItem.index >= liveRunStart;
                   return (
-                    <div
-                      key={virtualItem.key}
-                      data-index={virtualItem.index}
-                      ref={(el) => {
-                        if (el) virtualizer.measureElement(el);
-                      }}
-                      style={{
-                        position: "absolute",
-                        top: 0,
-                        left: 0,
-                        width: "100%",
-                        transform: `translateY(${virtualItem.start}px)`,
-                      }}
-                    >
-                      <AgentTurn
-                        key={`turn-virtual-${virtualItem.key}-${isLiveTurn ? 'active' : 'done'}`}
-                        messages={group.messages}
-                        streamingMessageId={null}
-                        streamingContent=""
-                        streamingReasoningContent=""
-                        isActive={isLiveTurn}
-                        turnElapsedMs={turnResultByGroupKey.get(group.key)?.elapsedMs}
-                        turnStatus={turnResultByGroupKey.get(group.key)?.status}
-                        finalReplyId={turnResultByGroupKey.get(group.key)?.finalReplyId}
-                        canContinue={group.key === resumableGroupKey}
-                        continuing={continuingTurnId != null}
-                        onContinueTurn={resumableGroupKey ? () => { void handleContinueTurn(); } : undefined}
-                        onSupplementTurn={handleSupplementTurn}
-                      />
-                    </div>
+                  <AgentTurn
+                    key={`turn-virtual-${virtualItem.key}-${isLiveTurn ? 'active' : 'done'}`}
+                    messages={group.messages}
+                    streamingMessageId={null}
+                    streamingContent=""
+                    streamingReasoningContent=""
+                    isActive={isLiveTurn}
+                    turnElapsedMs={turnResultByGroupKey.get(group.key)?.elapsedMs}
+                    turnStatus={turnResultByGroupKey.get(group.key)?.status}
+                    finalReplyId={turnResultByGroupKey.get(group.key)?.finalReplyId}
+                    canContinue={group.key === resumableGroupKey}
+                    continuing={continuingTurnId != null}
+                    onContinueTurn={resumableGroupKey ? () => { void handleContinueTurn(); } : undefined}
+                    onSupplementTurn={handleSupplementTurn}
+                  />
                   );
-                })}
-              </div>
+              }}</VirtualMessageRows>
 
               {/* 流式消息区域（始终渲染，不参与虚拟化） */}
               {streamingGroup && (

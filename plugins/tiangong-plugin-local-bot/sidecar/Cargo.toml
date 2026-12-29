@@ -17,6 +17,10 @@ tiangong-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+scru128 = { workspace = true }
+ring = "0.17"
+zeroize = "1"
 tiangong-plugin-sidecar = { workspace = true, features = ["host-model", "host-manager"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 cpal = { workspace = true }
@@ -35,6 +39,8 @@ tempfile = { workspace = true }
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 tensa-voxcpm = { git = "https://github.com/tyrchen/tensa", rev = "e093a710a6acc54e84cfc194d2af8df9f26624e3" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
 [dev-dependencies]
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util"] }

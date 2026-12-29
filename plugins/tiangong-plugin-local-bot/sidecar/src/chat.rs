@@ -80,6 +80,55 @@ impl Drop for Chat {
     }
 }
 impl Chat {
+    pub(super) fn storage(&self) -> Result<&std::path::Path> {
+        ensure!(self.lease.is_some(), "请先打开中枢");
+        self.root.as_deref().context("缺少私有会话目录")
+    }
+    fn history(s: &Session, before: Option<&str>) -> Result<Value> {
+        let replies: std::collections::HashSet<_> =
+            s.messages.iter().filter_map(|m| m.final_reply()).collect();
+        let end = match before {
+            Some(id) => s
+                .messages
+                .iter()
+                .position(|m| m.id == id)
+                .context("历史已变化，请重新打开")?,
+            None => s.messages.len(),
+        };
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        for m in s.messages[..end].iter().rev() {
+            let voice = crate::scene::voice_data(m);
+            let role = if m.is_user_input() {
+                "user"
+            } else if m.role == tiangong_types::MessageRole::Notice && voice.is_some() {
+                "voice"
+            } else if replies.contains(m.id.as_str()) {
+                "bot"
+            } else {
+                continue;
+            };
+            let text = m
+                .content
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<String>();
+            bytes += text.len();
+            if !rows.is_empty() && (rows.len() >= 150 || bytes > 512 * 1024) {
+                more = true;
+                break;
+            }
+            rows.push(json!({"id":m.id,"role":role,"text":text,"at":m.created_at,"voice":voice}));
+        }
+        rows.reverse();
+        let cursor = if more {
+            rows.first().map(|r| r["id"].clone())
+        } else {
+            None
+        };
+        Ok(json!({"history":rows,"before":cursor}))
+    }
     fn completed(&mut self) {
         self.attention.idle_since = (!self.cancelled).then(std::time::Instant::now);
         if !self.cancelled
@@ -306,28 +355,15 @@ impl Chat {
             return Ok(view);
         }
         self.models = entries;
-        let mut rows = Vec::new();
+        view["history"] = json!([]);
         if root.join("sessions/primary.json").exists() {
             let s = Session::load_from_storage(&root, BOT_SESSION_ID)
                 .map_err(|_| anyhow::anyhow!("Bot 历史读取失败"))?;
             view["usage"] = json!({"total":s.token_usage.total_tokens,"tps":s.messages.iter().rev().find(|m|s.is_final_reply(&m.id)).and_then(display_tps)});
-            for m in s
-                .messages
-                .iter()
-                .rev()
-                .filter(|m| m.is_user_input() || s.is_final_reply(&m.id))
-                .take(150)
-            {
-                let text = m
-                    .content
-                    .iter()
-                    .filter_map(ContentBlock::as_text)
-                    .collect::<String>();
-                rows.push(json!({"role":if m.is_user_input(){"user"}else{"bot"},"text":text,"at":m.created_at}));
-            }
-            rows.reverse();
+            let mut page = Self::history(&s, None)?;
+            view["history"] = page["history"].take();
+            view["before"] = page["before"].take();
         }
-        view["history"] = Value::Array(rows);
         Ok(view)
     }
     pub(super) async fn handle(
@@ -351,6 +387,16 @@ impl Chat {
             return Ok(self.attention.view());
         }
         let root = self.root.as_ref().context("请重新打开 Bot")?.clone();
+        if op == "chat_history" {
+            let state = self.scene.lock().unwrap();
+            ensure!(
+                !state.public() && !state.in_call && args["epoch"] == state.epoch,
+                "当前不能访问历史"
+            );
+            let s =
+                Session::load_from_storage(&root, BOT_SESSION_ID).map_err(anyhow::Error::msg)?;
+            return Self::history(&s, args["before"].as_str());
+        }
         if op == "chat_save_settings" {
             ensure!(!self.drain(), "请等待当前回答结束");
             let id = args["model"].as_str().context("请选择模型")?;
@@ -409,10 +455,16 @@ impl Chat {
         }
         if op == "chat_send" {
             ensure!(self.snapshot()["busy"] == false, "Bot 正在回答");
+            let minutes = args["share_notes"] == true && args["isolated"] == true;
+            let limit = if minutes {
+                crate::scene::MATERIAL_LIMIT
+            } else {
+                65536
+            };
             let text = args["text"]
                 .as_str()
                 .map(str::trim)
-                .filter(|t| !t.is_empty() && t.len() <= 65536)
+                .filter(|t| !t.is_empty() && t.len() <= limit)
                 .context("消息为空或过长")?;
             let model = args["model"].as_str().context("请选择模型")?;
             let selected = self
@@ -446,6 +498,7 @@ impl Chat {
                 self.public_epoch = Some(epoch);
                 self.public = Some(public::PublicReply::start(
                     provider,
+                    minutes,
                     text.to_owned(),
                     epoch,
                     self.scene.clone(),
@@ -503,8 +556,12 @@ impl Chat {
             self.attention.compression = None;
             self.tool_failed = false;
             self.text.clear();
-            core.deliver(AgentInputKind::prepared(vec![ContentBlock::text(text)]))
-                .map_err(|_| anyhow::anyhow!("Bot 无法开始对话"))?;
+            let render = (args["spoken"] == true)
+                .then(|| crate::scene::voice_render(args["voice_source"].clone()));
+            core.deliver(
+                AgentInputKind::prepared(vec![ContentBlock::text(text)]).with_render(render),
+            )
+            .map_err(|_| anyhow::anyhow!("Bot 无法开始对话"))?;
             if let Some(n) = self.narrator.take() {
                 n.cancel();
             }

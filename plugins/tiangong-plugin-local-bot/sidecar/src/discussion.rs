@@ -20,7 +20,7 @@ fn unit(mut v: Vec<f32>) -> Vec<f32> {
     }
     v
 }
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 #[derive(Default)]
@@ -29,6 +29,13 @@ pub struct People {
     known: usize,
 }
 impl People {
+    pub fn confirmed(&self, label: &str) -> Option<&[f32]> {
+        let id = label.strip_prefix('S')?.parse::<usize>().ok()?;
+        self.profiles
+            .iter()
+            .find(|p| id > 0 && p.id == id)
+            .map(|p| p.center.as_slice())
+    }
     pub fn counts(&mut self, now: u64) -> (usize, usize, usize) {
         self.profiles
             .retain(|p| p.id != 0 || now.saturating_sub(p.last) < 30000);

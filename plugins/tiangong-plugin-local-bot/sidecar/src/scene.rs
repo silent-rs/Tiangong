@@ -1,4 +1,5 @@
 //! Local, bounded activity state. A scene may reduce access; it never grants it.
+pub(crate) use notes::{MATERIAL_LIMIT, voice_data, voice_render};
 mod notes;
 use crate::discussion::{self, Meeting};
 use anyhow::{Context, Result, ensure};
@@ -227,8 +228,11 @@ impl Scene {
         })
     }
     fn change(&mut self, mode: Mode, why: &'static str, now: u64) {
-        if mode != Mode::Meeting || self.mode != Mode::Meeting {
-            self.notes = notes::Notes::default();
+        // Leaving a recording scope stops collection, not the ability to save its text.
+        if (self.mode == Mode::Meeting && mode != Mode::Meeting)
+            || (self.mode != Mode::Personal && mode == Mode::Personal)
+        {
+            self.notes.stop();
         }
         self.epoch += 1;
         self.last = now;
@@ -247,6 +251,7 @@ impl Scene {
     }
     pub fn begin(&mut self, args: &Value) {
         let now = self.now();
+        self.notes.next_call();
         self.in_call = true;
         self.transcribe = args["listen_only"] == true;
         self.sensing = args["sense"] == true;
@@ -462,26 +467,98 @@ impl Scene {
         });
         self.pending_cue = self.reminder;
     }
+    fn finish_meeting(&mut self, now: u64) {
+        self.notes.stop();
+        self.change(Mode::Personal, "活动已结束，未自动保存或发送", now);
+    }
+    pub fn stored_page(&self, root: &Path, args: &Value) -> Result<Value> {
+        ensure!(
+            !self.public() && !self.in_call && args["epoch"] == self.epoch,
+            "请先回到私人对话"
+        );
+        let batch = args["batch"].as_str().context("缺少消息分组")?;
+        notes::Notes::from_history(root, batch)?
+            .preview(args["offset"].as_u64().unwrap_or_default() as usize)
+    }
+    pub fn stored_material(&self, root: &Path, args: &Value) -> Result<String> {
+        ensure!(
+            !self.public()
+                && !self.in_call
+                && args["epoch"] == self.epoch
+                && args["confirmed"] == true
+                && args["spoken"] != true
+                && args["share_review"] != true,
+            "请在私人对话确认分享"
+        );
+        notes::Notes::from_history(root, args["batch"].as_str().context("缺少消息分组")?)?
+            .material()
+    }
+    pub fn meeting_rows(&mut self, args: &Value, now: u64) -> Result<Value> {
+        ensure!(
+            !self.in_call || !self.notes.previous_call(),
+            "请在通话结束后核对上场发言"
+        );
+        ensure!(
+            (self.notes.has_rows() || self.notes.active) && args["epoch"] == self.epoch,
+            "会议已变更"
+        );
+        if args["action"] == "notes_name" {
+            ensure!(self.in_call && self.notes.active, "请在核对页修改姓名");
+            self.notes.name(
+                args["speaker"].as_str().context("缺少编号")?,
+                args["name"].as_str().context("缺少称呼")?.trim(),
+            )?;
+            return Ok(Value::Null);
+        }
+        let offset = args["offset"].as_u64().unwrap_or_default() as usize;
+        if args["action"] == "notes_edit" {
+            self.notes.edit(args)?;
+            self.revise("已修正记录，未发送模型", now);
+        }
+        self.notes.preview(offset)
+    }
+    pub fn meeting_material(&self, args: &Value) -> Result<String> {
+        ensure!(
+            !self.in_call || !self.notes.previous_call(),
+            "不可跨通话分享"
+        );
+        ensure!(
+            (self.notes.has_rows() || self.notes.active)
+                && !self.transcribe
+                && args["epoch"] == self.epoch
+                && args["confirmed"] == true
+                && args["spoken"] != true
+                && args["share_review"] != true,
+            "请核对本场记录并确认分享"
+        );
+        self.notes.material()
+    }
     pub fn note_action(
         &mut self,
         root: &Path,
         op: &str,
-        confirmed: bool,
+        args: &Value,
         now: u64,
     ) -> Result<Option<String>> {
-        ensure!(self.mode == Mode::Meeting, "会议已结束");
         let mut saved = None;
         match op {
             "notes_start" => {
+                ensure!(self.in_call, "仅在已授权的通话中记录");
+                ensure!(!self.notes.previous_call(), "请先保存或清除上一通话的文字");
                 ensure!(
-                    self.in_call && !self.transcribe,
-                    "仅在已授权的会议通话中记录"
+                    args["confirmed"] == true && !self.notes.active,
+                    "需要确认记录"
                 );
-                self.notes.start(confirmed, now)?;
+                self.notes.seed_names(&args["names"])?;
+                self.notes.start(true, now)?;
             }
             "notes_stop" => self.notes.stop(),
+            "notes_clear" => {
+                ensure!(args["confirmed"] == true, "请确认清除");
+                self.notes = notes::Notes::default();
+            }
             "notes_save" => {
-                saved = Some(self.notes.save(root, confirmed)?);
+                saved = Some(self.notes.save(root, args["confirmed"] == true)?);
             }
             _ => anyhow::bail!("未知记录操作"),
         }
@@ -495,13 +572,19 @@ impl Scene {
         );
         Ok(saved)
     }
-    pub fn record(&mut self, rows: &[(String, String)], now: u64) {
-        if self.mode == Mode::Meeting && self.in_call && !self.transcribe {
-            for (speaker, text) in rows {
-                self.notes
-                    .append(speaker, text, self.agenda.item.max(1), now);
-            }
+    pub fn suggest_name(&mut self, id: &str, name: &str) {
+        self.notes.suggest(id, name);
+    }
+    pub fn record(&mut self, rows: &[(String, String)], now: u64) -> Vec<Option<usize>> {
+        if !self.in_call || !self.notes.active {
+            return Vec::new();
         }
+        rows.iter()
+            .map(|(speaker, text)| {
+                self.notes
+                    .append(speaker, text, self.agenda.item.max(1), now)
+            })
+            .collect()
     }
     pub fn recording_only(&self) -> bool {
         self.notes.only
@@ -516,7 +599,7 @@ impl Scene {
                 self.revise("已更改本次多人提问范围", now);
             }
             "personal" => self.reset_personal(now),
-            "end" => self.change(Mode::Personal, "本次活动结束，未自动保存或派工", now),
+            "end" => self.finish_meeting(now),
             "listen" => self.change(Mode::Listening, "你要求先听，不主动回应", now),
             "group" => {
                 self.protect = true;
@@ -689,7 +772,7 @@ impl Scene {
                     | "结束评审"
                     | "评审结束"
             ) {
-                self.change(Mode::Personal, "临时状态已结束，未归档或派工", now);
+                self.finish_meeting(now);
                 return Action::Local(self.reason.into());
             }
             if matches!(s, "我来主持" | "交还主持权" | "暂停主持" | "先暂停主持")
@@ -1147,14 +1230,134 @@ mod lifecycle_tests {
         assert!(!s.in_call);
     }
     #[test]
+    fn display_messages_survive_scene_switch_and_stay_in_one_call() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Scene::default();
+        let consent = json!({"confirmed":true});
+        s.begin(&json!({"listen_only":true}));
+        assert!(s.record(&[("S1".into(), "未授权".into())], 0).is_empty());
+        s.note_action(dir.path(), "notes_start", &consent, 1)?;
+        assert_eq!(
+            s.record(
+                &[("S1".into(), "甲".into()), ("重叠".into(), "不可靠".into())],
+                2
+            ),
+            vec![Some(1), None]
+        );
+        s.control("group", 3)?;
+        assert_eq!(s.record(&[("S2".into(), "乙".into())], 4), vec![Some(2)]);
+        s.end();
+        s.begin(&json!({}));
+        assert!(
+            s.meeting_rows(&json!({"epoch":s.epoch,"action":"notes_preview"}), 5)
+                .is_err()
+        );
+        assert!(
+            s.meeting_material(&json!({"epoch":s.epoch,"confirmed":true}))
+                .is_err()
+        );
+        s.end();
+        let batch = s
+            .note_action(dir.path(), "notes_save", &consent, 6)?
+            .unwrap();
+        let q = json!({"epoch":s.epoch,"batch":batch});
+        let page = s.stored_page(dir.path(), &q)?;
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["rows"][0]["text"], "甲");
+        assert_eq!(page["rows"][1]["text"], "乙");
+        assert!(s.stored_material(dir.path(), &q).is_err());
+        assert!(!dir.path().join("meetings").exists());
+        Ok(())
+    }
+    #[test]
+    fn minutes_are_scoped_to_a_stopped_reviewed_meeting() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut s = Scene::default();
+        s.begin(&json!({"sense":true}));
+        s.control("meeting", 1)?;
+        let start = json!({"confirmed":true,"names":{"S1":"小林"}});
+        s.record(&[("S1".into(), "会前私语".into())], 2);
+        s.note_action(root.path(), "notes_start", &start, 3)?;
+        s.record(
+            &[
+                ("S1".into(), "我负责接口".into()),
+                ("S2".into(), "周五只是建议".into()),
+                ("S?".into(), "还需评估".into()),
+                ("S1".into(), "我来测试".into()),
+            ],
+            4,
+        );
+        s.meeting_rows(
+            &json!({"action":"notes_name","epoch":s.epoch,"speaker":"S2","name":"小李"}),
+            5,
+        )?;
+        assert!(
+            s.meeting_material(&json!({"epoch":s.epoch,"confirmed":true}))
+                .is_err()
+        );
+        assert!(!s.view().to_string().contains("小李"));
+        s.end();
+        s.begin(&json!({"sense":true}));
+        assert!(
+            s.note_action(root.path(), "notes_start", &json!({"confirmed":true}), 6)
+                .is_err()
+        );
+        assert!(
+            s.record(&[("S1".into(), "我负责验收".into())], 7)
+                .is_empty()
+        );
+        s.end();
+        s.note_action(root.path(), "notes_stop", &Value::Null, 8)?;
+        let old = json!({"epoch":s.epoch,"confirmed":true});
+        let edit = |seq: u32, scope: &str, name: &str, epoch: u64| json!({"action":"notes_edit","epoch":epoch,"seq":seq,"scope":scope,"name":name});
+        assert!(
+            s.meeting_rows(&edit(3, "speaker", "某人", s.epoch), 9)
+                .is_err()
+        );
+        let page = s.meeting_rows(&edit(4, "line", "小周", s.epoch), 10)?;
+        assert_eq!(page["rows"][0]["name"], "小林");
+        let page = s.meeting_rows(&edit(1, "speaker", "林工", s.epoch), 11)?;
+        let rows = &page["rows"];
+        assert_eq!(rows[0]["name"], "林工");
+        assert_eq!(rows[1]["name"], "小李");
+        assert_eq!(rows[2]["name"], "");
+        assert_eq!(rows[3]["name"], "小周");
+        assert_eq!(rows.as_array().unwrap().len(), 4);
+        assert!(s.meeting_material(&old).is_err());
+        assert!(s.meeting_material(&json!({"epoch":s.epoch})).is_err());
+        assert!(
+            s.meeting_material(&json!({"epoch":s.epoch,"confirmed":true,"spoken":true}))
+                .is_err()
+        );
+        let share = json!({"epoch":s.epoch,"confirmed":true});
+        let body = s.meeting_material(&share)?;
+        assert!(!body.contains("会前私语"));
+        let sent = body
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(sent, rows.as_array().unwrap().clone());
+        let saved = s
+            .note_action(root.path(), "notes_save", &share, 12)?
+            .unwrap();
+        let data = notes::Notes::from_history(root.path(), &saved)?.preview(0)?;
+        assert_eq!(&data["rows"], rows);
+        assert!(s.meeting_material(&share).is_err());
+        Ok(())
+    }
+    #[test]
     fn recording_only_blocks_host_and_sharing_even_with_named_consent() {
         let mut s = Scene::default();
         s.begin(&json!({"share_named":true}));
         s.hear("天工，今天你只负责记录，不要打断我们", false, 1);
         let root = tempfile::tempdir().unwrap();
         assert!(s.notes.requested && !s.notes.active && !s.can_send());
-        assert!(s.note_action(root.path(), "notes_start", false, 2).is_err());
-        s.note_action(root.path(), "notes_start", true, 3).unwrap();
+        assert!(
+            s.note_action(root.path(), "notes_start", &json!({"confirmed":false}), 2)
+                .is_err()
+        );
+        s.note_action(root.path(), "notes_start", &json!({"confirmed":true}), 3)
+            .unwrap();
         assert!(s.control("host", 4).is_err());
         s.hear("天工，帮我们主持十分钟", false, 5);
         assert_eq!(s.role, Role::Guest);

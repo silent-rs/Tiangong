@@ -20,6 +20,9 @@ const nativeInput = vi.fn(), nativeKey = vi.fn(), nativeClick = vi.fn(), nativeM
 const sends: string[] = [];
 const models: string[] = [];
 let hold = false;
+let savedVoice = false;
+const storedScene = { epoch: 21, isolated: false, label: '普通对话', notes: {active: false, count: 0} };
+const storedRecord = {id:'v1',role:'voice',at:'2026-01-02 12:34:56.100',text:'周五我验收',voice:{speaker:'S2',name:'林工',batch:'saved'}};
 let cancellations = 0;
 const view = (owner: string) => document.querySelector(`[data-star-owner="${owner}"] [data-star-shadow-host]`)?.shadowRoot;
 const bot = () => document.querySelector('main [data-star-owner="local-bot"] [data-star-shadow-host]')!.shadowRoot!;
@@ -49,6 +52,12 @@ beforeEach(async () => {
   react = createRoot(composer);
   await renderEditor('first');
   host = await Stars.attach(document.body, { bridge: { async call(_ctx, op, args) {
+    if (op === 'sidecar.chat_open' && savedVoice) return JSON.stringify({default_model:'bot',models:[],scene:storedScene,history:[storedRecord]});
+    if (op === 'sidecar.scene' && JSON.parse(args).action==='stored_preview') {
+      const request=JSON.parse(args);
+      if(request.batch!=='saved' || request.epoch!==21) throw Error('unexpected selection');
+      return JSON.stringify({...storedScene,page:{offset:0,total:1,page:20,rows:[{seq:1,call:1,ms:0,...storedRecord.voice,text:storedRecord.text}]}});
+    }
     if (op === 'sidecar.chat_open') return JSON.stringify({ default_model:'bot', models:['bot','second'].map(key => ({ key, label:'助手模型', provider:key })), history:[] });
     if (op === 'sidecar.chat_settings') return JSON.stringify({selected_model:'second',effort:'high'});
     if (op === 'sidecar.chat_send') { sends.push(JSON.parse(args).text); models.push(JSON.parse(args).model); return JSON.stringify({ turn:sends.length }); }
@@ -58,7 +67,7 @@ beforeEach(async () => {
   } } });
 });
 afterEach(async () => {
-  host?.dispose();
+  await act(async () => { host?.dispose(); });
   await act(async () => react?.unmount());
   document.body.replaceChildren();
   vi.unstubAllGlobals();
@@ -249,4 +258,37 @@ it('主线能力边界：复合选择器拒绝复制；投射保留原 React 事
   expect(composer.querySelector('[role=combobox]')).toBe(original);
   expect(original.style.position).toBe('relative');
   expect(original.style.getPropertyPriority('position')).toBe('important');
+});
+
+it('中枢用真实宿主独立消息源，流式回复不进入普通会话', async () => {
+  const { registerMessageList } = await import('@/components/MessageListElement');
+  registerMessageList();
+  await act(async()=>{await open();});
+  const list=bot().querySelector('#history')!;
+  expect(list.hasAttribute('data-host-list')).toBe(true);
+  const editor=copy()!;
+  await act(async()=>{type(editor,'独立消息源');key(editor);await tick();});
+  await vi.waitFor(()=>expect(list.querySelectorAll('[data-message-id]')).toHaveLength(2));
+  expect(list.querySelector('[data-user]')?.textContent).toContain('独立消息源');
+  expect(list.textContent).toContain('已回答');
+  expect(list.textContent).not.toContain('普通会话草稿');
+  expect(sends).toEqual(['独立消息源']);
+});
+
+it('从宿主列表回查指定的通话消息，打开核对不发起推理', async () => {
+  const { registerMessageList } = await import('@/components/MessageListElement');
+  registerMessageList();
+  savedVoice = true;
+  try {
+    await act(async () => { await open(); });
+    const list = bot().querySelector('#history')!;
+    expect(list.querySelector('[data-message-id="v1"]')?.textContent).toContain('林工');
+    expect(list.textContent).toContain('周五我验收');
+    expect(list.textContent).toContain('12:34:56');
+    await act(async () => { list.querySelector<HTMLButtonElement>('.entry button')!.click(); await tick(); });
+    expect(bot().querySelector('#scene-notes')?.textContent).toContain('已保存的通话消息');
+    expect(bot().querySelector('#scene-notes')?.textContent).toContain('林工');
+    expect(bot().querySelector('#scene-notes input')).toBeNull();
+    expect(sends).toEqual([]);
+  } finally { savedVoice = false; }
 });

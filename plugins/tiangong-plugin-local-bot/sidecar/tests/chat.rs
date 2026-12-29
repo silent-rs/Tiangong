@@ -617,3 +617,78 @@ async fn public_scene_never_inherits_private_context_or_tools() {
         let req=c.calls.last().unwrap().to_string();assert!(req.contains("紫线"));assert!(!req.contains("公开问题甲乙"));c.close().await;
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn stored_voice_messages_are_paged_and_shared_only_by_selected_batch() {
+    use tiangong_core::session::{Message, MessageRender, MessageRole, Session};
+    let dir = tempfile::tempdir().unwrap();
+    let voice = |batch: &str, seq: usize, body: &str| {
+        Message::new(MessageRole::Notice,body).with_render(Some(MessageRender{
+        plugin:"local-bot".into(),view:"voice".into(),data:json!({"batch":batch,"seq":seq,"name":"林工","speaker":"S1","call":1,"ms":500,"item":1})
+    }))
+    };
+    let mut entries = vec![voice("old", 1, "上次讨论")];
+    entries.extend((1..=151).map(|seq| {
+        voice(
+            "chosen",
+            seq,
+            if seq == 1 {
+                "首句验收"
+            } else {
+                "本次讨论"
+            },
+        )
+    }));
+    Session::append_display_messages(dir.path(), "primary", entries).unwrap();
+    let mut c = project_client(dir.path()).await;
+    let view = c.call("chat_open", json!({})).await;
+    assert_eq!(view["history"].as_array().unwrap().len(), 150);
+    assert_eq!(view["history"][0]["voice"]["name"], "林工");
+    let epoch = &view["scene"]["epoch"];
+    let older = c
+        .call(
+            "chat_history",
+            json!({"before":view["before"],"epoch":epoch}),
+        )
+        .await;
+    assert_eq!(older["history"].as_array().unwrap().len(), 2);
+    assert_eq!(older["history"][1]["text"], "首句验收");
+    let preview = json!({"action":"stored_preview","batch":"chosen","epoch":epoch});
+    let page = c.call("scene", preview.clone()).await;
+    assert_eq!(page["page"]["total"], 151);
+    assert!(c.calls.is_empty());
+    let mut args = json!({"share_notes":true,"batch":"chosen","epoch":epoch,"model":"key:a","text":"不能以此替代原文"});
+    assert_eq!(
+        c.response("chat_send", args.clone()).await["success"],
+        false
+    );
+    args["confirmed"] = json!(true);
+    let turn = c.call("chat_send", args.clone()).await;
+    assert_eq!(turn["isolated"], true);
+    assert_eq!(finish(&mut c, turn).await["text"], "收到");
+    let payload = c.calls.last().unwrap();
+    assert_eq!(payload["tools"], json!([]));
+    let request = payload.to_string();
+    assert!(request.contains("首句验收") && request.contains("本次讨论"));
+    assert!(!request.contains("上次讨论") && !request.contains("不能以此替代原文"));
+    let private = c
+        .call(
+            "chat_send",
+            json!({"text":"普通输入","model":"key:a","effort":"low"}),
+        )
+        .await;
+    finish(&mut c, private).await;
+    let request = c.calls.last().unwrap().to_string();
+    assert!(
+        request.contains("普通输入")
+            && !request.contains("本次讨论")
+            && !request.contains("首句验收")
+    );
+    let meeting = c
+        .call("scene", json!({"action":"meeting","epoch":epoch}))
+        .await;
+    args["epoch"] = meeting["epoch"].clone();
+    assert_eq!(c.response("chat_send", args).await["success"], false);
+    assert_eq!(c.response("scene", preview).await["success"], false);
+    c.close().await;
+}

@@ -21,6 +21,8 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
 <section><h3>语音通话</h3>
 <p>点击语音按钮直接接通。单人通话会把定稿交给所选模型，使用本机声音时也会朗读带资料的最终回答。多人讨论默认只发送明确点名天工的当句，可在状态栏切换为只旁听。</p>
 <div id="voice-prefs">读取本地设置…</div><output id="message" role="alert"></output></section>
+<section><h3>记住的声音</h3><p>在通话的语音胶囊中直接标记自己或经同意的常用人员，无需专门录音。忘记后不再自动匹配，已保存的会议文字不变。</p>
+<button id="show-people">管理本机称呼</button><div id="saved-people"></div></section>
 </main>
 <script>
 (() => {
@@ -32,6 +34,25 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
     clearTimeout(packTimer);
     if(at('#preview')?.dataset.busy) void call('voice_preview_stop').catch(()=>{});
   });
+  async function managePeople(args={action:'list'}) {
+    const host=at('#saved-people');host.textContent='读取中…';
+    try {
+      const {people}=await call('identity',args);
+      if(disposed)return;
+      host.textContent=people.length?'':'还没有记住的声音。';
+      for(const person of people){
+        const row=document.createElement('div');row.className='row';
+        row.textContent=person.name+(person.mine?' · 本人':'');
+        const forget=document.createElement('button');forget.textContent='忘记';
+        forget.onclick=()=>{
+          if(forget.dataset.confirm)return void managePeople({action:'forget',id:person.id,confirmed:true});
+          forget.dataset.confirm='yes';forget.textContent='确认忘记此声音';
+        };
+        row.append(forget);host.append(row);
+      }
+    }catch{host.textContent='请在通话结束后操作，并确认本机钥匙串可用。';}
+  }
+  at('#show-people').onclick=()=>void managePeople();
   async function chatSettings() {
     const model = at('#model'), effort = at('#effort'), auto = at('#idle-auto'), note = at('#model-note');
     try {
