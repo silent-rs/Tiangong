@@ -110,7 +110,7 @@
       }
     }
   }
-  let scene = null, sceneTimer, pendingVoice=null;
+  let scene = null, sceneTimer, pendingVoice=null, desktopCall=false;
   const clock = seconds => seconds == null ? '' : `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
   function acceptScene(next) {
     if (disposed || !Number.isSafeInteger(next?.epoch) || next.epoch < (scene?.epoch ?? 0)) return;
@@ -124,9 +124,10 @@
       pendingVoice = null;
       if (active) { active.playback=null; active.rows=[]; active.draft=''; active.examples.clear(); for(const p of caps.querySelectorAll('#people section p'))p.textContent=''; }
       if (chatJob?.epoch && chatJob.epoch !== next.epoch && chatJob.isolated) chatJob.expired=true;
-      if(hosted)timeline=timeline.filter(row=>!row.transient);else for (const el of history.querySelectorAll('[data-transient]')) el.remove();
+      timeline = timeline.filter(row => !row.transient);
     }
     scene = next; discussion = !!scene.group;
+    if (changed && connected && !scene.isolated) void syncReports();
     if (changed) {
       history.toggleAttribute('data-isolated', !!next.isolated);
       paint();
@@ -160,13 +161,11 @@
       if (open==='mode') renderScene();
       if(action==='notes_clear'){
         timeline=timeline.filter(row=>!row.retained);
-        if(!hosted)for(const el of history.querySelectorAll('[data-current]'))el.remove();
         paint();
       }
       if(result.saved){
         toggle('');pop('已保存到中枢消息，回到私人对话后可整理。');
         for(const row of timeline)if(row.retained){row.batch=result.saved;row.retained=false;}
-        if(!hosted)for(const el of history.querySelectorAll('[data-current]'))delete el.dataset.current;
         paint();
       }
     } catch { if (open==='mode') at('#scene-reason').textContent='操作未完成，状态可能已变化。请检查触发词或重新打开。'; }
@@ -184,7 +183,7 @@
       acceptScene(next);
       const notes=at('#scene-notes');
       if(!notes || scene.epoch!==next.epoch) return;
-      if(edit && hosted){
+      if(edit){
         const target=timeline.find(r=>r.retained===edit.seq);
         if(target){
           for(const row of timeline){
@@ -243,6 +242,7 @@
     at('#scene-privacy').textContent=scene?.isolated ? '不带私人历史或工具。'+(scene.can_send?'可点名、同人短追问和确认补充。':scene.accepts_call?'说“天工，请发表意见”即可提问，只发送点名当句。':'语音仅在本机旁听。') : (active?.listenOnly?'仅本地转写':active&&!scene?.sensing?'当前仅按对话内容判断，未启用分声。':'可根据语义和发言关系调整，未授权不记录会议。');
     const add=(where,title,fn,cls='')=>{const b=document.createElement('button'); b.textContent=title;b.className=cls;b.onclick=fn;where.append(b);return b;};
     const actions=at('.scene-actions');
+    if(active?.native && active.identity) add(actions,'发言人与本人声音',()=>toggle('signal'));
     add(actions,'判断有误 · 恢复普通',()=>changeScene('personal'),'choice');
     add(actions,'多人讨论 · 先旁听',()=>changeScene('group'),'choice');
     if (!scene) return;
@@ -346,6 +346,13 @@
               const row = document.createElement('p');
               row.textContent = workspaces ? `${item.workspace} · ${item.sessions} 个会话`
                 : `${item.title || item.task || '未命名任务'} · ${{running:'执行中',idle:'空闲',completed:'已完成',failed:'失败'}[item.state] || item.state}`;
+              const model = item.current_model || item.requested_config;
+              if (!workspaces && model) {
+                const status = {configured:'配置可解析，未在线验证',missing_reference:'模型引用已失效，请重选',missing_provider:'供应商不存在',missing_default:'未配置默认模型',invalid_configuration:'模型配置不可用'};
+                const info = document.createElement('small');
+                info.textContent = `${item.current_model ? '当前配置' : '派工指定'}：${model.reference || model.model || '默认路由'} · ${status[model.state] || '待核对'}`;
+                row.append(document.createElement('br'),info);
+              }
               output.append(row);
             }
           } catch { if (current()) output.textContent = '查询未成功，请检查宿主连接与插件授权。'; }
@@ -453,7 +460,8 @@
   }
   function updatePeople() {
     if (!active || open !== 'signal') return;
-    at('#counts').textContent = `${active.counts || (discussion ? '等待识别发言人' : '单人通话')} · ${active.echo ? '回声消除' : '半双工'}`;
+    const mode = active.resyncing ? '正在同步回声参考' : active.echo ? '回声消除' : '半双工';
+    at('#counts').textContent = `${active.counts || (discussion ? '等待识别发言人' : '单人通话')} · ${mode}`;
     for (const [id,name] of names) {
       if (at(`[data-person="${id}"]`)) continue;
       const label = document.createElement('label'); label.className = 'row'; label.dataset.person = id;
@@ -489,92 +497,143 @@
   document.addEventListener('pointerdown', outside, true);
   document.addEventListener('keydown', escape, true);
   // The host owns the list DOM. Older hosts keep the small text-only fallback below.
-  const hosted=typeof history.setMessages==='function';
-  history.toggleAttribute('data-host-list',hosted);
+  const messages = BotInput.mountHistory(history, activateMessage, () => void loadHistory());
   let timeline=[], before=null, loading=false, serial=0;
+  // 会话历史与实时回报使用同一消息 ID；实时事件只补充尚未载入的记录。
+  let reportHead=null, briefingHead=null, reportRequest=null;
+  function missingReports() {
+    return (attention.report_id && reportHead!==attention.report_id) || (attention.briefing_id && briefingHead!==attention.briefing_id);
+  }
+  function reportLine(text,id) {
+    if (id && timeline.some(row=>row.id===id)) return;
+    timeline.push({id:id||`local-report-${++serial}`,role:'notice',text,label:'任务回报',at:new Date().toLocaleTimeString('zh-CN',{hour12:false})});
+    paint();
+  }
+  async function syncReports() {
+    const id=`${attention.report_id}:${attention.briefing_id}`, epoch=scene?.epoch;
+    if(disposed || !connected || !missingReports() || !scene || scene.isolated || marker.hidden) return;
+    if(reportRequest?.id===id && reportRequest.epoch===epoch) return;
+    const request={id,epoch};
+    reportRequest=request;
+    try {
+      const view=await call('sidecar.chat_reports',{epoch});
+      if(disposed || reportRequest!==request || scene?.isolated || scene?.epoch!==epoch || view.epoch!==epoch || !Array.isArray(view.items))return;
+      const known=new Set(timeline.map(r=>r.id));
+      for(const item of [...view.items].reverse()) {
+        const key=`report-${item.id}`;
+        if(!item.id || known.has(key) || typeof item.text!=='string') continue;
+        known.add(key);
+        const row=storedRow({id:key,role:'task-report',text:item.text,at:item.at,report:item});
+        const index=row.at ? timeline.findIndex(r=>r.at?.length>=19 && r.at>row.at) : -1;
+        if(index<0) timeline.push(row); else timeline.splice(index,0,row);
+      }
+      for (const item of [...(view.briefings || [])].reverse()) {
+        if (!item.id || item.role!=='briefing' || known.has(item.id) || typeof item.text!=='string') continue;
+        known.add(item.id);
+        const row=storedRow(item);
+        const index=timeline.findIndex(r=>r.at?.length>=19 && r.at>row.at);
+        if(index<0) timeline.push(row); else timeline.splice(index,0,row);
+      }
+      distinguishReports();
+      briefingHead=view.briefings?.[0]?.id;
+      reportHead=view.items[0]?.id;
+      paint();
+      void acknowledge();
+    } catch { /* 保留未读，下一次提醒检查重试。 */ }
+    finally { if(reportRequest===request) reportRequest=null; }
+  }
+  function distinguishReports(){
+    // 仅当出现同名工作区时显示短标识；后来的回报也能消除旧卡片的歧义。
+    const sources=new Map();
+    for(const {report} of timeline) {
+      if(!report?.workspace || !report.key) continue;
+      if(!sources.has(report.workspace)) sources.set(report.workspace,new Set());
+      sources.get(report.workspace).add(report.key);
+    }
+    for(const row of timeline) {
+      if(row.report && sources.get(row.report.workspace)?.size>1 && !row.report.disambiguate)
+        row.report={...row.report,disambiguate:true};
+    }
+  }
   function paint(){
-    if(!hosted || disposed)return;
+    if (disposed) return;
     const privateView=!scene?.isolated;
     const visible=timeline.filter(r=>privateView || r.transient || (r.publicVoice && r.call===active?.owner && (r.retained || r.batch)));
     history.hidden=!visible.length;empty.hidden=!!active||visible.length>0;
-    history.setMessages(visible.map((r,i)=>{
+    messages.update(visible.map((r,i)=>{
       const lastInBatch=r.batch && visible[i+1]?.batch!==r.batch;
       const rename=!r.batch && r.person && r.call===active?.owner;
       return {...r,action:lastInBatch && !active && privateView?'核对并整理':rename?'改名':undefined};
-    }),!!before && privateView && !active);
+    }), !!before && privateView && !active, !privateView);
   }
   function changeLabel(id,name){
     for(const row of timeline)if(!row.batch && !row.corrected && row.person===id && row.call===active?.owner)row.label=name;
-    if(hosted)paint();else for(const tag of history.querySelectorAll(`[data-person="${id}"]`))tag.textContent=name;
+    paint();
   }
-  function setBody(row,text){if(hosted){row.text=text;paint();}else row.lastChild.textContent=text;}
-  function removeLine(row){if(hosted){timeline=timeline.filter(r=>r!==row);paint();}else row?.remove();}
+  function setBody(row, text, streaming=false) {
+    if (row.text === text && row.streaming === streaming) return;
+    row.streaming = streaming;
+    row.text = text;
+    paint();
+  }
+  function removeLine(row) {
+    timeline = timeline.filter(r => r !== row);
+    paint();
+  }
   function storedRow(item){
+    if (item.role==='briefing') return {id:item.id,role:'assistant',text:item.text,at:item.at,
+      label:find('#title').textContent,badge:item.reports?.length>1 ? `中枢汇报 · ${item.reports.length} 项` : '中枢汇报'};
+    if (item.role==='task-report') {
+      const report=item.report || {};
+      return {id:item.id,role:'notice',text:item.text,label:'任务回报',at:item.at||'',
+        report:{status:report.status,workspace:report.workspace?.name,key:report.workspace?.key}};
+    }
+    if (item.role==='report-reply') return {id:item.id,role:'notice',text:item.text,label:'任务回报',at:item.at};
+    if (item.role==='report-question') return {id:item.id,role:'user',text:item.text,label:'我',at:item.at,badge:item.voice?'语音':''};
     const v=item.voice;
     const label=v?.name || (item.role==='user'?'我':item.role==='bot'?find('#title').textContent:v?.speaker==='S?'?'未确认发言人':`发言人 ${v?.speaker?.slice(1) || '?'}`);
     return {id:item.id||`old-${++serial}`,role:item.role==='bot'?'assistant':item.role==='user'?'user':'notice',text:item.text,label,at:item.at,badge:v?'语音':'',batch:v?.batch};
   }
-  async function loadHistory(earlier=false){
-    if(!hosted||active||loading||!scene||scene.isolated||chatJob)return;
+  async function loadHistory(){
+    if(!before||active||loading||!scene||scene.isolated||chatJob)return;
     const epoch=scene.epoch;loading=true;
     try{
-      const page=await call('sidecar.chat_history',{epoch,before:earlier?before:undefined});
+      const page=await call('sidecar.chat_history',{epoch,before});
       if(disposed||active||scene.epoch!==epoch||scene.isolated||!Array.isArray(page.history))return;
       const items=page.history.map(storedRow);
-      timeline=earlier?[...items,...timeline]:items;before=page.before;paint();
+      const earlier=new Set(items.map(r=>r.id));
+      timeline=[...items,...timeline.filter(r=>!earlier.has(r.id))];
+      before=page.before;distinguishReports();paint();
     }catch{pop('无法读取消息记录，请重新打开中枢。',1);}
     finally{loading=false;}
   }
-  history.addEventListener('message-earlier',()=>void loadHistory(true));
-  history.addEventListener('message-action',e=>{
-    const row=timeline.find(r=>r.id===e.detail);
+  function activateMessage(id) {
+    const row = timeline.find(r => r.id === id);
     if(row?.batch&&!active&&!scene?.isolated){if(open!=='mode')toggle('mode');else renderScene();void reviewNotes(0,null,row.batch);}
     else if(row?.person && active && row.call===active.owner){if(open!=='signal')toggle('signal');at(`#people [data-person="${row.person}"] input`)?.select();}
-  });
+  }
   function line(id, text, addressed = false, transient=false, retained=false) {
     if (/^S\d+$/.test(id) && !names.has(id)) {
-      names.set(id, caption(id)); updatePeople(); pop(`已确认${caption(id)} · 点击语音胶囊可修改名称`,3,id);
+      names.set(id, caption(id)); updatePeople(); pop(`已确认${caption(id)} · 可在消息上修改名称`,3,id);
     }
-    if(hosted){
-      const person=/^S\d+$/.test(id)?id:null;
-      const role=id==='bot'?'assistant':id==='user'?'user':'notice';
-      const row={id:`live-${++serial}`,text:id==='重叠'?overlapNote:text,role,transient,person,
-        call:role==='notice'?active?.owner:null,retained,publicVoice:!!scene?.isolated,
-        label:role==='assistant'?find('#title').textContent:role==='user'?'我':caption(id),
-        badge:addressed&&discussion?'@天工':role==='notice'?'语音':'',
-        at:new Date().toLocaleTimeString('zh-CN',{hour12:false})};
-      timeline.push(row);paint();return row;
-    }
-    const row = document.createElement('div'); row.className = 'entry';
-    if(transient)row.dataset.transient='';
-    if(retained && scene?.isolated)row.dataset.current=String(retained);
-    const who = document.createElement('b'); who.textContent = id === 'user' ? '我' : id === 'bot' ? find('#title').textContent : caption(id);
-    if (id === 'user') row.dataset.user = '';
-    if (names.has(id)) { who.dataset.person = id; who.style.setProperty('--speaker', ['#0284c7','#9363db','#d97706','#0d9488'][(Number(id.slice(1))-1)%4]); }
-    const time = document.createElement('time');
-    time.textContent = new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
-    row.append(who,time);
-    if (addressed && discussion) { const tag = document.createElement('em'); tag.textContent = '@天工'; row.append(tag); }
-    if (id === '重叠') { text = overlapNote; pop(text,1,'overlap'); }
-    row.append(document.createElement('br'),document.createTextNode(text));
-    const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
-    empty.hidden = true;
-    history.hidden = false;
-    history.append(row);
-    if (history.childElementCount > 150) history.firstElementChild.remove();
-    if (follow) history.scrollTop = history.scrollHeight;
-    return row;
+    const person=/^S\d+$/.test(id)?id:null;
+    const role=id==='bot'?'assistant':id==='user'?'user':'notice';
+    const row={id:`live-${++serial}`,text:id==='重叠'?overlapNote:text,role,transient,person,
+      call:role==='notice'?active?.owner:null,retained,publicVoice:!!scene?.isolated,
+      label:role==='assistant'?find('#title').textContent:role==='user'?'我':caption(id),
+      badge:addressed&&discussion?'@天工':role==='notice'?'语音':'',
+      at:new Date().toLocaleTimeString('zh-CN',{hour12:false})};
+    timeline.push(row);paint();return row;
   }
-
   const call = async (method,data) => JSON.parse(await bridge.call(method,JSON.stringify(data)) || '{}');
-  const live = state => active === state && !disposed && !panel.hidden && marker.isConnected;
+  const live = state => active === state && !disposed && (state.native || !panel.hidden) && marker.isConnected;
   // 卡片显隐会让消息重新折行。阅读旧消息时保留首条可见消息的位置。
   function showCall() {
     const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
     const offset = row => row.getBoundingClientRect().top - history.getBoundingClientRect().top;
-    const anchor = !follow && Array.from(history.children).find(row => offset(row) + row.offsetHeight > 0);
+    const anchor = !follow && Array.from(history.querySelectorAll('[data-message-id]')).find(row => offset(row) + row.offsetHeight > 0);
     const before = anchor && offset(anchor);
-    panel.hidden = signal.hidden = !active;
+    panel.hidden = signal.hidden = !active || active.native;
     empty.hidden = !!active || !!history.childElementCount;
     if (follow) history.scrollTop = history.scrollHeight;
     else if (anchor) history.scrollTop += offset(anchor) - before;
@@ -616,15 +675,13 @@
     marker.removeAttribute("data-in-call");
     active = null; pendingVoice=null; if (!disposed) refresh();
     clearTimeout(state.timer);
-    call('sidecar.stop',{owner:state.owner}).then(r=>{if(!active)acceptScene(r.scene);}).catch(()=>{});
+    if (!state.remoteEnded) call('sidecar.stop',{owner:state.owner}).then(r=>{if(!active)acceptScene(r.scene);}).catch(()=>{});
     if (open) toggle('');
     micMuted = speakerMuted = false;
-    for(const el of history.querySelectorAll('[data-current]'))delete el.dataset.current;
-    for (const tag of history.querySelectorAll('[data-person]')) delete tag.dataset.person;
     names.clear(); seen.clear(); queue.length = 0; dismiss();
     showCall();
     paint();
-    pop(message,error ? 0 : 2,'call-ended');
+    if (!state.native || error) pop(message,error ? 0 : 2,'call-ended');
     if (!disposed && marker.hidden) marker.remove();
   }
   function fail(state) { if (live(state)) stop('通话失败，请检查音频设备、权限和语音模型',true); }
@@ -641,7 +698,8 @@
     drawLevels(state.levels.fill(0));
     renderCaption(state);
     controls();
-    call('sidecar.controls',{owner:state.owner,[key]:value}).catch(()=>fail(state));
+    state.changing++;
+    call('sidecar.controls',{owner:state.owner,[key]:value}).catch(()=>fail(state)).finally(()=>state.changing--);
   }
   mic.onclick = () => change('mic_muted',!micMuted);
   speaker.onclick = () => {
@@ -666,7 +724,11 @@
       elapsed.textContent = [Math.floor(seconds/60),seconds%60].map(n => String(n).padStart(2,'0')).join(':');
     }
     if (!frame) return;
-    if (state.echo !== frame.aec) { state.echo = frame.aec; updatePeople(); }
+    if (state.echo !== frame.aec || state.resyncing !== frame.resyncing) {
+      state.echo = frame.aec;
+      state.resyncing = frame.resyncing;
+      updatePeople();
+    }
     const output = !speakerMuted && !state.listenOnly && state.speakerOnline !== false && frame.output > 0;
     const level = output ? frame.output : audible ? frame.input : 0;
     state.levels.push(Math.min(1,Math.sqrt((level || 0) / 250))); state.levels.shift();
@@ -692,6 +754,7 @@
     if (changed || !state.micOnline) clearCaption(state);
     controls();
     if (recovered) pop(micMuted ? '麦克风已连接，仍保持静音' : '麦克风已连接', 2);
+    if (changed && state.native && open==='signal' && !at('#input-device')?.disabled) at('#refresh-devices')?.click();
     if (open === 'signal') at('#device-hint').textContent = state.micOnline
       ? '输入设备已连接。' : '请检查权限或切换设备，系统会自动重试。';
   }
@@ -699,16 +762,31 @@
     if (!live(state)) return;
     try {
       const revision = state.micRevision;
-      const event = await call('sidecar.poll',{owner:state.owner});
+      const event = await call('sidecar.poll',{owner:state.owner,...(state.native ? {native_panel:true} : {})});
       if (!live(state)) return;
       acceptScene(event.scene);
       if (event.kind === 'error' || event.kind === 'idle') {
         if (event.kind === 'idle') { discussion = false; at('#mode span').textContent = '普通对话'; at('.dot').style.background = ''; }
         return stop(event.text,event.kind === 'error');
       }
-      if (event.kind === 'ready') {
-        state.started = Date.now();
+      if(state.native){
+        if(event.kind==='report_reply' && event.epoch===scene?.epoch && !scene.isolated) reportLine(event.text,event.reply_id);
+        if(event.kind==='ended') {state.remoteEnded=true;return stop('通话已结束');}
+        if(Number.isFinite(event.elapsed_ms)) state.started=Date.now()-event.elapsed_ms;
+        if(!state.changing && revision===state.micRevision && typeof event.mic_muted==='boolean' && micMuted!==event.mic_muted){micMuted=event.mic_muted;state.micRevision++;clearCaption(state);controls();}
+        if(!state.changing && typeof event.speaker_muted==='boolean' && speakerMuted!==event.speaker_muted){speakerMuted=event.speaker_muted;controls();}
+        if(event.kind==='voice_turn' && event.epoch===scene?.epoch && event.turn>state.seenTurn){
+          state.seenTurn=event.turn;
+          if(!chatJob || (chatJob.turn && chatJob.turn < event.turn)){
+            if(chatJob?.row && !chatJob.expired) setBody(chatJob.row,'已停止');
+            clearTimeout(chatTimer);
+            chatJob={voice:state,turn:event.turn,epoch:event.epoch,isolated:!!event.isolated,nativeSpeech:true,
+              row:line('bot','正在回答…',false,!!event.isolated)};
+            refresh(); void watch(chatJob);
+          }
+        }
       }
+      if (event.kind === 'ready' && !state.started) state.started = Date.now();
       if (event.kind === 'people') { state.counts = event.text; updatePeople(); }
       if (event.kind === 'notice') {
         pop(event.text,/失败|超时|半双工/.test(event.text) ? 1 : 2);
@@ -747,6 +825,8 @@
           const example=at(`#people [data-person="${id}"] + p`);if(example)example.textContent=state.examples.get(id);
         }
         for (const [i,[id,text]] of state.rows.entries()) {
+          // 重连时最后一行可能已作为本次通话的语音输入从会话载入。
+          if(state.native && event.addressed && i===state.rows.length-1 && state.restored.delete(event.at)) continue;
           const retained=event.recorded?.[i]||false;
           line(id,text,event.addressed && i===state.rows.length-1,!!scene?.isolated && !retained,retained);
 
@@ -757,29 +837,32 @@
         state.draft = event.partial;
         if (state.draft) state.showUntil = 0;
       }
-      if (event.kind === 'command' && audible && !state.listenOnly && !discussion) {
+      if (!state.native && event.kind === 'command' && audible && !state.listenOnly && !discussion) {
         if (event.action === 'hangup') return stop();
         if (event.action === 'mute') change('mic_muted',true);
         if (event.action === 'silent' || event.action === 'resume') change('speaker_muted',event.action === 'silent');
         if (event.action === 'stop') { state.playback = null; pop('已停止播报'); }
       }
-      if(event.kind==='barge' && audible && !state.listenOnly && !scene?.isolated && chatJob?.voice===state && !chatJob.privateContext && !chatJob.cancel && event.epoch===scene?.epoch && (!chatJob.audioTurn||event.turn===chatJob.audioTurn)) void interruptJob(chatJob,state);
-      if (event.kind === 'input' && !state.listenOnly) {
+      if(!state.native && event.kind==='barge' && audible && !state.listenOnly && !scene?.isolated && chatJob?.voice===state && !chatJob.privateContext && !chatJob.cancel && event.epoch===scene?.epoch && (!chatJob.audioTurn||event.turn===chatJob.audioTurn)) void interruptJob(chatJob,state);
+      if (!state.native && event.kind === 'input' && !state.listenOnly) {
         if (audible) void submit(event.text,state,event.turn,event);
         else cancelAudio(state,event.turn);
       }
       audio(state,event.audio,audible);
       renderCaption(state);
-      if (live(state)) state.timer = setTimeout(()=>poll(state),35);
+      if (live(state)) state.timer = setTimeout(()=>poll(state),state.native ? 90 : 35);
     } catch { fail(state); }
   }
-  async function start() {
+  async function start(existing=null) {
     if (active || disposed) return;
     const ended = queue.findIndex(item => item.key === 'call-ended');
     if (ended !== -1) queue.splice(ended,1);
     if (current?.key === 'call-ended') dismiss();
     toggle('');
-    const state = {examples:new Map(), saved:new Set(), recognized:new Set(), manual:new Set(), micRevision:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
+    const state = {examples:new Map(), saved:new Set(), recognized:new Set(), manual:new Set(), micRevision:0, changing:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
+    state.native=desktopCall;
+    state.restored=existing?.restored || new Set();
+    state.seenTurn=existing ? existing.seenTurn || 0 : 0;
     active = state;
     marker.setAttribute("data-in-call", "");
     paint();
@@ -788,33 +871,46 @@
     drawLevels(state.levels);
     showCall(); controls(); renderCaption(state); refresh();
     // 在用户点击时恢复输入焦点，轮询不抢焦点。
-    input.focus?.();
+    if (!existing) input.focus?.();
     try {
-      const result = await call('sidecar.start',{owner:state.owner,discussion:discussion&&!scene,listen_only:state.listenOnly,speaker_muted:speakerMuted});
+      const result = existing || await call(state.native?'sidecar.dial':'sidecar.start',{
+        owner:state.owner,discussion:discussion&&!scene,listen_only:state.listenOnly,speaker_muted:speakerMuted,
+        ...(state.native ? {name:find('#title').textContent,model:marker.model,effort:marker.effort||'medium'} : {})});
+      if(state.native && result.owner) state.owner=result.owner;
+      if (live(state) && state.native) {
+        micMuted=!!result.mic_muted;
+        speakerMuted=!!result.speaker_muted;
+        if (typeof result.listen_only==='boolean') state.listenOnly=result.listen_only;
+        if (Number.isFinite(result.elapsed_ms)) state.started=Date.now()-result.elapsed_ms;
+        controls();
+      }
       if(live(state)) {state.identity=result.identity===true; acceptScene(result.scene);}
       if (result.missing) {
         if (live(state)) { stop('请先准备 Qwen3-ASR 1.7B，多人讨论还需分声资源',true); openSettings(); }
         return;
       }
       if (result.listen_only && live(state)) { state.listenOnly=true; find('#call-mode').textContent='仅本地转写'; controls(); }
-      if (!live(state)) { await call('sidecar.stop',{owner:state.owner}); return; }
+      if (!live(state)) { if(!state.native || !disposed) await call('sidecar.stop',{owner:state.owner}); return; }
       poll(state);
     } catch { fail(state); }
   }
   function toggleVoice() {
+    if (active?.native) return;
     if (active) return stop();
     void start();
   }
-  const releases = [];
+  const releases = [() => messages.close()];
   proxy.setAttribute('data-star-block','true');
   proxy.style.minHeight = '0';
   function visibilityMode() {
-    const mini = marker.hidden && !!active;
-    if (mini && open) toggle('');
-    find('#workspace').hidden = mini;
+    const inBackground = marker.hidden && !!active;
+    const mini = inBackground && !active.native;
+    if (inBackground && open) toggle('');
+    find('#workspace').hidden = inBackground;
+    proxy.style.display = inBackground && active.native ? 'none' : '';
     find('#mini').hidden = !mini;
     proxy.style.flex = mini ? '0 0 auto' : '1 1 0%';
-    if (!mini) void acknowledge();
+    if (!inBackground) { void syncReports(); void acknowledge(); }
   }
   marker.addEventListener('local-bot:visibility',visibilityMode);
   releases.push(()=>{
@@ -863,16 +959,17 @@
     const changed = attention.revision !== next.revision;
     const wasBusy = !!attention.maintenance;
     attention = next;
+    void syncReports();
     marker.dispatchEvent(new CustomEvent('local-bot:attention',{detail:next}));
     jump.hidden = !!scene?.isolated || !next.unread;
     jump.textContent = `${next.unread} 条未读 ↓`;
     if (wasBusy !== !!next.maintenance) refresh();
     if (open === "tasks" && (changed || wasBusy !== !!next.maintenance)) renderDetails();
-    if (!scene?.isolated && changed && next.unread && next.notice && next.notice !== '有新回复') pop(next.notice, 1, `attention-${next.revision}`);
+    if (!scene?.isolated && changed && next.unread && next.notice && next.notice !== '有新回复' && !['任务完成','任务出错','任务受阻'].includes(next.notice)) pop(next.notice, 1, `attention-${next.revision}`);
     void acknowledge();
   }
   async function acknowledge() {
-    if (scene?.isolated || marker.hidden || reading || disposed || !connected || !attention.unread || document.hidden || !document.hasFocus() || !marker.isConnected || chatJob || open || history.scrollHeight - history.scrollTop - history.clientHeight >= 48) return;
+    if (missingReports() || scene?.isolated || marker.hidden || reading || disposed || !connected || !attention.unread || document.hidden || !document.hasFocus() || !marker.isConnected || chatJob || open || history.scrollHeight - history.scrollTop - history.clientHeight >= 48) return;
     reading = true;
     try { showAttention(await call('sidecar.chat_read',{revision:attention.revision})); }
     catch { /* 保留未读，下次进入前台重试 */ }
@@ -884,7 +981,7 @@
     try {
       if (connected && !chatJob && !document.hidden) showAttention(await call('sidecar.chat_attention',{}));
     } catch { /* 临时断连不重置未读 */ }
-    if (!disposed) attentionTimer = setTimeout(checkAttention, attention.maintenance ? 750 : 5000);
+    if (!disposed) attentionTimer = setTimeout(checkAttention, attention.maintenance ? 750 : active ? 1200 : 5000);
   }
   history.addEventListener('scroll',acknowledge);
   window.addEventListener('focus',acknowledge);
@@ -896,27 +993,56 @@
     window.removeEventListener('focus',acknowledge);
     document.removeEventListener('visibilitychange',acknowledge);
   });
+  let models = [], saving = false, settingsRevision = 0;
   const input = BotInput.mount(find('#input'),{
-    marker, send:submit, stop:cancel, voice:toggleVoice, notify:pop, refresh,
+    marker, saveSettings, refreshModels:refreshCatalog, send:submit, stop:cancel, voice:toggleVoice, notify:pop, refresh,
     ui:typeof starsUI === 'undefined' ? undefined : starsUI,
     back:() => back(),
   });
   function refresh() {
     if (disposed) return;
     if (active) renderCall(active);
-    input.update({isolated:!!scene?.isolated, busy:!!chatJob || !!attention.maintenance, connected, talking:!!active, usage,
-      status:attention.maintenance ? "整理上下文中" : failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model ? '仅转写' : undefined,
+    input.update({isolated:!!scene?.isolated, busy:!!chatJob || !!attention.maintenance, connected, talking:!!active, usage, models, saving,
+      status:saving ? "保存中" : attention.maintenance ? "整理上下文中" : failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model ? '仅转写' : undefined,
     });
   }
   function applyModel(view) {
+    if (Array.isArray(view.models)) models = view.models;
     marker.model = view.selected_model || (view.missing_model ? '' : view.default_model || '');
     marker.effort = view.effort || 'medium';
   }
+  async function saveSettings(model,effort) {
+    if (disposed || saving || !connected || chatJob || active || scene?.isolated || attention.maintenance) return;
+    const revision = ++settingsRevision;
+    saving = true; refresh();
+    try {
+      const result = await call('sidecar.chat_save_settings',{model,effort});
+      if (!disposed && revision === settingsRevision) {
+        if (!result.selected_model) throw Error('missing model');
+        applyModel(result);
+      }
+    } catch {
+      if (!disposed) pop('未保存，已恢复原选择。请检查模型是否可用。',1);
+    } finally {
+      saving = false; refresh();
+    }
+  }
   // 只接受变更通知，模型和强度必须从本插件的侧车读取。
+  async function refreshCatalog() {
+    const revision = settingsRevision;
+    try {
+      const view = await call('sidecar.chat_settings', {});
+      if (!disposed && revision === settingsRevision && Array.isArray(view.models)) {
+        models = view.models;
+        refresh();
+      }
+    } catch { if (!disposed) pop('模型列表刷新失败',1); }
+  }
   async function reloadSettings() {
+    const revision = ++settingsRevision;
     try {
       const view = await call('sidecar.chat_settings',{});
-      if (!disposed) { applyModel(view); refresh(); }
+      if (!disposed && revision === settingsRevision) { applyModel(view); refresh(); }
     } catch { pop('设置读取失败，请重新打开中枢',1); }
   }
   window.addEventListener('tiangong:local-bot-settings', reloadSettings);
@@ -1057,24 +1183,23 @@
       if (disposed || chatJob !== job) return;
       acceptScene(view.scene);
       if (job.expired || (view.scene && job.isolated && job.epoch!==view.scene.epoch)) { removeLine(job.row); if(view.busy){chatTimer=setTimeout(()=>watch(job),85);return;} chatJob=null;refresh();resumeVoice();return; }
-      const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
       const stopped = job.cancel || view.cancelled;
       updateManager(view);
       showAttention(view.attention);
       const pending = view.attention?.compressing ? "正在整理上下文…" : view.using_tools ? '正在处理后台工作…' : '正在回答…';
-      setBody(job.row,stopped ? '已停止' : view.failed ? '回答失败，请检查模型配置和网络' : view.text || (view.busy ? pending : '未收到正文'));
-      if (follow) history.scrollTop = history.scrollHeight;
+      setBody(job.row,stopped ? '已停止' : view.failed ? '回答失败，请检查模型配置和网络' : view.text || (view.busy ? pending : '未收到正文'), !!view.busy && !stopped && !view.failed);
       // 原生引擎在当前通话内处理最终回答；前端不取消、不重复发送正文。
       job.privateContext=!!view.private_context;
       if (!job.nativeSpeech) {
         if (job.privateContext) stopSpeech(job);
         else updateSpeech(job,view);
       }
-      if (view.busy) { chatTimer = setTimeout(()=>watch(job),85); return; }
-      if (view.usage) usage = view.usage;
+      if (view.usage && !job.isolated) usage = view.usage;
+      if (view.busy) { refresh(); chatTimer = setTimeout(()=>watch(job),85); return; }
       if (view.tool_failed) pop("部分工具未完成，请检查授权或重试",1);
       if (view.attention?.compression) pop(`上下文：${view.attention.compression}`,2);
     } catch {
+      if (disposed || chatJob!==job) return;
       stopSpeech(job);
       setBody(job.row,'连接已中断，请重新打开对话查看结果');
     }
@@ -1086,7 +1211,7 @@
     void submit(next.text,next.state,next.turn,next.event);
   }
   async function submit(text,state,turn,event={}) {
-    if (!marker.model || disposed || !marker.isConnected || (state && !live(state))) return false;
+    if (saving || !marker.model || disposed || !marker.isConnected || (state && !live(state))) return false;
     if(state && event.epoch && event.epoch!==scene?.epoch){cancelAudio(state,turn);return false;}
     if (attention.maintenance) { if(state)cancelAudio(state,turn);pop("正在整理上下文，请稍后发送",1); return false; }
     if (chatJob) {
@@ -1104,6 +1229,7 @@
       if (job.voice.playback) stopSpeech(job.voice.playback);
       job.voice.playback = job;
     }
+    if (!job.isolated) usage = {total:usage?.total};
     chatJob = job; refresh();
     try {
       // 先提交给独立 Core，文字不依赖音频设备、播报队列或通话是否仍在线。
@@ -1114,14 +1240,21 @@
         ...(event.share_review ? {share_review:true,epoch:event.epoch} : {}),
         ...(event.share_notes ? {share_notes:true,batch:event.batch||undefined,confirmed:true,voice_owner:active?.owner,epoch:event.epoch} : {}),
         ...(wantsSpeech ? {native_speech:true,voice_owner:job.voice.owner,audio_turn:turn} : {})});
-      job.isolated=!!result.isolated; job.epoch=result.scene?.epoch;
+      job.isolated = result.isolated ?? job.isolated;
+      job.epoch = result.scene?.epoch ?? job.epoch;
       acceptScene(result.scene);
       if (result.local) {
-        if (!state && !disposed) {line('user',text,false,true);line('bot',result.local,false,true);}
+        if (result.report_reply) {
+          if(!disposed && !scene?.isolated && result.scene?.epoch===scene?.epoch) {
+            if (!state) line('user',text);
+            reportLine(result.local,result.reply_id);
+          }
+        } else if (!state && !disposed) {line('user',text,false,true);line('bot',result.local,false,true);}
         chatJob=null;refresh();resumeVoice();return true;
       }
       job.nativeSpeech = !!result.native_speech || !wantsSpeech;
       job.turn = result.turn;
+      if (active?.native) active.seenTurn=Math.max(active.seenTurn,job.turn);
       if (disposed) return true;
       if (job.cancel) void cancel();
       else if(pendingVoice?.state===job.voice && job.voice)void interruptJob(job,job.voice);
@@ -1141,19 +1274,24 @@
     if (disposed) return;
     acceptScene(view.scene); usage = view.usage; connected = true; updateManager(view);
     applyModel(view);
+    desktopCall=view.desktop_call===true;
     if (view.model_unavailable) pop("天工模型服务不可用，当前仅本地转写", 1);
     else if (view.missing_model) pop("原模型已不可用，请在中枢设置中重新选择。当前仅本地转写", 1);
     else if (!marker.model) pop("请在「设置 → 天工·中枢」选择对话模型", 1);
 
-    if(hosted){timeline=view.history.map(storedRow);before=view.before;paint();} else for(const item of view.history){
-      const row = line(item.role,item.text);
-      // 历史为本地时间字符串，不经 Date 解析，避免时区转换或改写存档。
-      row.querySelector('time').textContent = item.at.replace(/(\d{2}:\d{2}:\d{2})\.\d+/, '$1');
-    }
-    history.scrollTop = history.scrollHeight;
+    timeline = view.history.map(storedRow);
+    distinguishReports();
+    if (view.reports_saved) reportHead=view.attention?.report_id;
+    briefingHead=view.attention?.briefing_id;
+    before = view.before;
+    paint();
     showAttention(view.attention);
+    if (view.call?.native_panel) {
+      const restored=new Set(view.history.filter(item=>(item.role==='user'||item.role==='report-question') && item.voice?.call_id && item.voice.call_id===view.call.call_id).map(item=>item.voice.ms));
+      void start({...view.call,seenTurn:view.turn||0,restored});
+    }
     if (view.busy && !view.attention?.maintenance) {
-      chatJob = {turn:view.turn,row:line('bot',view.text || '正在回答…')};
+      chatJob = {turn:view.turn,nativeSpeech:true,voice:active,epoch:scene?.epoch,isolated:!!view.isolated,row:line('bot',view.text || '正在回答…',false,!!view.isolated)};
       void watch(chatJob);
     }
     refresh();
@@ -1176,10 +1314,13 @@
     if (marker.isConnected) back();
   });
   marker.dispatchEvent(new Event('local-bot:ready'));
-  function visibility() { if (document.hidden) stop('窗口已隐藏，通话已结束'); }
+  function visibility() { if (document.hidden && !active?.native) stop('窗口已隐藏，通话已结束'); }
   document.addEventListener('visibilitychange',visibility);
   registerCleanup(()=>{
-    disposed = true; stop(); clearTimeout(timer);
+    disposed = true;
+    if (active?.native) { clearTimeout(active.timer); active=null; }
+    else stop();
+    clearTimeout(timer);
     document.removeEventListener('visibilitychange',visibility);
     document.removeEventListener('pointerdown',outside,true);
     document.removeEventListener('keydown',escape,true);

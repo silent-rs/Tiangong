@@ -496,6 +496,21 @@ impl TiangongCore {
                     plugin.on_session_ready();
                 }
             }
+            // 以执行时绑定的模型为准，不能从随时可变的 Session.model_ref 倒推历史。
+            if let Some(id) = ctx.turn_id.as_ref()
+                && let Some(anchor) = ctx.session.messages.iter_mut().rev().find(|m| &m.id == id)
+            {
+                let selection = &ctx.model.selection;
+                let model = tiangong_types::message::TurnModel {
+                    provider: selection.key.provider.clone(),
+                    model: selection.key.model.clone(),
+                    reference: selection.reference.clone(),
+                };
+                let history = &mut anchor.meta.turn_models;
+                if history.last() != Some(&model) {
+                    history.push(model);
+                }
+            }
             // 每轮重拼 system prompt：内容一致时 rebuild 内部保留原消息
             //（前缀与消息 id 均稳定），变化才会改写。
             let prompt_sections = ctx

@@ -14,20 +14,89 @@ pub fn register_control(control: &Arc<SessionControl>) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("会话控制已注册"))
 }
 
+/// 桌面普通会话派工；调用方不能传入工作目录、权限或输入缓存版本。
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTask {
+    pub task: String,
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+}
+pub type SessionDispatch = dyn Fn(SessionTask) -> Result<Value> + Send + Sync;
+static DISPATCH: OnceLock<Weak<SessionDispatch>> = OnceLock::new();
+pub fn register_dispatch(dispatch: &Arc<SessionDispatch>) -> Result<()> {
+    DISPATCH
+        .set(Arc::downgrade(dispatch))
+        .map_err(|_| anyhow::anyhow!("会话派工已注册"))
+}
 const PERMISSION: &str = "core.manager";
 impl RegistrySidecarEvents {
     // 握手和每次反向调用使用同一个整体权限，不按方法拆分授权。
     pub(super) fn manager(&self, plugin: &str) -> Option<Arc<CoreManager>> {
         let manager = HOST.get()?.upgrade()?;
         CONTROL.get()?.upgrade()?;
+        DISPATCH.get()?.upgrade()?;
         self.is_current_instance(plugin, &manager)
             .then_some(manager)
     }
     pub(super) fn manager_call(&self, plugin: &str, method: &str, args: Value) -> Result<Value> {
         let manager = self.manager(plugin).context("Manager 未授权或实例已失效")?;
+        if method == "manager.dispatch_work" {
+            ensure!(
+                !["session_id", "model"]
+                    .iter()
+                    .any(|k| args.get(*k).is_some_and(Value::is_null)),
+                "不指定会话或模型时请省略对应字段，不可传 null"
+            );
+            let mut request: SessionTask =
+                serde_json::from_value(args).context("只支持 task、session_id、model")?;
+            ensure!(
+                !request.task.trim().is_empty() && request.task.len() <= 65536,
+                "任务不能为空或超过 64 KiB"
+            );
+            if let Some(key) = &request.model {
+                ensure!(!key.trim().is_empty() && key.len() <= 512, "模型引用无效");
+            }
+            if let Some(target) = request.session_id.as_mut() {
+                let id = target.strip_prefix("session:").unwrap_or(target);
+                ensure!(
+                    !id.is_empty() && id.len() <= 128 && manager.session_exists(id),
+                    "目标会话不存在，请先查询"
+                );
+                *target = id.to_owned();
+            }
+            let dispatch = DISPATCH
+                .get()
+                .and_then(Weak::upgrade)
+                .context("桌面派工不可用")?;
+            return dispatch(request);
+        }
         let action = args["action"].as_str().context("缺少操作")?;
         let key = args["work_id"].as_str().context("缺少查询条件")?;
         ensure!(key.len() <= 1024, "查询条件过长");
+        if method == "manager.work" && action == "models" {
+            let config = tiangong_config::io::load_models_config_at(manager.storage_root());
+            let mut keys = config.models.keys().collect::<Vec<_>>();
+            keys.sort();
+            let filter = key.to_lowercase();
+            let mut items = keys
+                .into_iter()
+                .filter_map(|k| {
+                    let entry = config.models.get(k)?;
+                    if ![k, &entry.model, &entry.provider]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&filter))
+                    {
+                        return None;
+                    }
+                    let info = model_info(&config, Some(k));
+                    (info["state"] == "configured").then_some(info)
+                })
+                .collect::<Vec<_>>();
+            let total = items.len();
+            items.truncate(40);
+            return Ok(json!({"items":items,"total":total,"truncated":total>40}));
+        }
         match method {
             "manager.work" => query(&manager, action, key),
             "manager.control" => {
@@ -61,6 +130,155 @@ impl RegistrySidecarEvents {
             _ => bail!("未知操作"),
         }
     }
+}
+
+// 仅检查本机配置，不探测供应商，不把端点、凭据或原始错误交给插件。
+fn model_info(config: &tiangong_llm::ModelsConfig, reference: Option<&str>) -> Value {
+    let reference = reference.map(str::trim).filter(|s| !s.is_empty());
+    let mut info = json!({"reference":reference,"online_verified":false});
+    let state = match config.resolve_chat(reference) {
+        Ok((selected, _)) => {
+            info["provider"] = json!(selected.key.provider);
+            info["model"] = json!(selected.key.model);
+            info["resolved_reference"] = json!(selected.reference);
+            "configured"
+        }
+        Err(_) => {
+            let entry = match reference {
+                Some(name) => config.models.get(name),
+                None => config.routing.get(&tiangong_llm::RoutingSlot::Chat),
+            };
+            match entry {
+                None if reference.is_some() => "missing_reference",
+                None => "missing_default",
+                Some(m) if !config.providers.contains_key(&m.provider) => "missing_provider",
+                Some(_) => "invalid_configuration",
+            }
+        }
+    };
+    info["state"] = json!(state);
+    info
+}
+
+fn turn_info(
+    message: &tiangong_types::Message,
+    config: &tiangong_llm::ModelsConfig,
+) -> Option<Value> {
+    let status = message.turn_status()?;
+    let history = &message.meta.turn_models;
+    let mut row = json!({"at":message.created_at,"status":status,"executed_model":history.last()});
+    if let Some(last) = history.last() {
+        let resolved = model_info(config, last.reference.as_deref());
+        row["binding_now"] = if resolved["state"] != "configured" {
+            resolved["state"].clone()
+        } else if resolved["provider"] != last.provider || resolved["model"] != last.model {
+            json!("changed")
+        } else {
+            json!("configured")
+        };
+        if history.len() > 1 {
+            row["model_changes"] = json!(&history[history.len().saturating_sub(8)..]);
+        }
+    }
+    Some(row)
+}
+
+// 旧会话只有系统切换留痕。仅识别固定类别的单行模型标识，绝不回传通知正文。
+fn turn_history(
+    session: &tiangong_core::session::Session,
+    config: &tiangong_llm::ModelsConfig,
+    limit: usize,
+) -> Value {
+    let mut rows = Vec::new();
+    let mut last_switch = None;
+    for msg in &session.messages {
+        if msg.role == tiangong_types::MessageRole::Notice
+            && msg.meta.render.is_none()
+            && let [tiangong_types::ContentBlock::Text { text }] = msg.content.as_slice()
+            && let Some(name) = text.strip_prefix("[上下文管理] 已切换模型：")
+        {
+            last_switch = Some(name).filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.chars()
+                        .all(|c| c.is_alphanumeric() || "._-/:".contains(c))
+                    && !s.contains("://")
+            });
+        }
+        if msg.turn_status().is_some() {
+            rows.push((msg, last_switch));
+        }
+    }
+    Value::Array(
+        rows.into_iter()
+            .rev()
+            .take(limit)
+            .filter_map(|(msg, hint)| {
+                let mut info = turn_info(msg, config)?;
+                if msg.meta.turn_models.is_empty()
+                    && let Some(model) = hint
+                {
+                    info["last_switch_hint"] = json!(model);
+                }
+                Some(info)
+            })
+            .collect(),
+    )
+}
+
+// 这是预检，不保证执行成功。桌面端仍在发送锁内检查远程归属及实际模型绑定。
+fn continuation(
+    manager: &CoreManager,
+    session: &tiangong_core::session::Session,
+    config: &tiangong_llm::ModelsConfig,
+    busy: bool,
+    owned: bool,
+) -> Value {
+    use tiangong_types::TurnStatus;
+    let anchor = session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.turn_status().is_some());
+    let last = anchor.and_then(|m| m.turn_status());
+    let previous = anchor.and_then(|m| m.meta.turn_models.last());
+    let selected = model_info(config, session.model_ref.as_deref());
+    let live = manager
+        .registry()
+        .get(&session.id)
+        .map(|core| core.current_model());
+    let blocked = if owned {
+        Some("worker_owned")
+    } else if busy {
+        Some("busy")
+    } else if selected["state"] != "configured" {
+        Some("select_model")
+    } else if previous
+        .is_some_and(|m| selected["provider"] != m.provider || selected["model"] != m.model)
+    {
+        Some("confirm_model_change")
+    } else if !session.cwd.is_empty() && !std::path::Path::new(&session.cwd).is_dir() {
+        Some("check_workspace")
+    } else if live.is_some_and(|m| {
+        selected["provider"] != m.key.provider
+            || selected["model"] != m.key.model
+            || !config
+                .resolve_chat(m.reference.as_deref())
+                .is_ok_and(|(current, _)| current.key == m.key)
+    }) {
+        Some("check_live_model")
+    } else {
+        None
+    };
+    let resumable = matches!(last, Some(TurnStatus::Failed | TurnStatus::Cancelled));
+    let next = blocked.unwrap_or(if resumable {
+        "resume"
+    } else if last == Some(TurnStatus::Processing) {
+        "check_interrupted_turn"
+    } else {
+        "open_and_send"
+    });
+    json!({"last_status":last,"can_resume":resumable && blocked.is_none(),"next":next,"preflight_only":true})
 }
 
 /// 只返回有界元数据，不返回对话正文、工具参数、文件内容或审批能力。
@@ -101,13 +319,14 @@ fn query(manager: &CoreManager, action: &str, key: &str) -> Result<Value> {
         }).collect();
         rows.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
     } else {
+        let config = tiangong_config::io::load_models_config_at(manager.storage_root());
         for w in works.iter().rev() {
             if action == "reports" && w.state.as_str() != "report_queued" {
                 continue;
             }
             let cwd = w.cwd.as_deref().unwrap_or_default();
             if matches(&w.work_id, &w.task, cwd) {
-                rows.push(json!({"work_id":w.work_id,"task":w.task.chars().take(96).collect::<String>(),"workspace":cwd,"state":w.state,"dispatched":w.dispatched_at,"read_only":true}));
+                rows.push(json!({"work_id":w.work_id,"task":w.task.chars().take(96).collect::<String>(),"workspace":cwd,"state":w.state,"dispatched":w.dispatched_at,"read_only":true,"requested_model":w.model,"requested_config":w.model.as_deref().map(|name|model_info(&config,Some(name))),"continuation":{"can_resume":false,"next":"worker_read_only"}}));
             }
         }
         if action != "reports" {
@@ -116,26 +335,37 @@ fn query(manager: &CoreManager, action: &str, key: &str) -> Result<Value> {
                 if !matches(&id, &s.title, &s.cwd) {
                     continue;
                 }
-                let busy = manager.is_core_busy(&s.id);
+                let busy =
+                    manager.is_core_busy(&s.id) || tiangong_core::shared_runtime::is_running(&s.id);
                 let mut row = json!({"work_id":id,"title":s.title.chars().take(96).collect::<String>(),"workspace":s.cwd,"updated":s.updated_at,"state":if busy {"running"} else {"idle"}});
                 if exact {
-                    let session = manager.load_session(&s.id).map_err(anyhow::Error::msg)?;
-                    row["turns"] = Value::Array(
-                        session
-                            .messages
-                            .iter()
-                            .rev()
-                            .filter_map(|m| {
-                                m.turn_status()
-                                    .map(|status| json!({"at":m.created_at,"status":status}))
-                            })
-                            .take(if action == "status" { 1 } else { 20 })
-                            .collect(),
-                    );
+                    let session = manager
+                        .load_session(&s.id)
+                        .map_err(|_| anyhow::anyhow!("会话状态暂不可读"))?;
+                    let owned = works
+                        .iter()
+                        .any(|w| w.session_id == s.id && !w.state.is_terminal());
+                    row["continuation"] = continuation(manager, &session, &config, busy, owned);
+                    row["current_model"] = model_info(&config, session.model_ref.as_deref());
+                    row["turns"] =
+                        turn_history(&session, &config, if action == "status" { 1 } else { 20 });
+                }
+                if !exact {
+                    row["model_ref"] = json!(s.model_ref);
                 }
                 rows.push(row);
             }
             rows.sort_by_key(|r| r["state"] != "running");
+            if !exact {
+                for row in rows
+                    .iter_mut()
+                    .take(40)
+                    .filter(|r| r.get("model_ref").is_some())
+                {
+                    row["current_model"] = model_info(&config, row["model_ref"].as_str());
+                    row.as_object_mut().unwrap().remove("model_ref");
+                }
+            }
         }
     }
     ensure!(!exact || !rows.is_empty(), "找不到目标工作");
@@ -186,6 +416,99 @@ mod tests {
     use serde_json::json;
     use tiangong_core::config::core::{CoreConfig, CoreConfigProvider};
 
+    #[test]
+    fn status_distinguishes_execution_selection_and_resume() {
+        use tiangong_types::{Message, TurnStatus, message::TurnModel};
+        let root = tempfile::tempdir().unwrap();
+        let manager = CoreManager::new(CoreConfigProvider::new(CoreConfig::default()), root.path());
+        let mut session = tiangong_core::session::Session::new_isolated("任务", root.path());
+        session.bind_storage_root(root.path());
+        session.model_ref = Some("alias".into());
+        let id = format!("session:{}", session.id);
+        let mut msg = Message::user_prepared(
+            "u",
+            vec![tiangong_types::ContentBlock::text("hidden-content")],
+        );
+        msg.set_turn_status(TurnStatus::Success);
+        session.messages.push(msg);
+        session.try_persist_to_disk().unwrap();
+        let status = || query(&manager, "status", &id).unwrap()["items"][0].clone();
+        session.messages.insert(
+            0,
+            tiangong_types::Message::notice("上下文管理", "已切换模型：first"),
+        );
+        session.try_persist_to_disk().unwrap();
+        let old = status();
+        assert_eq!(old["turns"][0]["last_switch_hint"], "first");
+        assert_eq!(old["current_model"]["reference"], "alias");
+        assert_eq!(old["current_model"]["state"], "missing_reference");
+        assert!(old["turns"][0]["executed_model"].is_null());
+        assert_eq!(old["continuation"]["next"], "select_model");
+        let mut cfg = tiangong_llm::ModelsConfig::default();
+        cfg.upsert_provider(
+            "p",
+            "https://example.invalid",
+            "secret-test",
+            tiangong_llm::ProviderProtocol::OpenAiChatCompletions,
+            2000,
+        );
+        cfg.upsert_model("alias", "p", "first");
+        cfg.set_route_by_name(tiangong_llm::RoutingSlot::Chat, "alias")
+            .unwrap();
+        let save = |cfg: &tiangong_llm::ModelsConfig| {
+            std::fs::write(
+                root.path().join("models.json"),
+                serde_json::to_vec(cfg).unwrap(),
+            )
+            .unwrap()
+        };
+        save(&cfg);
+        assert_eq!(status()["continuation"]["next"], "open_and_send");
+        assert_eq!(model_info(&cfg, None)["model"], "first");
+        assert_eq!(
+            query(&manager, "list", "").unwrap()["items"][0]["current_model"]["reference"],
+            "alias"
+        );
+        session.messages[1].meta.turn_models.push(TurnModel {
+            provider: "p".into(),
+            model: "first".into(),
+            reference: Some("alias".into()),
+        });
+        for state in [TurnStatus::Failed, TurnStatus::Cancelled] {
+            session.messages[1].set_turn_status(state);
+            session.try_persist_to_disk().unwrap();
+            let view = status();
+            assert_eq!(view["continuation"]["can_resume"], true);
+            assert_eq!(view["turns"][0]["binding_now"], "configured");
+            assert_eq!(view["current_model"]["online_verified"], false);
+            for private in ["hidden-content", "example.invalid", "secret-test"] {
+                assert!(!view.to_string().contains(private));
+            }
+        }
+        assert_eq!(
+            continuation(&manager, &session, &cfg, true, false)["next"],
+            "busy"
+        );
+        assert_eq!(
+            continuation(&manager, &session, &cfg, false, true)["next"],
+            "worker_owned"
+        );
+        cfg.upsert_model("alias", "p", "other");
+        save(&cfg);
+        let view = query(&manager, "timeline", &id).unwrap()["items"][0].clone();
+        assert_eq!(view["turns"][0]["executed_model"]["model"], "first");
+        assert_eq!(view["turns"][0]["binding_now"], "changed");
+        assert!(view["turns"][0].get("last_switch_hint").is_none());
+        assert_eq!(view["current_model"]["model"], "other");
+        assert_eq!(view["continuation"]["next"], "confirm_model_change");
+        assert_eq!(view["continuation"]["can_resume"], false);
+        cfg.providers.clear();
+        save(&cfg);
+        assert_eq!(status()["current_model"]["state"], "missing_provider");
+        cfg.models.clear();
+        save(&cfg);
+        assert_eq!(status()["turns"][0]["binding_now"], "missing_reference");
+    }
     #[test]
     fn workspace_history_is_grouped_filtered_and_excludes_content() {
         let root = tempfile::tempdir().unwrap();
@@ -277,8 +600,21 @@ mod tests {
             peer.manager_call(&id, "manager.control", cancel.clone())
                 .is_err()
         );
+        let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
+        let dispatch: Arc<SessionDispatch> = Arc::new(move |request| {
+            dispatch_tx
+                .send((request.session_id, request.model))
+                .unwrap();
+            Ok(json!({"accepted":true,"terminal":false}))
+        });
+        register_dispatch(&dispatch).unwrap();
         register_control(&control).unwrap();
         assert!(!peer.offers_core_manager(&id));
+        let task = json!({"task":"追加工作","session_id":"session:task"});
+        assert!(
+            peer.manager_call(&id, "manager.dispatch_work", task.clone())
+                .is_err()
+        );
         let query = json!({"action":"list","work_id":""});
         assert!(
             peer.manager_call(&id, "manager.work", query.clone())
@@ -299,6 +635,49 @@ mod tests {
                 .push(PERMISSION.into())
         });
         assert!(peer.offers_core_manager(&id));
+        assert!(
+            peer.manager_call(
+                &id,
+                "manager.work",
+                json!({"action":"models","work_id":"x".repeat(1025)})
+            )
+            .is_err()
+        );
+        assert!(
+            peer.manager_call(&id, "manager.work", json!({"action":"models","work_id":""}))
+                .unwrap()["items"]
+                .is_array()
+        );
+        for invalid in [
+            json!({"task":" "}),
+            json!({"task":"x","session_id":null}),
+            json!({"task":"x","model":null}),
+            json!({"task":"x","parallel":false}),
+            json!({"task":"x","task_id":"y"}),
+            json!({"task":"x","after_work_id":"y"}),
+            json!({"task":"x","session_id":"session:missing"}),
+            json!({"task":"x","cwd":"/"}),
+            json!({"task":"x","model":" "}),
+        ] {
+            assert!(
+                peer.manager_call(&id, "manager.dispatch_work", invalid)
+                    .is_err()
+            );
+        }
+        assert!(dispatch_rx.try_recv().is_err());
+        peer.manager_call(&id, "manager.dispatch_work", task)
+            .unwrap();
+        assert_eq!(dispatch_rx.try_recv().unwrap(), (Some("task".into()), None));
+        peer.manager_call(
+            &id,
+            "manager.dispatch_work",
+            json!({"task":"新任务","model":"model-b"}),
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_rx.try_recv().unwrap(),
+            (None, Some("model-b".into()))
+        );
         assert_eq!(
             peer.manager_call(&id, "manager.work", query.clone())
                 .unwrap()["total"],

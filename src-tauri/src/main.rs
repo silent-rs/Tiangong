@@ -264,6 +264,12 @@ fn run_gui() {
                 });
             tiangong_plugin_runtime::registry::manager_service::register_control(&control)?;
             app.manage(control);
+            let handle = app.handle().clone();
+            let dispatch: Arc<tiangong_plugin_runtime::registry::manager_service::SessionDispatch> = Arc::new(move |request| {
+                tauri::async_runtime::block_on(tiangong_app::commands::dispatch_session_task(handle.clone(),request)).map_err(anyhow::Error::msg)
+            });
+            tiangong_plugin_runtime::registry::manager_service::register_dispatch(&dispatch)?;
+            app.manage(dispatch);
 
             // 远程访问：按配置接入中继，向手机 H5 提供对话侧能力。
             app.state::<tiangong_app::remote::RemoteService>()

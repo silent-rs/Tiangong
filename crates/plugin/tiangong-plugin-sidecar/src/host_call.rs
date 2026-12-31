@@ -67,8 +67,38 @@ pub(crate) async fn call(method: &str, payload: Value) -> Result<Value> {
         .unwrap()
         .insert(id.0.clone(), tx);
     send(id.0.clone(), method, payload)?;
-    tokio::time::timeout(Duration::from_secs(8), rx)
-        .await
-        .context("宿主服务未响应")?
-        .context("宿主连接关闭")?
+    // 切换模型前可能先整理长上下文。发送成功后，放弃等待并不能撤销派工。
+    let dispatch = method == "manager.dispatch_work";
+    let limit = Duration::from_secs(if dispatch { 300 } else { 8 });
+    wait_for_reply(rx, limit, dispatch).await
+}
+async fn wait_for_reply(
+    rx: oneshot::Receiver<Result<Value>>,
+    limit: Duration,
+    dispatch: bool,
+) -> Result<Value> {
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(result)) => result,
+        _ if dispatch => Err(anyhow!(
+            "派工回执超时或连接关闭，受理状态未知，请查询任务，切勿自动重派"
+        )),
+        Ok(Err(_)) => Err(anyhow!("宿主连接关闭")),
+        Err(_) => Err(anyhow!("宿主服务未响应")),
+    }
+}
+
+#[tokio::test]
+async fn dispatch_only_reports_unknown_when_reply_is_lost() {
+    let (tx, rx) = oneshot::channel();
+    let timeout = wait_for_reply(rx, Duration::ZERO, true).await.unwrap_err();
+    assert!(timeout.to_string().contains("受理状态未知"));
+    drop(tx);
+    let (tx, rx) = oneshot::channel();
+    drop(tx);
+    let closed = wait_for_reply(rx, Duration::ZERO, true).await.unwrap_err();
+    assert!(closed.to_string().contains("受理状态未知"));
+    let (tx, rx) = oneshot::channel();
+    tx.send(Err(anyhow!("模型已失效"))).unwrap();
+    let rejected = wait_for_reply(rx, Duration::ZERO, true).await.unwrap_err();
+    assert_eq!(rejected.to_string(), "模型已失效");
 }

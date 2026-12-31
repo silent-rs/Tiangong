@@ -521,6 +521,89 @@ struct UserMessageDeliveryRequest {
     render: Option<tiangong_types::MessageRender>,
 }
 
+/// Manager 派工只创建普通轮次，不占用或清空桌面编辑器的草稿。
+/// session_id 已提供时必须是现有会话；新会话只能使用宿主默认工作区。
+pub async fn dispatch_session_task(
+    app: AppHandle,
+    request: tiangong_plugin_runtime::registry::manager_service::SessionTask,
+) -> Result<serde_json::Value, String> {
+    let state = app.state::<TiangongApp>();
+    let manager = &state.core_manager;
+    let existing = request.session_id.is_some();
+    let id = request.session_id.unwrap_or_else(scru128::new_string);
+    let lock = state.session_send_lock(&id);
+    let _guard = lock.try_lock().map_err(|_| "目标会话正在处理其他请求")?;
+    if state.remote_turn_owner(&id).is_some()
+        || manager.is_core_busy(&id)
+        || tiangong_core::shared_runtime::is_running(&id)
+        || state
+            .with_state_read(|s| Ok(crate::state_ops::has_pending_turn(s, &id)))
+            .await?
+        || manager
+            .work()
+            .snapshot()
+            .iter()
+            .any(|w| w.session_id == id && !w.state.is_terminal())
+    {
+        return Err("目标会话正在执行或由其他任务持有，请稍后再试".into());
+    }
+    let session = if existing {
+        Some(
+            manager
+                .load_session(&id)
+                .map_err(|_| "目标会话已失效或不可读取")?,
+        )
+    } else {
+        None
+    };
+    let cwd = match session
+        .as_ref()
+        .map(|s| s.cwd.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(path) => path.to_owned(),
+        None => {
+            state
+                .with_state_read(|s| Ok(s.workspace_dir.clone()))
+                .await?
+        }
+    };
+    if !std::path::Path::new(&cwd).is_dir() {
+        return Err("目标工作目录不可用".into());
+    }
+    let _reservation = manager.resource().reserve_dispatch(&id, &cwd).await;
+    let target = manager.resolve_dispatch_model(session.as_ref(), request.model.as_deref())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ensured = state
+        .ensure_core(
+            &id,
+            Some(cwd),
+            Some(tiangong_types::TrustMode::Supervised),
+            None,
+            target.reference.as_deref(),
+            tx,
+        )
+        .await?;
+    if ensured.is_new {
+        start_stream_consumer(app.clone(), id.clone(), rx);
+    }
+    let message_id = scru128::new_string();
+    let result = serde_json::json!({"accepted":true,"terminal":false,"work_id":format!("session:{id}"),"message_id":message_id,"reference":target.reference,"model":target.key.model,"provider":target.key.provider});
+    state.handoff_before_deliver(&id).await;
+    state.flush_pending_snapshot(&id);
+    if let Err(error) = manager
+        .deliver_dispatch(&id, message_id, request.task, target)
+        .await
+    {
+        if ensured.is_new {
+            shutdown_join_core_if_current(state.inner(), &id).await;
+        }
+        return Err(error);
+    }
+    let _ = app.emit("sessions_updated", ());
+    Ok(result)
+}
+
 /// 发送消息并执行
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,8 @@
 //! 独立会话；只保存宿主模型引用，凭据与供应商请求均留在宿主。
 mod attention;
+mod briefing;
 mod public;
+mod report_reader;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -48,13 +50,58 @@ struct Running {
     events: mpsc::Receiver<StreamEvent>,
     model: String,
 }
+// 只传累计产量及单调时钟，不在侧车另算平均 TPS。相同批次由宿主 tracker 合并。
+struct OutputSample {
+    id: String,
+    start: std::time::Instant,
+    first: u64,
+    last: u64,
+    elapsed_ms: u64,
+}
+impl OutputSample {
+    fn observe(slot: &mut Option<Self>, id: &str, tokens: u64, now: std::time::Instant) {
+        if let Some(sample) = slot
+            && sample.id == id
+            && tokens >= sample.last
+        {
+            if tokens > sample.last {
+                sample.last = tokens;
+                sample.elapsed_ms = now.duration_since(sample.start).as_millis() as u64;
+            }
+        } else {
+            *slot = Some(Self {
+                id: id.into(),
+                start: now,
+                first: tokens,
+                last: tokens,
+                elapsed_ms: 0,
+            });
+        }
+    }
+}
+#[test]
+fn output_clock_ignores_duplicates_and_restarts_on_new_stream() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut sample = None;
+    OutputSample::observe(&mut sample, "a", 10, start);
+    OutputSample::observe(&mut sample, "a", 25, start + Duration::from_millis(500));
+    OutputSample::observe(&mut sample, "a", 25, start + Duration::from_secs(1));
+    assert_eq!(sample.as_ref().unwrap().elapsed_ms, 500);
+    OutputSample::observe(&mut sample, "b", 30, start + Duration::from_secs(2));
+    assert_eq!(sample.as_ref().unwrap().elapsed_ms, 0);
+    OutputSample::observe(&mut sample, "b", 1, start + Duration::from_secs(3));
+    assert_eq!(sample.unwrap().first, 1);
+}
 #[derive(Default)]
 pub(super) struct Chat {
+    output_sample: Option<OutputSample>,
     pub(super) scene: Arc<std::sync::Mutex<crate::scene::Scene>>,
     public: Option<public::PublicReply>,
     public_epoch: Option<u64>,
     pub(super) narrator: Option<crate::narration::Narrator>,
     attention: attention::Attention,
+    briefing: briefing::Briefing,
     feedback_ids: std::collections::VecDeque<(String, String)>,
     tool_failed: bool,
     root: Option<PathBuf>,
@@ -101,7 +148,16 @@ impl Chat {
         let mut more = false;
         for m in s.messages[..end].iter().rev() {
             let voice = crate::scene::voice_data(m);
-            let role = if m.is_user_input() {
+            let display = m.meta.render.as_ref().filter(|r| {
+                m.role == tiangong_types::MessageRole::Notice && r.plugin == "local-bot"
+            });
+            let role = if let Some(render) = display
+                && matches!(
+                    render.view.as_str(),
+                    "task-report" | "report-question" | "report-reply" | "briefing"
+                ) {
+                render.view.as_str()
+            } else if m.is_user_input() {
                 "user"
             } else if m.role == tiangong_types::MessageRole::Notice && voice.is_some() {
                 "voice"
@@ -120,7 +176,17 @@ impl Chat {
                 more = true;
                 break;
             }
-            rows.push(json!({"id":m.id,"role":role,"text":text,"at":m.created_at,"voice":voice}));
+            let mut row =
+                json!({"id":m.id,"role":role,"text":text,"at":m.created_at,"voice":voice});
+            if let Some(render) = display {
+                match role {
+                    "briefing" => row["reports"] = render.data["reports"].clone(),
+                    "task-report" => row["report"] = render.data.clone(),
+                    "report-question" => row["voice"] = render.data["voice"].clone(),
+                    _ => (),
+                }
+            }
+            rows.push(row);
         }
         rows.reverse();
         let cursor = if more {
@@ -158,7 +224,13 @@ impl Chat {
         }
     }
     pub(super) fn interruptible(&self) -> bool {
-        !self.final_only && self.pending_tools == 0 && !self.attention.maintenance
+        self.has_pending_reply()
+            && !self.final_only
+            && self.pending_tools == 0
+            && !self.attention.maintenance
+    }
+    pub(super) fn has_pending_reply(&self) -> bool {
+        self.pending || self.public.is_some()
     }
     pub(super) fn advance_speech(&mut self) {
         self.drain();
@@ -171,6 +243,35 @@ impl Chat {
         {
             busy = r.bot.core().is_busy();
             for event in r.events.try_iter() {
+                match &event {
+                    StreamEvent::Delta {
+                        message_id,
+                        tokens: Some(tokens),
+                        ..
+                    }
+                    | StreamEvent::ReactText {
+                        message_id,
+                        tokens: Some(tokens),
+                        ..
+                    }
+                    | StreamEvent::SummaryText {
+                        message_id,
+                        tokens: Some(tokens),
+                        ..
+                    }
+                    | StreamEvent::Reasoning {
+                        message_id,
+                        tokens: Some(tokens),
+                        ..
+                    } => OutputSample::observe(
+                        &mut self.output_sample,
+                        message_id,
+                        *tokens,
+                        std::time::Instant::now(),
+                    ),
+                    StreamEvent::ToolCalls { .. } => self.output_sample = None,
+                    _ => {}
+                }
                 match event {
                     // 只累积界面可见的正文供显示和分段播报；不混入推理、工具参数或状态事件。
                     StreamEvent::Delta {
@@ -196,8 +297,9 @@ impl Chat {
                     }
                     StreamEvent::ToolCalls { names, .. } => {
                         self.pending_tools = names.len();
-                        manager_called |=
-                            names.iter().any(|name| name.starts_with("core_manager__"));
+                        manager_called |= names.iter().any(|name| {
+                            name.starts_with("core_manager__") || name == "inbox__recent"
+                        });
                     }
                     StreamEvent::ContextCompressing { .. } => self.attention.compressing = true,
                     StreamEvent::ContextCompressed { action, .. } => {
@@ -271,6 +373,9 @@ impl Chat {
         let epoch = self.scene.lock().unwrap().epoch;
         self.reset_expired(epoch);
         self.narrate(busy);
+        if !busy {
+            self.flush_reports();
+        }
         busy
     }
     fn narrate(&mut self, busy: bool) {
@@ -290,7 +395,16 @@ impl Chat {
     }
     fn snapshot(&mut self) -> Value {
         let busy = self.drain();
-        json!({"usage":self.usage,"turn":self.turn,"busy":busy,"text":self.text,"failed":self.failed,"cancelled":self.cancelled,
+        let mut usage = self.usage.clone();
+        if self.public_epoch.is_none()
+            && !self.failed
+            && !self.cancelled
+            && let Some(sample) = &self.output_sample
+        {
+            usage["sample"] = json!({"id": sample.id, "first":sample.first,
+                "tokens":sample.last, "ms":sample.elapsed_ms});
+        }
+        json!({"usage":usage,"turn":self.turn,"isolated":self.public_epoch.is_some(),"busy":busy,"text":self.text,"failed":self.failed,"cancelled":self.cancelled,
             "attention":self.attention.view(), "tool_failed":self.tool_failed,
             "manager_attached":self.running.as_ref().is_some_and(|r| r.bot.manager_attached()),
             "manager_tools":self.running.as_ref().map(|r| r.bot.manager_tools()).unwrap_or_default(),
@@ -313,6 +427,7 @@ impl Chat {
             self.attention = attention::Attention::load(&root);
             self.lease = Some(file);
             self.root = Some(root.clone());
+            self.flush_reports();
         }
         Ok(root)
     }
@@ -323,7 +438,7 @@ impl Chat {
             && !self.attention.maintenance
     }
     // 上报只能来自宿主工具调用上下文；业务参数不接受来源或去重标识。
-    pub(super) fn report(&mut self, args: &Value) -> Result<Option<&'static str>> {
+    pub(super) fn report(&mut self, args: &Value) -> Result<Option<String>> {
         let ctx = tiangong_plugin_sidecar::invocation_context()
             .filter(|c| !c.session_id.trim().is_empty() && !c.invocation_id.trim().is_empty())
             .context("缺少宿主工具调用上下文")?;
@@ -331,10 +446,11 @@ impl Chat {
             args.as_object().is_some_and(|m| m.len() == 2),
             "只允许状态与摘要"
         );
-        let label = match args["status"].as_str() {
-            Some("done") => "任务完成",
-            Some("error") => "任务出错",
-            Some("blocked") => "任务受阻",
+        let status = args["status"].as_str().context("缺少任务状态")?;
+        let label = match status {
+            "done" => "任务完成",
+            "error" => "任务出错",
+            "blocked" => "任务受阻",
             _ => anyhow::bail!("无效的任务状态"),
         };
         let summary = args["summary"]
@@ -349,12 +465,14 @@ impl Chat {
             return Ok(None);
         }
         let text = format!("{label}：{}", summary.trim());
-        self.attention.report(&root, &text, label)?;
+        self.attention
+            .report(&root, &text, label, status, &ctx.workspace)?;
         if self.feedback_ids.len() >= 128 {
             self.feedback_ids.pop_front();
         }
         self.feedback_ids.push_back(key);
-        Ok(Some(label))
+        self.flush_reports();
+        Ok(self.feedback_ids.back().map(|(session, _)| session.clone()))
     }
     async fn open(&mut self, settings_only: bool) -> Result<Value> {
         let root = self.acquire_storage()?;
@@ -403,14 +521,26 @@ impl Chat {
         view["missing_model"] = json!(saved.is_some() && selected.is_none());
         view["selected_model"] = json!(selected);
         if settings_only {
+            view["briefing"] = json!(self.attention.briefing.is_some());
             return Ok(view);
         }
         self.models = entries;
         view["history"] = json!([]);
+        view["reports_saved"] = json!(self.attention.reports_saved());
         if root.join("sessions/primary.json").exists() {
             let s = Session::load_from_storage(&root, BOT_SESSION_ID)
                 .map_err(|_| anyhow::anyhow!("Bot 历史读取失败"))?;
-            view["usage"] = json!({"total":s.token_usage.total_tokens,"tps":s.messages.iter().rev().find(|m|s.is_final_reply(&m.id)).and_then(display_tps)});
+            self.usage["total"] = json!(s.token_usage.total_tokens);
+            view["usage"]["total"] = self.usage["total"].clone();
+            if !self.pending && view["usage"]["tps"].is_null() {
+                view["usage"]["tps"] = json!(
+                    s.messages
+                        .iter()
+                        .rev()
+                        .find(|m| s.is_final_reply(&m.id))
+                        .and_then(display_tps)
+                );
+            }
             let mut page = Self::history(&s, None)?;
             view["history"] = page["history"].take();
             view["before"] = page["before"].take();
@@ -422,6 +552,7 @@ impl Chat {
         op: &str,
         args: &Value,
         manager: Option<&HostManager>,
+        spoken_guard: Option<(Arc<super::Control>, u32)>,
     ) -> Result<Value> {
         if matches!(op, "chat_open" | "chat_settings") {
             return self.open(op == "chat_settings").await;
@@ -444,7 +575,15 @@ impl Chat {
                 !state.public() && args["epoch"] == state.epoch,
                 "当前不能访问任务回报"
             );
-            return Ok(json!({"reports":self.attention.reports,"epoch":state.epoch}));
+            let reports = self
+                .attention
+                .reports
+                .iter()
+                .map(|r| &r.text)
+                .collect::<Vec<_>>();
+            return Ok(
+                json!({"reports":reports,"items":self.attention.reports,"briefings":self.attention.summaries,"epoch":state.epoch}),
+            );
         }
         if op == "chat_history" {
             let state = self.scene.lock().unwrap();
@@ -455,6 +594,30 @@ impl Chat {
             let s =
                 Session::load_from_storage(&root, BOT_SESSION_ID).map_err(anyhow::Error::msg)?;
             return Self::history(&s, args["before"].as_str());
+        }
+        if op == "chat_briefing" {
+            let enabled = args["enabled"].as_bool().context("缺少开关状态")?;
+            let binding = if enabled {
+                let view = self.open(true).await?;
+                ensure!(
+                    view["missing_model"] != true && !self.scene.lock().unwrap().public(),
+                    "请先返回私人对话并选择中枢模型"
+                );
+                let id = view["selected_model"]
+                    .as_str()
+                    .or_else(|| view["default_model"].as_str())
+                    .context("缺少中枢模型")?;
+                ensure!(args["model"] == id, "模型选择已变更，请重新确认");
+                Some(briefing::Binding::from(
+                    &host_model::resolve(Some(id)).await?,
+                ))
+            } else {
+                None
+            };
+            self.attention.bind_briefing(&root, binding)?;
+            self.briefing = Default::default();
+            self.scene.lock().unwrap().clear_feedback();
+            return Ok(json!({"briefing":enabled}));
         }
         if op == "chat_save_settings" {
             ensure!(!self.drain(), "请等待当前回答结束");
@@ -469,6 +632,16 @@ impl Chat {
                 &serde_json::to_vec(&(id, effort))?,
             )?;
             self.models = entries;
+            if self.attention.briefing.is_some() {
+                self.briefing = Default::default();
+                let selected = self
+                    .models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .context("模型已失效")?;
+                self.attention
+                    .bind_briefing(&root, Some(briefing::Binding::from(selected)))?;
+            }
             return Ok(json!({"selected_model":id,"effort":effort}));
         }
         if op == "chat_read" {
@@ -532,6 +705,16 @@ impl Chat {
                 .find(|m| m.id == model)
                 .context("请重新选择天工模型")?;
             let provider = host_model::resolve(Some(model)).await?;
+            if let Some((ctrl, revision)) = spoken_guard {
+                use std::sync::atomic::Ordering;
+                ensure!(
+                    ctrl.running()
+                        && !ctrl.mic_muted.load(Ordering::Acquire)
+                        && ctrl.input_revision.load(Ordering::Acquire) == revision
+                        && args["audio_turn"] == ctrl.player.lock().unwrap().turn,
+                    "语音请求已过期"
+                );
+            }
             // 同一注册引用可能已改绑。用户重新打开目录确认前，不发送历史或附件。
             ensure!(
                 selected.provider == provider.provider && selected.model_id == provider.model_id,
@@ -585,7 +768,8 @@ impl Chat {
             }
             let r = self.running.get_or_insert_with(|| {
                 let (tx, events) = mpsc::channel();
-                let plugins = manager.into_iter().map(HostManager::plugin).collect();
+                let mut plugins: Vec<_> = manager.into_iter().map(HostManager::plugin).collect();
+                plugins.push(Arc::new(report_reader::Reader(self.scene.clone())));
                 Running {
                     bot: BotRuntime::with_plugins(
                         root.clone(),
@@ -625,6 +809,8 @@ impl Chat {
                 n.cancel();
             }
             self.turn += 1;
+            self.output_sample = None;
+            self.usage["tps"] = Value::Null;
             self.pending = true;
             self.pending_tools = 0;
             self.turn_epoch = Some(epoch);

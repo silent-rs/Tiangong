@@ -22,7 +22,7 @@ scru128 = { workspace = true }
 ring = "0.17"
 zeroize = "1"
 tiangong-plugin-sidecar = { workspace = true, features = ["host-model", "host-manager"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
 cpal = { workspace = true }
 hound = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
@@ -40,6 +40,11 @@ tempfile = { workspace = true }
 tensa-voxcpm = { git = "https://github.com/tyrchen/tensa", rev = "e093a710a6acc54e84cfc194d2af8df9f26624e3" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+hetu = { git = "https://github.com/silent-rs/silent-hetu.git", rev = "52bd1cf2beda13206dfcd9b6edbd180c2de575d1" }
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSWindow", "NSResponder", "NSRunningApplication", "NSGraphics", "NSButton", "NSControl", "NSView", "NSScreen", "NSEvent"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSArray"] }
 security-framework = "3.7"
 [dev-dependencies]
 wiremock = { workspace = true }

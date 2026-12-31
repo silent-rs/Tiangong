@@ -4,23 +4,13 @@
 #workspace{--chat-width:48rem;display:flex;flex-direction:column;height:100%;min-height:0;width:100%;background:hsl(var(--background));container-type:inline-size}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
 #messages{flex:1;min-height:0;position:relative;display:flex;flex-direction:column;container-type:size;--edge:16px;--pill:38px;--safe-top:calc(var(--edge) + var(--pill) + 10px)}
-button,select,input{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
-button,select{cursor:pointer}button:hover:not(:disabled),button[aria-expanded=true]{background:var(--tint);border-color:var(--dim)}button:disabled{opacity:.48;cursor:default}
-button:focus-visible,input:focus-visible{outline:2px solid #0ea5e9;outline-offset:2px}
+:where(#capsules,#calls,#mini,#empty) button,:where(#capsules,#calls,#mini,#empty) select,:where(#capsules,#calls,#mini,#empty) input{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+:where(#capsules,#calls,#mini,#empty) button,:where(#capsules,#calls,#mini,#empty) select{cursor:pointer}:where(#capsules,#calls,#mini,#empty) button:hover:not(:disabled),:where(#capsules,#calls,#mini,#empty) button[aria-expanded=true]{background:var(--tint);border-color:var(--dim)}:where(#capsules,#calls,#mini,#empty) button:disabled{opacity:.48;cursor:default}
+:where(#capsules,#calls,#mini,#empty) button:focus-visible,:where(#capsules,#calls,#mini,#empty) input:focus-visible{outline:2px solid #0ea5e9;outline-offset:2px}
 .caps{position:absolute;top:var(--edge);z-index:3;display:inline-flex;align-items:center;height:var(--pill);border-radius:999px;border:1px solid color-mix(in srgb,currentColor 12%,transparent);background:var(--panel);color:hsl(var(--popover-foreground));box-shadow:0 2px 4px #0000000a,0 6px 18px #00000012}
 #empty{flex:1;min-height:0;overflow:auto;display:grid;place-items:center;text-align:center;padding:var(--safe-top) 18px 18px}
-h2{font-size:22px;margin:12px 0;overflow-wrap:anywhere}
-p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output{flex:1;min-width:120px}
-#composer{position:relative;flex:none;border-top:1px solid var(--line);padding:10px 16px;font-size:12px;line-height:16px;color:var(--dim)}
-.bot-input{max-width:var(--chat-width);margin-inline:auto;min-width:0}
-.bot-input svg{display:block;flex:none;width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
-.bot-selects,.bot-actions,.bot-footer,.bot-usage{display:flex;align-items:center;min-width:0}
-.bot-selects{gap:2px;margin-bottom:4px;height:24px}
-.bot-selects output{flex:1 0 auto;min-width:0;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;line-height:16px;margin-right:auto}
-.bot-selects output::before{content:'';display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;vertical-align:2px}
-.bot-selects output[data-state=ready]{color:#16a34a}
-.bot-selects output[data-state=busy]{color:#ca8a04}
-.bot-actions button:not(.submit):hover:not(:disabled){background:hsl(var(--accent));color:hsl(var(--accent-foreground))}
+:where(#capsules,#calls,#mini,#empty) h2{font-size:22px;margin:12px 0;overflow-wrap:anywhere}
+:where(#capsules,#calls,#mini,#empty) p,:where(#capsules,#calls,#mini,#empty) small,:where(#capsules,#calls,#mini,#empty) output,:where(#capsules,#calls,#mini,#empty) time{color:var(--dim);line-height:1.6;font-size:12px}:where(#capsules,#calls,#mini,#empty) small,:where(#capsules,#calls,#mini,#empty) output{flex:1;min-width:120px}
 .bot-field{position:relative;min-width:0;--action-space:128px}
 .bot-field:has(.voice[hidden]){--action-space:92px}
 /* 副本与回退框共用一种编辑器外观。宿主样式快照位于内层 ShadowRoot。 */
@@ -29,16 +19,6 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
 .bot-field>textarea{display:block}
 .bot-field slot[name=botEditor][data-resolved=true]+textarea{display:none}
 .bot-field:focus-within{border-radius:calc(var(--radius,8px) - 2px);box-shadow:0 0 0 1px hsl(var(--ring))}
-.bot-actions{position:absolute;right:8px;bottom:8px;gap:4px}
-.bot-actions button{border:0;height:32px;width:32px;display:grid;place-items:center;border-radius:6px;padding:0;font-size:16px}
-.bot-actions .submit{background:#16a34a;color:white}
-.bot-actions .submit:hover:not(:disabled){background:#15803d}
-.bot-actions .submit:disabled{background:hsl(var(--muted));color:var(--dim)}
-.bot-actions .submit[data-stop]{background:transparent;color:hsl(var(--destructive))}
-.bot-actions .submit[data-stop]:hover{background:hsl(var(--destructive) / .12)}
-.bot-footer{margin-top:6px;min-height:20px;justify-content:flex-end;gap:8px;white-space:nowrap}
-.bot-usage{padding:2px 8px;gap:4px;border-radius:6px;background:hsl(var(--muted) / .4);font-variant-numeric:tabular-nums}
-.bot-usage .bot-rate:not([hidden]) ~ .bot-total{border-left:1px solid var(--line);padding-left:8px;margin-left:4px}
 @container(max-width:420px){.bot-footer .bot-hint{display:none}}
 .caps{right:var(--edge);width:max-content;max-width:calc(100% - var(--edge) * 2);padding:3px;gap:2px;font-size:12px;white-space:nowrap}
 .caps>button{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:999px;height:100%;padding:0 10px;white-space:nowrap;transition:background .16s,color .16s}
@@ -102,8 +82,32 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
 @keyframes breathe{from{transform:scale(.97);opacity:.6}to{transform:scale(1.035);opacity:1}}
 @keyframes dial{to{transform:rotate(360deg)}}
 #history:not([hidden]){display:block}
-#history .entry button{font-size:12px;margin-left:8px;padding:2px 6px}
-#history .entry p{margin:2px 0;line-height:1.55}
+.bot-selects>div{flex-wrap:wrap}
+.bot-selects>div>div:last-child{max-width:100%;margin-left:auto}
+.bot-selects [role=combobox]{min-width:0}
+.bot-selects [role=combobox]:last-child{flex-shrink:0}
+.bot-usage:empty{display:none}
+#history>.entry+.entry{margin-top:.5rem}
+/* 工作区回报只出现在中枢的私人消息流，普通消息继续使用原有样式。 */
+#history .task-report{
+  --accent-ink:#6485a5;container-type:inline-size;min-width:0;padding:13px 16px;
+  border:1px solid var(--line);border-inline-start:3px solid var(--accent-ink);border-radius:12px;
+  color:hsl(var(--foreground));background:color-mix(in srgb,var(--accent-ink) 5%,hsl(var(--background)));
+}
+#history .task-report[data-outcome=done]{--accent-ink:#10a67b}
+#history .task-report[data-outcome=blocked]{--accent-ink:#df9315}
+#history .task-report[data-outcome=error]{--accent-ink:#e45462}
+.task-report .report-heading,.task-report .report-source,.task-report .report-outcome{display:flex;align-items:center;gap:8px}
+.task-report .report-heading{justify-content:space-between;flex-wrap:wrap}
+.task-report .report-source{flex:1 1 120px;min-width:0;font-size:15px;line-height:1.45}
+.task-report .report-source strong{font-weight:650;min-width:0;overflow-wrap:anywhere}
+.task-report .report-source svg{flex:none;color:var(--dim)}
+.task-report .report-key,.task-report time{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums}
+.task-report .report-outcome{flex:none;gap:5px;font-size:12px;font-weight:600;line-height:22px;padding:0 9px;border-radius:99px;
+  background:color-mix(in srgb,var(--accent-ink) 12%,transparent);color:color-mix(in srgb,var(--accent-ink) 58%,currentColor)}
+.task-report .report-summary{margin-top:8px;font-size:14px;line-height:1.65;overflow-wrap:anywhere;white-space:pre-wrap}
+.task-report time{display:block;margin-top:6px}
+@container(max-width:300px){.task-report .report-source{flex-basis:100%;flex-wrap:wrap}}
 #history{flex:1;min-height:0;overflow:auto;margin-top:var(--safe-top);padding:0 max(16px,calc((100% - var(--chat-width))/2)) 12px;scrollbar-width:thin}
 #calls:not([hidden]) ~ #history{
   margin-right:calc(var(--card) + 2 * var(--edge));
@@ -141,9 +145,6 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
   #call-name,#call-mode,#elapsed:before{display:none}
   .keypad{gap:4px}
 }
-.entry{margin:12px 0;overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.65;font-size:14px}
-.entry[data-user]{margin-left:auto;width:fit-content;max-width:82%;background:var(--tint);padding:8px 14px;border-radius:14px}
-.entry b{font-size:12px;font-weight:600;color:var(--speaker,var(--dim))}.entry time{margin-left:10px;font-size:11px}.entry em{font-style:normal;color:#0ea5e9;font-size:11px;margin-left:10px}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--bot-accent,#22c55e);flex:none}
 .meter{flex:none;height:16px;display:flex;gap:2px;align-items:center}.meter i{width:2px;min-height:3px;border-radius:3px;background:#06b6d4;transition:height .12s}
 .pop{position:absolute;right:0;top:calc(100% + 9px);width:min(312px,calc(100cqw - 2 * var(--edge) - 4px));max-height:min(420px,max(96px,calc(100cqh - var(--safe-top) - var(--edge))));white-space:normal;overflow:auto;text-align:left;border:1px solid var(--line);border-radius:14px;color:hsl(var(--popover-foreground));background:var(--panel);padding:14px;box-shadow:0 12px 36px #0002;animation:appear .18s ease-out;transform-origin:top right;overflow-wrap:anywhere;line-height:1.6}
@@ -183,7 +184,6 @@ p,small,output,time{color:var(--dim);line-height:1.6;font-size:12px}small,output
 #mode span{max-width:32cqw;overflow:hidden;text-overflow:ellipsis}
 
 /* Public turns stay on the same timeline without displaying the private thread. */
-#history:not([data-host-list])[data-isolated] > .entry:not([data-transient]):not([data-current]){display:none}
 #details .scene-actions button,#scene-rules button{font-size:12px}
 
 #scene-notes{border-top:1px solid var(--line);padding-top:8px;margin-top:10px;width:100%;font-size:12px}

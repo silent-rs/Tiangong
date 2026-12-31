@@ -145,6 +145,72 @@ impl CoreManager {
             .map_err(|error| error.to_string())
     }
 
+    /// 仅用于派工：未指定时优先复用最后实际执行绑定，不跟随已改变的默认路由。
+    /// 旧会话只有显式注册引用时沿用该引用；不能确认原模型时由用户选择。
+    pub fn resolve_dispatch_model(
+        &self,
+        session: Option<&tiangong_core::session::Session>,
+        explicit: Option<&str>,
+    ) -> Result<ModelSelection, String> {
+        if let Some(key) = explicit {
+            if key.trim().is_empty() {
+                return Err("模型引用不能为空".into());
+            }
+            return self.resolve_turn_model(Some(key));
+        }
+        let Some(session) = session else {
+            return self.resolve_turn_model(None);
+        };
+        let previous = session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.turn_status().is_some())
+            .and_then(|m| m.meta.turn_models.last());
+        let reference = previous
+            .and_then(|m| m.reference.as_deref())
+            .or(session.model_ref.as_deref())
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+        if previous.is_none() && reference.is_none() && session.has_user_messages() {
+            return Err("旧会话缺少原模型记录，请明确指定模型".into());
+        }
+        let target = self.resolve_turn_model(reference)?;
+        if previous
+            .is_some_and(|old| old.provider != target.key.provider || old.model != target.key.model)
+        {
+            return Err("原模型引用或默认路由已变更，请明确指定模型".into());
+        }
+        Ok(target)
+    }
+
+    /// 调用方持有宿主会话发送锁。切换/整理可能耗时，使用已核对的绑定，
+    /// 不在投递前重新选择路由。Core 起轮时还会核对注册引用与模型身份。
+    pub async fn deliver_dispatch(
+        &self,
+        id: &str,
+        message_id: String,
+        task: String,
+        target: ModelSelection,
+    ) -> Result<(), String> {
+        if self.is_core_busy(id) {
+            return Err("目标会话正在执行".into());
+        }
+        self.switch_model_if_needed(id, target.clone()).await?;
+        if self.resolve_turn_model(target.reference.as_deref())?.key != target.key {
+            return Err("派工期间模型配置已变更，请重新确认".into());
+        }
+        self.set_core_model_ref(id, target.reference.clone())?;
+        let input = AgentInputKind::prepared_with_id(
+            message_id,
+            vec![tiangong_types::ContentBlock::text(task)],
+        )
+        .with_model_ref(target.reference);
+        self.deliver_to_core_if_live(id, input)
+            .then_some(())
+            .ok_or_else(|| "任务投递失败，请核对目标会话".into())
+    }
+
     pub fn model_binding(&self, selection: ModelSelection) -> ModelBinding {
         self.inner.models.binding(selection)
     }

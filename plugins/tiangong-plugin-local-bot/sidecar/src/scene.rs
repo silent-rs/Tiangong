@@ -65,7 +65,8 @@ pub struct Scene {
     pub transcribe: bool,
     pub speaking: bool,
     pub reminder: Option<&'static str>,
-    feedback: Option<(u64, u64, &'static str)>,
+    feedback: VecDeque<(u64, u64, String)>,
+    feedback_generation: u64,
     pending_cue: Option<&'static str>,
     offered: bool,
     reviews: u8,
@@ -99,7 +100,8 @@ impl Default for Scene {
             transcribe: false,
             speaking: false,
             reminder: None,
-            feedback: None,
+            feedback: VecDeque::new(),
+            feedback_generation: 0,
             pending_cue: None,
             offered: false,
             reviews: 0,
@@ -178,6 +180,9 @@ impl Scene {
     pub fn public(&self) -> bool {
         self.protect || self.mode != Mode::Personal
     }
+    pub fn meeting(&self) -> bool {
+        self.mode == Mode::Meeting
+    }
     pub fn group(&self) -> bool {
         matches!(self.mode, Mode::Observing | Mode::Group | Mode::Meeting)
     }
@@ -191,34 +196,39 @@ impl Scene {
     pub fn can_send(&self) -> bool {
         !self.transcribe && !self.notes.only && (!self.in_call || self.share_named)
     }
-    // 只保留当前通话的固定提示，短时间多个终态合并，不累积语音队列。
-    pub fn queue_feedback(&mut self, text: &'static str) {
-        if self.allow_attachment_speech(self.epoch) {
-            let notice = if self
-                .feedback
-                .is_some_and(|(epoch, until, _)| epoch == self.epoch && self.now() < until)
-            {
-                "收到多条任务回报，请查看中枢。"
-            } else {
-                text
-            };
-            self.feedback = Some((self.epoch, self.now() + 30_000, notice));
+    // 通话内有界排队，逐条保留任务和结果；换场景、静音和过期后不补播。
+    pub fn queue_feedback(&mut self, text: &str) {
+        if !self.allow_attachment_speech(self.epoch) {
+            return;
         }
+        let text = crate::narration::spoken(text, &mut false);
+        if text.is_empty() {
+            return;
+        }
+        if self.feedback.len() >= 8 {
+            self.feedback.pop_front();
+        }
+        self.feedback
+            .push_back((self.epoch, self.now() + 30_000, text));
+    }
+    pub fn feedback_generation(&self) -> u64 {
+        self.feedback_generation
     }
     pub fn clear_feedback(&mut self) {
-        self.feedback = None;
+        self.feedback_generation = self.feedback_generation.wrapping_add(1);
+        self.feedback.clear();
     }
-    pub fn take_feedback(&mut self, now: u64) -> Option<&'static str> {
-        let (epoch, until, text) = self.feedback?;
-        if !self.allow_attachment_speech(epoch) || now >= until {
-            self.clear_feedback();
-            return None;
+    pub fn take_feedback(&mut self, now: u64) -> Option<String> {
+        while let Some((epoch, until, _)) = self.feedback.front() {
+            if self.allow_attachment_speech(*epoch) && now < *until {
+                break;
+            }
+            self.feedback.pop_front();
         }
         if self.speaking || now.saturating_sub(self.last_valid_speech) < 1200 {
             return None;
         }
-        self.clear_feedback();
-        Some(text)
+        self.feedback.pop_front().map(|(_, _, text)| text)
     }
     pub fn take_cue(&mut self, now: u64) -> Option<&'static str> {
         if self.speaking
@@ -1079,6 +1089,24 @@ mod tests {
         vec![(id.into(), s.into())]
     }
     #[test]
+    fn private_task_results_are_spoken_in_order_without_coalescing() {
+        let mut s = Scene::default();
+        s.begin(&json!({"tts":crate::resources::TTS}));
+        let first = "任务完成：图片统计完成：当前目录本层 0 个，含子目录共 55 个图片文件。";
+        let second = "任务受阻：构建缺少依赖";
+        s.queue_feedback(first);
+        s.queue_feedback(second);
+        assert_eq!(s.take_feedback(2000).as_deref(), Some(first));
+        assert_eq!(s.take_feedback(4000).as_deref(), Some(second));
+        assert!(s.take_feedback(6000).is_none());
+        s.queue_feedback(first);
+        s.clear_feedback();
+        assert!(s.take_feedback(8000).is_none());
+        s.control("meeting", 9000).unwrap();
+        s.queue_feedback(first);
+        assert!(s.take_feedback(11000).is_none());
+    }
+    #[test]
     fn private_feedback_waits_for_silence_and_expires_on_scene_change() {
         let mut s = Scene::default();
         let options = json!({"tts":crate::resources::TTS});
@@ -1087,7 +1115,7 @@ mod tests {
         s.speaking = true;
         assert_eq!(s.take_feedback(2000), None);
         s.speaking = false;
-        assert_eq!(s.take_feedback(2000), Some("完成"));
+        assert_eq!(s.take_feedback(2000).as_deref(), Some("完成"));
         assert_eq!(s.take_feedback(2100), None);
         s.queue_feedback("完成");
         assert_eq!(s.take_feedback(60000), None);
@@ -1312,6 +1340,7 @@ mod lifecycle_tests {
                 .is_err()
         );
         s.end();
+        let _primary = crate::PRIMARY_TEST.blocking_lock();
         let batch = s
             .note_action(dir.path(), "notes_save", &consent, 6)?
             .unwrap();
@@ -1392,6 +1421,7 @@ mod lifecycle_tests {
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(sent, rows.as_array().unwrap().clone());
+        let _primary = crate::PRIMARY_TEST.blocking_lock();
         let saved = s
             .note_action(root.path(), "notes_save", &share, 12)?
             .unwrap();

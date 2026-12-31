@@ -172,6 +172,39 @@ pub fn completion(model: &mut Session, x: &[f32]) -> Result<f32> {
     Ok(output[0].try_extract_tensor::<f32>()?.1[0])
 }
 
+// 仅在播报中、Silero 已连续触发后调用。16kHz 下逐帧检查近似基音周期
+// (约 75–400 Hz)，同时要求非平稳包络，不按音量大小单独判断人声。
+fn voiced_syllables(samples: &[f32], floor: f32) -> bool {
+    // 仅用于抢话。要求几个带基音的音节明显高于近期底噪；单个响声不算。
+    let threshold = (floor * 3.).clamp(0.008, 0.025);
+    let mut strong = 0;
+    let mut voiced = 0;
+    let mut low = f32::MAX;
+    let mut high = 0f32;
+    for frame in samples.as_chunks::<512>().0 {
+        let energy = frame.iter().map(|v| v * v).sum::<f32>();
+        if energy < 512. * 0.002f32.powi(2) {
+            continue;
+        }
+        let periodic = (40..=212).step_by(2).any(|lag| {
+            let (mut xy, mut xx, mut yy) = (0., 0., 0.);
+            for (&x, &y) in frame.iter().zip(&frame[lag..]).step_by(2) {
+                xy += x * y;
+                xx += x * x;
+                yy += y * y;
+            }
+            xy > 0. && xy * xy > 0.45f32.powi(2) * xx * yy
+        });
+        if periodic {
+            voiced += 1;
+            strong += usize::from(energy >= 512. * threshold.powi(2));
+            low = low.min(energy);
+            high = high.max(energy);
+        }
+    }
+    strong >= 3 && voiced >= 5 && high > low * 2.
+}
+
 pub struct Listener {
     vad: so::VoiceActivityDetector,
     turn: Session,
@@ -182,11 +215,13 @@ pub struct Listener {
     checked: bool,
     run: usize,
     confirmed: bool,
+    probing: bool,
+    noise_floor: f32,
 }
 #[derive(Default)]
 pub struct Detection {
     pub start: bool,
-    pub resume: bool,
+    pub discarded: bool,
     pub interrupt: bool,
     pub audio: Option<Vec<f32>>,
     pub gap: usize,
@@ -198,8 +233,9 @@ impl Listener {
             num_threads: 1,
             silero_vad: so::SileroVadModelConfig {
                 model: Some(file(root, "vad.onnx")?),
-                threshold: 0.5,
-                min_speech_duration: 0.032,
+                // 过滤键击等单帧突发。保留前滚，避免裁掉开头的音节。
+                threshold: 0.6,
+                min_speech_duration: 0.096,
                 min_silence_duration: 0.064,
                 max_speech_duration: 30.,
                 window_size: 512,
@@ -216,6 +252,8 @@ impl Listener {
             checked: false,
             run: 0,
             confirmed: false,
+            probing: false,
+            noise_floor: 0.,
         })
     }
     // Includes the bounded pre-roll and the frame that activated VAD.
@@ -226,14 +264,23 @@ impl Listener {
         self.active
     }
     pub fn reset(&mut self) {
+        self.noise_floor = 0.;
+        self.clear_segment();
+    }
+    pub fn clear_segment(&mut self) {
         self.vad.reset();
         self.buf.clear();
         self.active = false;
         self.confirmed = false;
+        self.probing = false;
         self.run = 0;
         self.pos = 0;
         self.end = None;
         self.checked = false;
+    }
+    // 还没有足够的本人证据，保留流供稍后复核；不会暂停播放器。
+    pub fn defer_interruption(&mut self) {
+        self.confirmed = false;
     }
     pub fn feed(&mut self, x: &[f32], playing: bool) -> Result<Detection> {
         let mut d = Detection::default();
@@ -241,13 +288,31 @@ impl Listener {
         self.pos += x.len();
         self.buf.extend_from_slice(x);
         let speech = self.vad.detected();
+        // 底噪只在非发言帧更新，慢升快降，不让敲击或人声抬高后续门槛。
+        if !speech && !self.active && !x.is_empty() {
+            let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32)
+                .sqrt()
+                .min(0.03);
+            let rate = if rms > self.noise_floor { 0.015 } else { 0.08 };
+            self.noise_floor += rate * (rms - self.noise_floor);
+        }
         if speech {
             d.start = !self.active;
+            if d.start {
+                self.probing = playing;
+            }
             self.active = true;
             self.checked = false;
             self.end = None;
             self.run += x.len();
-            if !self.confirmed && self.run >= 5600 {
+            // VAD 起点只建候选，不操作播放器。每 ~160ms 复核最近 352ms 的人声，
+            // 避免把一次敲击、连续底噪或恒定电机声当成插话。
+            if self.probing
+                && !self.confirmed
+                && self.run >= 5632
+                && (self.run - 5632) % 2560 < x.len()
+                && voiced_syllables(&self.buf[self.buf.len() - 5632..], self.noise_floor)
+            {
                 self.confirmed = true;
                 d.interrupt = playing;
             }
@@ -266,9 +331,9 @@ impl Listener {
             }
             return Ok(d);
         }
-        if playing && !self.confirmed && self.end.is_some() {
-            self.reset();
-            d.resume = true;
+        if self.probing && !self.confirmed && (self.end.is_some() || self.buf.len() >= 480000) {
+            self.clear_segment();
+            d.discarded = true;
             return Ok(d);
         }
         let gap = self.pos.saturating_sub(self.end.unwrap_or(self.pos));
@@ -281,8 +346,42 @@ impl Listener {
         if done {
             d.audio = Some(self.buf[..len].to_vec());
             d.gap = gap / 16;
-            self.reset();
+            self.clear_segment();
         }
         Ok(d)
+    }
+}
+
+#[test]
+fn barge_gate_rejects_steady_hum_clicks_and_wideband_noise() {
+    let mut seed = 7u32;
+    for kind in 0..4 {
+        let samples = (0..5632)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = seed as f32 / u32::MAX as f32 - 0.5;
+                let phase = std::f32::consts::TAU * 150. * i as f32 / 16000.;
+                match kind {
+                    0 => 0.04 * phase.sin(),
+                    1 => noise * 0.2,
+                    2 => {
+                        if i % 800 < 32 {
+                            noise
+                        } else {
+                            0.
+                        }
+                    }
+                    _ => (0.03 + 0.02 * (phase / 40.).sin()) * phase.sin(),
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(voiced_syllables(&samples, 0.), kind == 3);
+        if kind == 3 {
+            let faint = samples.iter().map(|v| v * 0.15).collect::<Vec<_>>();
+            assert!(!voiced_syllables(&faint, 0.));
+            let distant = samples.iter().map(|v| v * 0.45).collect::<Vec<_>>();
+            assert!(voiced_syllables(&distant, 0.001));
+            assert!(!voiced_syllables(&distant, 0.007));
+        }
     }
 }

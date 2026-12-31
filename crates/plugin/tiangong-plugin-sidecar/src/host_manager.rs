@@ -26,12 +26,32 @@ impl WorkerPort for HostManager {
         true
     }
     fn submit_async(&self, command: WorkerCommand<'_>) -> WorkerFuture {
-        let (method, action, work) = match command {
-            WorkerCommand::Query { action, work } => ("manager.work", action, work),
-            WorkerCommand::Control { action, work } => ("manager.control", action, work),
+        let (method, args) = match command {
+            WorkerCommand::Query { action, work } => {
+                ("manager.work", json!({"action":action,"work_id":work}))
+            }
+            WorkerCommand::Control { action, work } => {
+                ("manager.control", json!({"action":action,"work_id":work}))
+            }
+            WorkerCommand::Dispatch {
+                task,
+                model,
+                session,
+                cwd: None,
+                after: None,
+                parallel: false,
+            } => {
+                let mut payload = json!({"task":task});
+                if let Some(id) = session {
+                    payload["session_id"] = json!(id);
+                }
+                if let Some(key) = model {
+                    payload["model"] = json!(key);
+                }
+                ("manager.dispatch_work", payload)
+            }
             WorkerCommand::Dispatch { .. } => return Box::pin(std::future::ready(None)),
         };
-        let args = json!({"action":action,"work_id":work});
         Box::pin(async move {
             let result = crate::host_call::call(method, args).await;
             let ok = result.is_ok();

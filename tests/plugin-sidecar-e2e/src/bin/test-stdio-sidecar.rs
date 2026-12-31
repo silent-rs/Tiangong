@@ -64,7 +64,7 @@ impl SidecarService for EchoService {
                         .into_iter()
                         .map(|spec| spec.name)
                         .collect();
-                    assert_eq!(tools, ["control", "work"]);
+                    assert_eq!(tools, ["dispatch_work", "control", "work"]);
                     serde_json::json!({"status":"injected", "id":plugin.id()})
                 } else {
                     serde_json::json!({"status":"absent"})

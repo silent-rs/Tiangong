@@ -283,9 +283,19 @@ impl MessageRender {
     }
 }
 
+/// 起轮或续跑时实际绑定的公开模型身份。禁止保存端点、选项和凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnModel {
+    pub provider: String,
+    pub model: String,
+    pub reference: Option<String>,
+}
 /// 与角色无关的消息结构化字段。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MessageMeta {
+    /// 用户轮次锚点上的模型切换历史；最后一项是最近一次执行绑定。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_models: Vec<TurnModel>,
     /// 表示从当前消息及以前的历史已被压缩摘要覆盖。
     #[serde(default, skip_serializing_if = "is_false")]
     pub compact: bool,
@@ -296,7 +306,7 @@ pub struct MessageMeta {
 
 impl MessageMeta {
     pub fn is_empty(&self) -> bool {
-        !self.compact && self.render.is_none()
+        !self.compact && self.render.is_none() && self.turn_models.is_empty()
     }
 }
 

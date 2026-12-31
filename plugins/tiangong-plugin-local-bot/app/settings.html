@@ -16,6 +16,8 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
 <label>对话模型<select id="model" disabled aria-label="选择模型"><option>正在读取…</option></select></label>
 <label>思考强度<select id="effort" disabled aria-label="思考强度"><option value="none">不思考</option><option value="low">低强度</option><option value="medium" selected>中强度</option><option value="high">高强度</option><option value="max">最大强度</option></select></label>
 <output id="model-note"></output>
+<label>中枢主动汇报任务结果<input type="checkbox" id="auto-briefing" aria-describedby="briefing-note" disabled></label>
+<p id="briefing-note">开启后，私人场景下会把新任务的工作区名称、状态、摘要和匹配的派工提示发给中枢所选模型，可能消耗额度。多人场景不发送。关闭时保留原始卡片和本机摘要播报。</p>
 <label>空闲 30 分钟后自动整理上下文<input type="checkbox" id="idle-auto" disabled></label>
 <p>达到上下文窗口一半后可调用模型整理，会消耗额度。关闭时仅提醒。</p></section>
 <section><h3>语音通话</h3>
@@ -71,15 +73,30 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
       }
       let savedModel = view.selected_model || (view.missing_model ? '' : view.default_model || '');
       let savedEffort = view.effort || 'medium';
+      const briefing=at('#auto-briefing');
+      briefing.checked=view.briefing===true;
+      briefing.onchange=async()=>{
+        const enabled=briefing.checked;
+        briefing.disabled=model.disabled=effort.disabled=true;
+        try {
+          const result=await call('chat_briefing',{enabled,model:savedModel});
+          if(result.briefing!==enabled) throw Error('unsupported');
+          note.textContent=enabled?'已开启，仅处理新回报。':'已关闭主动汇报。';
+        } catch {
+          briefing.checked=!enabled;
+          note.textContent='未能更改汇报设置，请确认当前模型和私人场景。';
+        } finally { restore(); }
+      };
       function restore() {
         model.value = savedModel; effort.value = savedEffort;
         model.disabled = !!view.locked || !groups.size;
         effort.disabled = model.disabled || !model.value;
+        briefing.disabled=typeof view.briefing!=="boolean" || (!briefing.checked && !savedModel);
       }
       restore();
       note.textContent = view.locked ? '请在回答或语音通话结束后重新打开设置。' : !groups.size ? '请先在天工模型设置中添加对话模型。' : view.missing_model ? '原模型已不可用，请重新选择。' : '自动保存。切换后，新模型会收到中枢的对话历史。';
       model.onchange = effort.onchange = async () => {
-        model.disabled = effort.disabled = true;
+        model.disabled = effort.disabled = briefing.disabled = true;
         note.textContent = '保存中…';
         try {
           const result = await call('chat_save_settings',{model:model.value,effort:effort.value});

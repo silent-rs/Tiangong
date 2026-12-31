@@ -21,13 +21,13 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "status": {"type":"string", "enum":["done","error","blocked"]},
-        "summary": {"type":"string", "minLength":1, "maxLength":120, "description":"一行简短结果，注明任务和结论，不含敏感信息"}
+        "summary": {"type":"string", "minLength":1, "maxLength":120, "description":"一行写明任务、具体结果或阻碍，保留关键数字，不能只说已完成。不含敏感信息"}
       },
       "required": ["status","summary"]
     },
     "timeout_ms": 5000
   }],
-  "prompt": ["普通任务有明确结果或遇到无法自行解决的阻碍时，在最终答复前调用一次 local-bot__report。按实际情况选择 done、error 或 blocked；不报告闲聊、中间步骤或上报本身。用户要求不通知时不要调用。上报失败不重试，不影响正常答复。"],
+  "prompt": ["普通任务有明确结果或遇到无法自行解决的阻碍时，在最终答复前调用一次 local-bot__report。按实际情况选择 done、error 或 blocked；摘要会显示在中枢并可能在私人通话中朗读，写清做了什么、结果或阻碍，不要只报状态。不报告闲聊、中间步骤或上报本身。用户要求不通知时不要调用。上报失败不重试，不影响正常答复。"],
   "ui": {"sandbox": "shadow", "contributions": [
     {"slot":"settings.plugin-page", "id":"settings", "title":"天工·中枢", "description":"对话模型、思考强度与语音通话", "entry":"app/settings.html", "sandbox":"shadow", "context":[]},
     {"slot":"global.command", "id":"primary-chat", "title":"天工·中枢", "description":"打开 Bot 工作区", "entry":"app/sidebar.html", "context":[]},

@@ -953,7 +953,7 @@ impl TiangongApp {
     /// 交接失败不阻断投递——消息照常发送，只是历史未经整理（失败已在
     /// `run_handoff` 内定档，不会反复重压）。会话忙时同样放行：本轮结束
     /// 后的下一条消息会在空闲窗口补做。
-    async fn handoff_before_deliver(&self, session_id: &str) {
+    pub(crate) async fn handoff_before_deliver(&self, session_id: &str) {
         use crate::config_handoff::ConfigHandoffOutcome;
         let outcome = crate::config_handoff::ensure_before_deliver(
             &self.config_handoff_store,
@@ -977,7 +977,7 @@ impl TiangongApp {
     /// [`ToolInjection::snapshot`]）。调用方持有会话发送锁；快照来源页面
     /// 已关闭时丢弃。空闲 Core 会把注入放入会话延迟队列，随本条消息的
     /// 首次模型请求一并送达，此时队列中只有这一条最新快照。
-    fn flush_pending_snapshot(&self, session_id: &str) {
+    pub(crate) fn flush_pending_snapshot(&self, session_id: &str) {
         let injection = {
             let mut guard = self
                 .pending_snapshots

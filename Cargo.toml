@@ -228,3 +228,51 @@ opt-level = 3
 # Local Bot embeds native speech engines; keep its release artifact below the plugin archive limit.
 [profile.release.package.tiangong-plugin-local-bot-sidecar]
 strip = "symbols"
+
+# Keep the embedded macOS call panel within the installer’s 64 MiB entry limit.
+# Do not trade away voice inference optimizations for binary size.
+[profile.release.package.makepad-draw]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-platform]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-hal]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-script]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.hetu-makepad]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-script-std]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-shader]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-network]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.hetu-runtime]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.hetu-style]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.rustybuzz]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.ttf-parser]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-remote]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-studio-protocol]
+opt-level = "z"
+codegen-units = 1
+[profile.release.package.makepad-font-core]
+opt-level = "z"
+codegen-units = 1

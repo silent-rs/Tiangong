@@ -19,6 +19,39 @@ fn control() -> (Arc<Control>, tokio::sync::mpsc::Receiver<Value>) {
     (Arc::new(Control::new(tx, true)), rx)
 }
 #[test]
+fn task_report_reaches_synth_with_result_and_end_marker() {
+    let (ctrl, events) = control();
+    let (replies, rx) = mpsc::sync_channel(4);
+    let w = Worker {
+        ctrl: ctrl.clone(),
+        events,
+        replies,
+        owner: "demo".into(),
+        last: Instant::now(),
+        thread: None,
+    };
+    ctrl.input_online.store(true, Ordering::Release);
+    ctrl.speaker_online.store(true, Ordering::Release);
+    let mut scene = ctrl.scene.lock().unwrap();
+    scene.begin(&json!({"tts":resources::TTS}));
+    let report = "任务完成：图片统计完成：当前目录本层 0 个，含子目录共 55 个图片文件。";
+    scene.queue_feedback(report);
+    w.speak_notice(&mut scene, 2000, false);
+    ctrl.speaker_muted.store(true, Ordering::Release);
+    w.speak_notice(&mut scene, 2100, true);
+    assert!(rx.try_recv().is_err());
+    ctrl.speaker_muted.store(false, Ordering::Release);
+    w.speak_notice(&mut scene, 2200, true);
+    let body = rx.try_recv().unwrap();
+    let end = rx.try_recv().unwrap();
+    assert_eq!(body.text, report);
+    assert_eq!(body.turn, end.turn);
+    assert!(end.text.is_empty());
+    ctrl.player.lock().unwrap().cancel();
+    w.speak_notice(&mut scene, 3000, true);
+    assert!(rx.try_recv().is_err());
+}
+#[test]
 fn stale_audio_and_shutdown() {
     let (c, _rx) = control();
     let id = c.player.lock().unwrap().begin();
@@ -198,18 +231,21 @@ fn native_endpoints() -> Result<()> {
         for (i, block) in x.as_chunks::<512>().0.iter().enumerate() {
             let d = vad.feed(block, true)?;
             if d.start {
-                events.push(("pause", (i + 1) * 32))
+                events.push(("candidate", (i + 1) * 32))
             }
             if d.interrupt {
                 events.push(("cancel", (i + 1) * 32))
             }
-            if d.resume {
-                events.push(("resume", (i + 1) * 32))
+            if d.discarded {
+                events.push(("discard", (i + 1) * 32))
             }
         }
         println!("{ms} {events:?}");
-        assert!(events[0].1 <= 150);
-        assert_eq!(events[1].0, if ms < 250 { "resume" } else { "cancel" });
+        if ms < 250 {
+            assert!(!events.iter().any(|(kind, _)| *kind == "cancel"));
+        } else {
+            assert!(events.iter().any(|(kind, _)| *kind == "cancel"));
+        }
         vad.reset();
     }
     Ok(())
@@ -669,5 +705,255 @@ fn native_named_dialogue() -> Result<()> {
     assert_eq!(pipe.counts, (2, 2, 0));
     assert!(ctrl.scene.lock().unwrap().group());
     assert_eq!(hits, 8);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local speech models; synthetic noise only, no device or network"]
+fn native_ambient_does_not_create_overlap() -> Result<()> {
+    let args = json!({"sense":true,"commands":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (ctrl, mut rx) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    let scene = ctrl.scene.lock().unwrap().view();
+    let mut at = pipe.origin;
+    let mut seed = 7u32;
+    for kind in 0..4 {
+        let mut samples = vec![0f32; 16000 * 5];
+        for (i, x) in samples.iter_mut().enumerate().take(16000 * 3) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = seed as f32 / u32::MAX as f32 - 0.5;
+            *x = match kind {
+                0 => 0.,
+                1 => 0.02 * noise,
+                2 => {
+                    0.025 * (std::f32::consts::TAU * 100. * i as f32 / 16000.).sin() + 0.01 * noise
+                }
+                _ => {
+                    if i % 4500 < 160 {
+                        0.18 * noise
+                    } else {
+                        0.
+                    }
+                }
+            };
+        }
+        if kind == 0 {
+            assert!(
+                pipe.diarizer
+                    .as_mut()
+                    .unwrap()
+                    .regions(&samples)?
+                    .is_empty()
+            );
+        }
+        for block in samples.as_chunks::<512>().0 {
+            at += Duration::from_millis(32);
+            pipe.feed(&ctrl, block, at, 0)?;
+        }
+        pipe.route(&ctrl, vec![("S?".into(), " …… ".into())], 0)?;
+        let after = ctrl.scene.lock().unwrap().view();
+        assert_eq!(after["epoch"], scene["epoch"]);
+        assert_eq!(after["label"], scene["label"]);
+        while let Ok(event) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    event["kind"].as_str(),
+                    Some("input" | "transcript" | "barge" | "command")
+                ),
+                "noise case {kind}"
+            );
+        }
+    }
+    pipe.route(&ctrl, vec![("重叠".into(), String::new())], 0)?;
+    assert!(ctrl.scene.lock().unwrap().public());
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses existing local VAD and speech fixture, no device or network"]
+fn native_playback_noise_and_real_barge() -> Result<()> {
+    let path =
+        PathBuf::from(std::env::var_os("LOCAL_BOT_VOICES").unwrap()).join("barge/interrupt.wav");
+    let mut reader = hound::WavReader::open(path)?;
+    let speech = reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?;
+    let speech = sherpa_onnx::LinearResampler::create(48000, 16000)
+        .unwrap()
+        .resample(&speech, true);
+    let args = json!({"commands":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (ctrl, mut rx) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    ctrl.speaker_online.store(true, Ordering::Release);
+    let mut at = pipe.origin;
+    // 播报启动前已有一段短声触发 VAD，不能等启动后把旧候选当作新输入。
+    for block in speech[..3200].as_chunks::<512>().0 {
+        at += Duration::from_millis(32);
+        pipe.feed(&ctrl, block, at, 0)?;
+    }
+    assert!(pipe.vad.active(), "应先触发候选");
+    let turn = ctrl.player.lock().unwrap().begin();
+    for _ in 0..45 {
+        at += Duration::from_millis(32);
+        pipe.feed(&ctrl, &[0.; 512], at, 0)?;
+    }
+    // 首段合成等待时、实际播放中，低电平但带音节的背景声都不应抢占。
+    let peak = speech.iter().map(|v| v.abs()).fold(0f32, f32::max);
+    let faint: Vec<_> = speech.iter().map(|x| x * 0.019 / peak).collect();
+    for playing in [false, true] {
+        if playing {
+            assert!(ctrl.enqueue(turn, &vec![0.123; 48000 * 20]));
+        }
+        for block in faint
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .chain(std::iter::repeat_n(&[0.; 512], 45))
+        {
+            at += Duration::from_millis(32);
+            pipe.feed(&ctrl, block, at, 0)?;
+            assert_eq!(
+                ctrl.player.lock().unwrap().turn,
+                turn,
+                "轻微背景声不应取消播报，playing={playing}"
+            );
+        }
+    }
+    let mut seed = 5u32;
+    let mut noise = vec![0f32; 16000 * 8];
+    for (i, x) in noise.iter_mut().enumerate() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let n = seed as f32 / u32::MAX as f32 - 0.5;
+        *x = match i / 16000 {
+            0 => 0.,
+            1 => n * 0.12,
+            2 => 0.025 * (std::f32::consts::TAU * 140. * i as f32 / 16000.).sin(),
+            3 | 4 => {
+                if i % 2500 < 120 {
+                    n * 0.35
+                } else {
+                    0.
+                }
+            }
+            // 强制覆盖真正触发 VAD、但不应停播的短暂候选。
+            5 => {
+                speech.get(i - 80000).copied().unwrap_or_default() * if i < 83200 { 1. } else { 0. }
+            }
+            _ => 0.,
+        };
+    }
+    let mut candidate = false;
+    for block in noise.as_chunks::<512>().0 {
+        at += Duration::from_millis(32);
+        pipe.feed(&ctrl, block, at, 0)?;
+        candidate |= pipe.vad.active();
+        let mut player = ctrl.player.lock().unwrap();
+        assert_eq!(player.turn, turn);
+        for _ in 0..1536 {
+            assert_eq!(player.next(), Some(0.123));
+        }
+    }
+    assert!(candidate, "回放没有覆盖 VAD 候选");
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(
+            ev["kind"].as_str(),
+            Some("barge" | "input" | "transcript")
+        ));
+    }
+    let mut interrupted = false;
+    for (i, block) in speech.as_chunks::<512>().0.iter().enumerate() {
+        at += Duration::from_millis(32);
+        pipe.feed(&ctrl, block, at, 0)?;
+        let player = ctrl.player.lock().unwrap();
+        if player.turn != turn {
+            assert!(player.pcm.is_empty());
+            println!("持续语音打断: {} ms", (i + 1) * 32);
+            assert!((i + 1) * 32 <= 1500);
+            interrupted = true;
+            break;
+        }
+    }
+    assert!(interrupted);
+    Ok(())
+}
+
+#[test]
+#[ignore = "offline CAM++ and ASR, two synthetic speakers; no devices, keychain or network"]
+fn native_owner_gate() -> Result<()> {
+    let base = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").unwrap());
+    let clip = |speaker: usize, i: usize| -> Result<Vec<f32>> {
+        let mut file = hound::WavReader::open(base.join(format!("{speaker}-{i}.wav")))?;
+        assert_eq!(file.spec().sample_rate, 16000);
+        Ok(file
+            .samples::<i16>()
+            .map(|x| x.unwrap() as f32 / 32768.)
+            .collect())
+    };
+    let args = json!({"commands":true,"sense":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (ctrl, mut events) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    let d = pipe.diarizer.as_mut().unwrap();
+    for i in 0..4 {
+        d.decode(&pipe.asr, &clip(0, i)?, 5000 * (i as u64 + 1), |_| false)?;
+    }
+    let center = d.people.confirmed("S1").context("未形成稳定样本")?;
+    ctrl.identity
+        .lock()
+        .unwrap()
+        .saved(&json!({"mine":true,"confirmed":true}), center)?;
+    ctrl.speaker_online.store(true, Ordering::Release);
+    let mut at = pipe.origin;
+    let mut replay = |who, n| -> Result<Vec<Value>> {
+        let mut audio = vec![0.; 6400];
+        audio.extend(clip(who, n)?);
+        audio.extend([0.; 25600]);
+        for block in audio.as_chunks::<512>().0 {
+            at += Duration::from_millis(32);
+            pipe.feed(&ctrl, block, at, 0)?;
+        }
+        let mut results = vec![];
+        while let Ok(e) = events.try_recv() {
+            results.push(e);
+        }
+        Ok(results)
+    };
+    let turn = ctrl.player.lock().unwrap().begin();
+    assert!(ctrl.enqueue(turn, &[0.1; 4800]));
+    let actionable = |ev: &Value| {
+        matches!(
+            ev["kind"].as_str(),
+            Some("input" | "barge" | "command" | "transcript")
+        )
+    };
+    for i in 4..8 {
+        assert!(!replay(1, i)?.iter().any(actionable));
+        assert_eq!(ctrl.player.lock().unwrap().turn, turn, "访客不能打断");
+    }
+    let owner = replay(0, 6)?;
+    assert!(
+        owner.iter().any(|e| e["kind"] == "input"),
+        "本人应能正常插话"
+    );
+    assert!(ctrl.player.lock().unwrap().pcm.is_empty());
+    ctrl.player.lock().unwrap().cancel();
+    assert!(!replay(1, 6)?.iter().any(actionable), "空闲时也不接受访客");
+    assert!(replay(0, 7)?.iter().any(|e| e["kind"] == "input"));
+    ctrl.player.lock().unwrap().cancel();
+    ctrl.scene.lock().unwrap().control("meeting", 1)?;
+    assert!(
+        replay(1, 6)?.iter().any(|e| e["kind"] == "transcript"),
+        "会议应保留访客转写"
+    );
+    ctrl.scene.lock().unwrap().control("personal", 2)?;
+    assert!(
+        !replay(1, 7)?.iter().any(actionable),
+        "退出会议后立即恢复本人过滤"
+    );
+    ctrl.identity.lock().unwrap().unavailable();
+    assert!(
+        !replay(0, 6)?.iter().any(actionable),
+        "档案不可用时不能放行"
+    );
     Ok(())
 }

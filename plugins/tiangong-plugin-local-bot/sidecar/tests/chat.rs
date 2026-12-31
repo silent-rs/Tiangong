@@ -94,6 +94,16 @@ impl Client {
             }
             assert_eq!(v["kind"], "host_call");
             let result = match v["method"].as_str().unwrap() {
+                "manager.dispatch_work" if self.offer_manager => {
+                    let args = &v["payload"];
+                    assert_eq!(args["session_id"], "session:target");
+                    match args["task"].as_str() {
+                        Some("按原模型继续") => assert!(args.get("model").is_none()),
+                        Some("使用指定模型") => assert_eq!(args["model"], "model-b"),
+                        _ => panic!("意外的派工内容"),
+                    }
+                    json!({"accepted":true,"terminal":false,"work_id":"session:target","message_id":"test-dispatched"})
+                }
                 "manager.work" if self.offer_manager => {
                     assert_eq!(v["payload"]["action"], "workspaces");
                     json!({"items":[{"workspace":"test-project"}]})
@@ -521,7 +531,7 @@ async fn manager_grant_is_all_or_nothing_and_cannot_be_forged() {
                 let view = finish(&mut c, turn).await;
                 assert_eq!(view["manager_available"], offered);
                 assert_eq!(view["manager_attached"], offered);
-                assert_eq!(view["manager_tools"], if offered {json!(["control","work"])} else {json!([])});
+                assert_eq!(view["manager_tools"], if offered {json!(["dispatch_work","control","work"])} else {json!([])});
                 assert_eq!(view["text"], "收到");
                 let tools = c.calls.last().unwrap()["tools"].to_string();
                 assert!(!tools.contains("host__"));
@@ -563,7 +573,10 @@ async fn late_manager_injection_waits_for_next_private_turn() {
         let next = c.call("chat_send", send("接入后继续")).await;
         let view = finish(&mut c, next).await;
         assert_eq!(view["manager_attached"], true);
-        assert_eq!(view["manager_tools"], json!(["control", "work"]));
+        assert_eq!(
+            view["manager_tools"],
+            json!(["dispatch_work", "control", "work"])
+        );
         assert_eq!(view["text"], "收到");
         assert_eq!(c.calls.len(), 3);
         let messages = c.calls.last().unwrap()["messages"].to_string();
@@ -578,6 +591,17 @@ async fn late_manager_injection_waits_for_next_private_turn() {
 async fn private_voice_settings_survive_restart_without_starting_capture() {
     let dir = tempfile::tempdir().unwrap();
     let mut client = Client::start(dir.path()).await;
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            client.call("dial", json!({"owner":"test"})).await["missing"],
+            true
+        );
+        assert_eq!(client.call("call_snapshot", json!({})).await, json!({}));
+        let view = client.call("chat_open", json!({})).await;
+        assert_eq!(view["desktop_call"], true);
+        assert!(view["call"].is_null());
+    }
     let cfg = json!({"tts":"off","aec":true,"commands":true,"transcribe_only":true,"sense":true});
     let prefs = json!({"tts":"off","transcribe_only":true});
     assert_eq!(client.call("voice_save", prefs).await["config"], cfg);
@@ -744,24 +768,28 @@ async fn task_offer_routes_only_private_manager_requests() {
     let view = timeout(Duration::from_secs(15), finish(&mut c, turn))
         .await
         .unwrap();
-    assert_eq!(view["manager_tools"], json!(["control", "work"]));
+    assert_eq!(
+        view["manager_tools"],
+        json!(["dispatch_work", "control", "work"])
+    );
     assert_eq!(view["private_context"], true);
     assert_eq!(view["attachment_speech"], false);
     assert!(c.calls.last().unwrap().to_string().contains("test-project"));
-    assert!(!c.calls[0]["tools"].to_string().contains("dispatch_work"));
+    assert!(c.calls[0]["tools"].to_string().contains("dispatch_work"));
     assert!(!c.calls[0]["tools"].to_string().contains("pause"));
     c.close().await;
 }
 
 #[tokio::test]
-async fn report_tool_is_independent_of_manager_and_private_history() {
+async fn report_tool_persists_private_display_messages_without_model_context() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::start(dir.path()).await;
-    let context = json!({"session_id":"ordinary","invocation_id":"host-1"});
+    let context = json!({"session_id":"ordinary","invocation_id":"host-1","workspace":"/private/team-a/tiangong/"});
     let report = json!({"status":"done","summary":"项目测试通过"});
     assert_eq!(c.response("report", report.clone()).await["success"], false);
     for invalid in [
         json!({"status":"done","summary":"内容","session_id":"fake"}),
+        json!({"status":"done","summary":"内容","workspace":"fake"}),
         json!({"status":"other","summary":"内容"}),
         json!({"status":"done","summary":"长".repeat(121)}),
         json!({"status":"done","summary":"   "}),
@@ -778,17 +806,103 @@ async fn report_tool_is_independent_of_manager_and_private_history() {
             .await;
         assert_eq!(reply["payload"]["ok"], true, "{reply}");
         assert!(!reply.to_string().contains("项目测试通过"));
+        assert!(!reply.to_string().contains("tiangong"));
     }
     let status = c.call("chat_attention", json!({})).await;
     assert_eq!(status["unread"], 1);
+    assert!(status["report_id"].is_string());
     assert!(!status.to_string().contains("项目测试通过"));
+    assert!(!status.to_string().contains("tiangong"));
+    assert!(
+        !std::fs::read_to_string(dir.path().join("attention.json"))
+            .unwrap()
+            .contains("team-a")
+    );
     assert!(c.calls.is_empty());
-    assert!(!dir.path().join("sessions/primary.json").exists());
+    let session =
+        tiangong_core::session::Session::load_from_storage(dir.path(), "primary").unwrap();
+    assert_eq!(session.messages.len(), 1);
+    assert_eq!(
+        session.messages[0].role,
+        tiangong_types::MessageRole::Notice
+    );
+    assert_eq!(
+        session.messages[0].meta.render.as_ref().unwrap().view,
+        "task-report"
+    );
     c.close().await;
     let mut c = project_client(dir.path()).await;
     let epoch = c.call("scene", json!({"action":"view"})).await["epoch"].clone();
     let reports = c.call("chat_reports", json!({"epoch":epoch})).await;
     assert_eq!(reports["reports"], json!(["任务完成：项目测试通过"]));
+    assert_eq!(reports["items"][0]["id"], status["report_id"]);
+    assert_eq!(reports["items"][0]["workspace"]["name"], "tiangong");
+    assert_eq!(reports["items"][0]["status"], "done");
+    assert!(!reports.to_string().contains("team-a"));
+    assert_eq!(reports["items"][0]["text"], reports["reports"][0]);
+    assert!(!reports["items"][0]["at"].as_str().unwrap().is_empty());
+    let summary = "图片统计完成：当前目录本层 0 个，含子目录共 55 个图片文件。";
+    let ack = c
+        .response_with_context(
+            "report",
+            json!({"status":"done","summary":summary}),
+            json!({"session_id":"images","invocation_id":"host-2","workspace":"/private/team-b/leeuwen-images"}),
+        )
+        .await;
+    assert_eq!(ack["success"], true);
+    assert!(!ack.to_string().contains(summary));
+    let both = c.call("chat_reports", json!({"epoch":epoch})).await;
+    assert_eq!(both["items"][0]["workspace"]["name"], "leeuwen-images");
+    assert_eq!(both["items"][1]["workspace"]["name"], "tiangong");
+    assert!(!both.to_string().contains("team-b"));
+    // 不再由固定中文关键词吞掉追问，用户轮次正常送往中枢模型，原始回报不自动拼入。
+    let follow = c
+        .call(
+            "chat_send",
+            json!({"epoch":epoch,"text":"现在怎么样了？","model":"key:a","effort":"low"}),
+        )
+        .await;
+    assert!(follow["local"].is_null());
+    assert_eq!(finish(&mut c, follow).await["text"], "收到");
+    assert_eq!(c.calls.len(), 1);
+    assert!(c.calls[0]["tools"].to_string().contains("inbox__recent"));
+    assert!(!c.calls[0].to_string().contains(summary));
+    c.close().await;
+    let mut c = project_client(dir.path()).await;
+    let reopened = c.call("chat_open", json!({})).await;
+    let history = reopened["history"].as_array().unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(
+        history[0]["id"],
+        format!("report-{}", status["report_id"].as_str().unwrap())
+    );
+    assert_eq!(history[1]["role"], "task-report");
+    assert_eq!(history[1]["report"]["workspace"]["name"], "leeuwen-images");
+    assert_eq!(history[2]["role"], "user");
+    assert_eq!(history[2]["text"], "现在怎么样了？");
+    assert_eq!(history[3]["role"], "bot");
+    assert_eq!(history[3]["text"], "收到");
+    assert!(reopened["reports_saved"] == true);
+    let turn = c
+        .call(
+            "chat_send",
+            json!({"text":"新的私人问题","model":"key:a","effort":"low"}),
+        )
+        .await;
+    assert_eq!(finish(&mut c, turn).await["text"], "收到");
+    let req = c.calls.last().unwrap().to_string();
+    assert!(
+        !req.contains("55 个图片文件")
+            && !req.contains("项目测试通过")
+            && req.contains("现在怎么样了")
+    );
+    assert_eq!(
+        c.call("chat_open", json!({})).await["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
     let meeting = c
         .call(
             "chat_send",
@@ -825,5 +939,239 @@ async fn legacy_handshake_is_not_authorization() {
             .to_string()
             .contains("core_manager__control")
     );
+    c.close().await;
+}
+
+#[tokio::test]
+async fn dispatch_over_stdio_keeps_model_optional_and_separate_from_bot() {
+    for args in [
+        json!({"task":"按原模型继续","session_id":"session:target"}),
+        json!({"task":"使用指定模型","session_id":"session:target","model":"model-b"}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = project_client(dir.path()).await;
+        c.offer_manager = true;
+        c.stream = Some(vec![
+            json!("MessageStart"),
+            json!({"ToolCallMetadata":{"key":1,"id":"dispatch","name":"core_manager__dispatch_work"}}),
+            json!({"ToolArgumentsSnapshot":{"key":1,"arguments":args.to_string()}}),
+            json!({"ToolCallFinished":{"key":1}}),
+            json!({"MessageEnd":{"stop_reason":"tool_use"}}),
+        ]);
+        let turn = c
+            .call(
+                "chat_send",
+                json!({"text":"请安排任务","model":"key:a","effort":"low"}),
+            )
+            .await;
+        let view = timeout(Duration::from_secs(15), finish(&mut c, turn))
+            .await
+            .unwrap();
+        assert_eq!(view["tool_failed"], false);
+        assert!(
+            c.calls.last().unwrap()["messages"]
+                .to_string()
+                .contains("test-dispatched")
+        );
+        assert!(c.calls.iter().all(|req| req["model"] == "key:a"));
+        c.close().await;
+    }
+}
+
+#[tokio::test]
+async fn busy_reports_survive_turn_and_restart_beyond_panel_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = project_client(dir.path()).await;
+    c.pending = true;
+    c.stream = Some(vec![json!("MessageStart"), json!({"TextDelta":"生成中"})]);
+    let turn = c
+        .call(
+            "chat_send",
+            json!({"text":"等待回答","model":"key:a","effort":"low"}),
+        )
+        .await;
+    assert_eq!(c.call("chat_poll", turn.clone()).await["busy"], true);
+    for i in 0..23 {
+        let result=c.response_with_context("report",json!({"status":"done","summary":format!("批次任务 {i}")}),json!({"session_id":"background","invocation_id":format!("job-{i}"),"workspace":"/test/demo"})).await;
+        assert_eq!(result["success"], true);
+    }
+    let pending: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("attention.json")).unwrap()).unwrap();
+    assert_eq!(pending["reports"].as_array().unwrap().len(), 20);
+    assert_eq!(pending["pending_reports"].as_array().unwrap().len(), 23);
+    c.stream = Some(vec![
+        json!({"TextDelta":"完成"}),
+        json!({"MessageEnd":{"stop_reason":"end_turn"}}),
+    ]);
+    c.pending = false;
+    let view = timeout(Duration::from_secs(10), finish(&mut c, turn))
+        .await
+        .unwrap();
+    assert_eq!(view["text"], "生成中完成");
+    c.close().await;
+    // 模拟追加已持久化但清理暂存前退出，恢复不能重复写卡片。
+    std::fs::write(
+        dir.path().join("attention.json"),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let mut c = project_client(dir.path()).await;
+    let restored = c.call("chat_open", json!({})).await;
+    let rows = restored["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 25);
+    assert_eq!(rows[1]["text"], "生成中完成");
+    assert_eq!(rows[2]["text"], "任务完成：批次任务 0");
+    assert_eq!(rows[24]["text"], "任务完成：批次任务 22");
+    assert_eq!(restored["reports_saved"], true);
+    assert!(c.calls.is_empty());
+    c.close().await;
+}
+
+#[tokio::test]
+async fn migrate_legacy_and_pending_reports_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("attention.json");
+    std::fs::write(&file,serde_json::to_vec(&json!({"revision":7,"reports":[{"id":"recent","text":"任务完成：新版记录","at":"2026-01-01 10:00:00"},"任务受阻：旧版记录"]})).unwrap()).unwrap();
+    for _ in 0..2 {
+        let mut c = project_client(dir.path()).await;
+        let view = c.call("chat_open", json!({})).await;
+        let rows = view["history"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["text"], "任务受阻：旧版记录");
+        assert_eq!(rows[1]["id"], "report-recent");
+        assert_eq!(view["attention"]["revision"], 7);
+        c.close().await;
+    }
+}
+
+async fn deliver_report(c: &mut Client, id: &str, text: &str) {
+    let ack=c.response_with_context("report",json!({"status":"done","summary":text}),json!({"session_id":"target","invocation_id":id,"workspace":"/private/secret-path/demo"})).await;
+    assert_eq!(ack["payload"]["ok"], true);
+    assert!(!ack.to_string().contains(text));
+}
+#[tokio::test]
+async fn briefing_batches_new_reports_with_selected_model_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = project_client(dir.path()).await;
+    assert_eq!(c.call("chat_settings", json!({})).await["briefing"], false);
+    deliver_report(&mut c, "old", "之前的旧回报").await;
+    c.catalog = json!([{"id":"key:a","name":"默认","is_default":true},{"id":"key:b","name":"中枢","provider":"P","model_id":"M","is_default":false}]);
+    c.call(
+        "chat_save_settings",
+        json!({"model":"key:b","effort":"low"}),
+    )
+    .await;
+    c.call("chat_briefing", json!({"enabled":true,"model":"key:b"}))
+        .await;
+    let opened = c.call("chat_open", json!({})).await;
+    let epoch = opened["scene"]["epoch"].clone();
+    c.offer_manager = true;
+    c.stream = Some(vec![
+        json!("MessageStart"),
+        json!({"ReasoningDelta":"不可见"}),
+        json!({"TextDelta":"demo 已清点 55 张图片，测试也已通过。"}),
+        json!({"MessageEnd":{"stop_reason":"end_turn"}}),
+    ]);
+    for (id, text) in [
+        ("1", "图片共 55 张"),
+        ("1", "图片共 55 张"),
+        ("2", "测试通过"),
+    ] {
+        deliver_report(&mut c, id, text).await;
+    }
+    let reports = timeout(Duration::from_secs(10), async {
+        loop {
+            sleep(Duration::from_millis(50)).await;
+            let page = c.call("chat_reports", json!({"epoch":epoch})).await;
+            if page["briefings"][0].is_object() {
+                break page;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(c.calls.len(), 1);
+    let req = &c.calls[0];
+    assert_eq!(req["model"], "key:b");
+    assert_eq!(req["tools"], json!([]));
+    let input = req["messages"].to_string();
+    assert!(input.contains("55 张") && input.contains("测试通过") && input.contains("demo"));
+    assert!(
+        !input.contains("secret-path") && !input.contains("旧回报") && !input.contains("target")
+    );
+    let reply = &reports["briefings"][0];
+    assert_eq!(
+        reply["reports"],
+        json!([reports["items"][1]["id"], reports["items"][0]["id"]])
+    );
+    assert_eq!(reply["text"], "demo 已清点 55 张图片，测试也已通过。");
+    let state = c.call("chat_attention", json!({})).await;
+    assert_eq!(state["unread"], 3);
+    assert!(!state.to_string().contains("55 张"));
+    assert_eq!(state["briefing_id"], reply["id"]);
+    c.close().await;
+    let mut c = project_client(dir.path()).await;
+    let view = c.call("chat_open", json!({})).await;
+    assert_eq!(view["history"][3]["role"], "briefing");
+    assert_eq!(view["history"][3]["reports"], reply["reports"]);
+    assert_eq!(view["history"][3]["id"], reply["id"]);
+    assert_eq!(view["history"].as_array().unwrap().len(), 4);
+    assert_eq!(view["turn"], 0);
+    assert!(c.calls.is_empty());
+    c.close().await;
+}
+#[tokio::test]
+async fn model_can_read_result_for_natural_followup_without_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = project_client(dir.path()).await;
+    deliver_report(&mut c, "img", "子目录共 55 张图片").await;
+    c.stream = Some(vec![
+        json!("MessageStart"),
+        json!({"ToolCallMetadata":{"key":1,"id":"read","name":"inbox__recent"}}),
+        json!({"ToolArgumentsSnapshot":{"key":1,"arguments":"{}"}}),
+        json!({"ToolCallFinished":{"key":1}}),
+        json!({"MessageEnd":{"stop_reason":"tool_use"}}),
+    ]);
+    let turn = c
+        .call(
+            "chat_send",
+            json!({"text":"你刚才提到的那个数字包括子文件夹吗？","model":"key:a","effort":"low"}),
+        )
+        .await;
+    let result = timeout(Duration::from_secs(10), finish(&mut c, turn))
+        .await
+        .unwrap();
+    assert_eq!(result["tool_failed"], false);
+    assert_eq!(c.calls.len(), 2);
+    assert!(!c.calls[0].to_string().contains("55 张"));
+    let second = c.calls[1]["messages"].to_string();
+    assert!(
+        second.contains("55 张图片") && second.contains("demo") && !second.contains("secret-path")
+    );
+    c.close().await;
+}
+#[tokio::test]
+async fn briefing_does_not_start_for_meeting_or_changed_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = project_client(dir.path()).await;
+    c.call("chat_briefing", json!({"enabled":true,"model":"key:a"}))
+        .await;
+    c.catalog = json!([{"id":"key:a","name":"已改绑","is_default":true,"provider":"other","model_id":"different"}]);
+    deliver_report(&mut c, "one", "不能发到新模型").await;
+    for _ in 0..35 {
+        sleep(Duration::from_millis(100)).await;
+        c.call("chat_attention", json!({})).await;
+    }
+    assert!(c.calls.is_empty());
+    let epoch = c.call("scene", json!({"action":"view"})).await["epoch"].clone();
+    c.call("scene", json!({"action":"meeting","epoch":epoch}))
+        .await;
+    c.catalog = json!([{"id":"key:a","name":"测试","is_default":true}]);
+    deliver_report(&mut c, "two", "会议期间的私人消息").await;
+    for _ in 0..25 {
+        sleep(Duration::from_millis(100)).await;
+        c.call("chat_attention", json!({})).await;
+    }
+    assert!(c.calls.is_empty());
     c.close().await;
 }

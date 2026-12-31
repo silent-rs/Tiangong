@@ -12,9 +12,63 @@ use tiangong_core::{
     session::{Session, atomic_replace_file},
 };
 use tiangong_plugin_local_bot_core::BOT_SESSION_ID;
+use tiangong_types::{Message, MessageRender, MessageRole};
 
 const IDLE: Duration = Duration::from_secs(30 * 60);
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Workspace {
+    name: String,
+    key: String,
+}
+impl Workspace {
+    // 工作目录属于上报会话。仅保存末级目录和用于区分同名项目的短标识。
+    fn from_context(path: &str) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let path = path.trim().trim_end_matches(['/', '\\']);
+        let name = path.rsplit(['/', '\\']).next()?.trim();
+        if matches!(name, "" | "." | ".." | "~")
+            || name.ends_with(':')
+            || name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let hash = Sha256::digest(path.as_bytes());
+        Some(Self {
+            name: name.to_owned(),
+            key: format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                hash[0], hash[1], hash[2], hash[3]
+            ),
+        })
+    }
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Report {
+    pub id: String,
+    pub text: String,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<Workspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+impl Report {
+    pub(super) fn facts(&self) -> Value {
+        json!({"workspace":self.workspace.as_ref().map(|w|&w.name),"status":self.status,"result":self.text,"at":self.at})
+    }
+    fn message(&self) -> Message {
+        let mut m =
+            Message::new(MessageRole::Notice, &self.text).with_render(Some(MessageRender {
+                plugin: "local-bot".into(),
+                view: "task-report".into(),
+                data: json!({"workspace":self.workspace,"status":self.status}),
+            }));
+        m.id = format!("report-{}", self.id);
+        m.created_at = self.at.clone();
+        m
+    }
+}
 #[derive(Default)]
 pub(super) struct Attention {
     pub idle_since: Option<Instant>,
@@ -22,10 +76,14 @@ pub(super) struct Attention {
     pub compressing: bool,
     pub compression: Option<tiangong_types::stream::ContextCompressAction>,
     pub auto: bool,
+    pub(super) briefing: Option<super::briefing::Binding>,
+    pub(super) summaries: std::collections::VecDeque<Value>,
     pub revision: u64,
     pub unread: u64,
     pub notice: String,
-    pub reports: std::collections::VecDeque<String>,
+    pub reports: std::collections::VecDeque<Report>,
+    // 仅用于活动轮次持有 primary 快照时的可靠交接，不受面板 20 条上限影响。
+    pending_reports: Vec<Report>,
 }
 
 impl Attention {
@@ -34,27 +92,81 @@ impl Attention {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self {
+        let mut state = Self {
             revision: data["revision"].as_u64().unwrap_or_default(),
             unread: data["unread"].as_u64().unwrap_or_default(),
+            briefing: serde_json::from_value(data["briefing"].clone()).ok(),
             auto: data["auto"].as_bool().unwrap_or_default(),
             notice: data["notice"].as_str().unwrap_or_default().to_owned(),
             reports: data["reports"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(Value::as_str)
                 .take(20)
-                .map(str::to_owned)
+                .enumerate()
+                .filter_map(|(i, value)| match value.as_str() {
+                    // 旧版本只有摘要，保留原顺序，不虚构时间或启动时补播。
+                    Some(text) => Some(Report {
+                        id: format!("legacy-{i}"),
+                        text: text.into(),
+                        at: String::new(),
+                        workspace: None,
+                        status: None,
+                    }),
+                    None => serde_json::from_value(value.clone()).ok(),
+                })
                 .collect(),
             ..Default::default()
+        };
+        state.pending_reports = match data.get("pending_reports") {
+            Some(items) => serde_json::from_value(items.clone()).unwrap_or_default(),
+            None => state.reports.iter().rev().cloned().collect(),
+        };
+        state
+    }
+    // 独占 Chat 时调用。若进程在追加后、清队列前退出，按同一消息 ID 恢复。
+    fn flush(&mut self, root: &Path) -> Result<()> {
+        if self.pending_reports.is_empty()
+            || tiangong_core::shared_runtime::is_running(BOT_SESSION_ID)
+        {
+            return Ok(());
         }
+        let existing = if root.join("sessions/primary.json").try_exists()? {
+            Session::load_from_storage(root, BOT_SESSION_ID)
+                .map_err(anyhow::Error::msg)?
+                .messages
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<std::collections::HashSet<_>>()
+        } else {
+            Default::default()
+        };
+        let rows = self
+            .pending_reports
+            .iter()
+            .map(Report::message)
+            .filter(|m| !existing.contains(&m.id))
+            .collect();
+        Session::append_display_messages(root, BOT_SESSION_ID, rows).map_err(anyhow::Error::msg)?;
+        self.pending_reports.clear();
+        // 清理失败时磁盘上的旧队列仍可按 ID 重试。
+        self.save(root)
+    }
+    pub(super) fn reports_saved(&self) -> bool {
+        self.pending_reports.is_empty()
     }
     pub fn view(&self) -> Value {
-        json!({"revision":self.revision,"unread":self.unread,"notice":self.notice,"auto":self.auto,
+        json!({"briefing_id":self.summaries.front().map(|m| &m["id"]),"report_id":self.reports.front().map(|r| &r.id),"revision":self.revision,"unread":self.unread,"notice":self.notice,"auto":self.auto,
                "maintenance":self.maintenance,"compressing":self.compressing,"compression":self.compression.as_ref().map(|a|a.display_text())})
     }
-    pub fn report(&mut self, root: &Path, text: &str, notice: &str) -> Result<()> {
+    pub fn report(
+        &mut self,
+        root: &Path,
+        text: &str,
+        notice: &str,
+        status: &str,
+        workspace: &str,
+    ) -> Result<()> {
         let old = (
             self.revision,
             self.unread,
@@ -62,7 +174,14 @@ impl Attention {
         );
         self.revision = self.revision.saturating_add(1);
         self.unread = self.unread.saturating_add(1);
-        self.reports.push_front(text.to_owned());
+        self.reports.push_front(Report {
+            id: scru128::new_string(),
+            text: text.into(),
+            at: tiangong_types::now_text(),
+            workspace: Workspace::from_context(workspace),
+            status: Some(status.to_owned()),
+        });
+        self.pending_reports.push(self.reports[0].clone());
         let removed = if self.reports.len() > 20 {
             self.reports.pop_back()
         } else {
@@ -70,6 +189,7 @@ impl Attention {
         };
         if let Err(error) = self.save(root) {
             (self.revision, self.unread, self.notice) = old;
+            self.pending_reports.pop();
             self.reports.pop_front();
             if let Some(last) = removed {
                 self.reports.push_back(last);
@@ -78,10 +198,33 @@ impl Attention {
         }
         Ok(())
     }
+    pub(super) fn bind_briefing(
+        &mut self,
+        root: &Path,
+        binding: Option<super::briefing::Binding>,
+    ) -> Result<()> {
+        let old = std::mem::replace(&mut self.briefing, binding);
+        if let Err(e) = self.save(root) {
+            self.briefing = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub(super) fn publish_briefing(&mut self, root: &Path, row: Value) {
+        self.summaries.push_front(row);
+        self.summaries.truncate(20);
+        // 同一回报只计一次未读，汇报正文从会话恢复，侧栏不含内容。
+        self.revision = self.revision.saturating_add(1);
+        if self.save(root).is_err() {
+            self.notice = "汇报已保存，未读状态仅本次有效".into();
+        }
+    }
     fn save(&self, root: &Path) -> Result<()> {
-        // 摘要只在私人任务面板按需读取，不进入侧栏快照、模型历史或工具回执。
+        // 摘要只在私人消息流和任务面板读取，不进入侧栏快照、模型历史或工具回执。
         let mut saved = self.view();
+        saved["briefing"] = json!(self.briefing);
         saved["reports"] = json!(self.reports);
+        saved["pending_reports"] = json!(self.pending_reports);
         atomic_replace_file(&root.join("attention.json"), &serde_json::to_vec(&saved)?)
             .context("无法保存提醒状态")
     }
@@ -126,6 +269,16 @@ impl Attention {
 }
 
 impl Chat {
+    pub(super) fn flush_reports(&mut self) {
+        if let Some(root) = &self.root
+            && self.lease.is_some()
+            && !self.pending
+            && !self.attention.maintenance
+            && self.attention.flush(root).is_err()
+        {
+            self.attention.notice = "回报已暂存，消息历史写入失败，稍后重试".into();
+        }
+    }
     /// 常驻 sidecar 每秒检查，UI 卸载后仍跟踪已受理的回答。
     pub(crate) async fn tick(&mut self, voice_active: bool) {
         if self.pending
@@ -135,6 +288,8 @@ impl Chat {
         {
             self.drain();
         }
+        self.flush_reports();
+        self.briefing_tick();
         if voice_active
             || self.scene.lock().unwrap().public()
             || self.public.is_some()
@@ -239,6 +394,7 @@ mod tests {
             context_window: Some(200_000),
             ..Default::default()
         };
+        let _primary = crate::PRIMARY_TEST.lock().await;
         let bot = BotRuntime::new(root.clone(), Default::default(), endpoint, tx, None);
         let mut chat = Chat::default();
         chat.root = Some(root.clone());
@@ -277,6 +433,48 @@ mod tests {
         assert_eq!(chat.attention.unread, 2);
     }
 
+    #[test]
+    fn workspace_labels_are_portable_and_disambiguate_equal_names() {
+        let a = Workspace::from_context("/one/示例工程/").unwrap();
+        let b = Workspace::from_context(r"C:\two\示例工程\").unwrap();
+        assert_eq!(a.name, "示例工程");
+        assert_eq!(a.name, b.name);
+        assert_ne!(a.key, b.key);
+        assert_eq!(a.key, Workspace::from_context("/one/示例工程").unwrap().key);
+        for path in ["", "/", "C:\\", ".", "..", "/one/bad\nname"] {
+            assert!(Workspace::from_context(path).is_none());
+        }
+    }
+    #[test]
+    fn legacy_private_reports_keep_identity_and_do_not_leak_into_badges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("attention.json"),
+            serde_json::to_vec(&json!({"revision":7,"reports":["任务完成：图片统计 55 张"]}))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut state = Attention::load(root);
+        let old = state.view()["report_id"].clone();
+        assert!(!state.view().to_string().contains("图片统计"));
+        assert!(state.reports[0].at.is_empty());
+        state
+            .report(
+                root,
+                "任务受阻：等待授权",
+                "任务受阻",
+                "blocked",
+                "/Projects/demo",
+            )
+            .unwrap();
+        let restored = Attention::load(root);
+        assert!(restored.reports[1].workspace.is_none());
+        assert_eq!(restored.reports[0].workspace.as_ref().unwrap().name, "demo");
+        assert_eq!(restored.reports[1].id, old);
+        assert_eq!(restored.reports[1].text, "任务完成：图片统计 55 张");
+        assert_ne!(restored.view()["report_id"], old);
+    }
     #[test]
     fn stale_read_cannot_ack_new_reply_and_state_survives_restart() {
         let dir = tempfile::tempdir().unwrap();

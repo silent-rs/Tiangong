@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { BotInput } from './localBotBundle';
+const { mountHistory } = BotInput;
 
 const resource = (name: string) => readFileSync(resolve(__dirname, '../../../plugins/tiangong-plugin-local-bot/app', name), 'utf8');
 let cleanup: (() => void) | undefined;
@@ -12,7 +14,7 @@ afterEach(() => {
 });
 
 // 执行插件真实控制器，仅替代繁星挂载接口和设备事件，不启动麦克风。
-async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = [], identity=false) {
+async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = [], identity=false, desktop?: { resume?: boolean; briefings?: object[]; reports?: {id:string;text:string;at:string;status?:string;workspace?:{name:string;key:string}}[] }) {
   vi.useFakeTimers();
   document.body.innerHTML = '<div data-local-bot-active></div><star-mount-proxy><div></div></star-mount-proxy>';
   const root = document.querySelector('star-mount-proxy div')!.attachShadow({ mode: 'open' });
@@ -21,10 +23,17 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
   const events: object[] = ready ? [{ kind: 'ready' }] : [];
   const responses: object[] = [], acknowledgements: object[] = [];
   const call = vi.fn(async (method: string, _args: string) => {
+    if (desktop?.reports && method==='sidecar.chat_reports') return JSON.stringify({epoch:JSON.parse(_args).epoch,briefings:desktop.briefings,items:desktop.reports,reports:desktop.reports.map(r=>r.text)});
+    if (desktop?.reports && method==='sidecar.chat_attention') return JSON.stringify({revision:desktop.reports.length+(desktop.briefings?.length||0),briefing_id:(desktop.briefings?.[0] as {id?:string})?.id,unread:1,report_id:desktop.reports[0]?.id,notice:'任务完成'});
+    if (method === 'sidecar.dial') return JSON.stringify({owner:'native', native_panel:true, identity});
     if (method === 'sidecar.start') return JSON.stringify({identity});
     if (method === 'sidecar.identity') { const args=JSON.parse(_args);return JSON.stringify({remembered:true,name:args.name||'我'}); }
     if (method === 'sidecar.reply') return JSON.stringify(acknowledgements.shift() ?? {});
-    if (method === 'sidecar.chat_open') return JSON.stringify({ models: [], history, default_model: model ? 'key:test' : null });
+    if (method === 'sidecar.chat_open') return JSON.stringify({
+      ...(desktop?.reports && {attention:{revision:desktop.reports.length, unread:0,report_id:desktop.reports[0]?.id}}),
+      ...(desktop && {desktop_call:true, scene:{epoch:3,label:'普通对话'}}),
+      ...(desktop?.resume && {turn:8,call:{native_panel:true,owner:'native',call_id:'abc',elapsed_ms:12000,listen_only:false}}),
+      models: [], history, default_model: model ? 'key:test' : null });
     if (method === 'sidecar.chat_send') return JSON.stringify({ turn: 7 });
     if (method === 'sidecar.chat_poll') return JSON.stringify(responses.shift() ?? { busy: true, text: '' });
     if (method === 'sidecar.begin_reply') return JSON.stringify({ turn: 42 });
@@ -37,7 +46,7 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
   let send!: (text: string) => Promise<boolean>;
   let stop!: () => Promise<void>;
   const pickFiles = vi.fn();
-  const adapter = { mount: (_node: HTMLElement, options: { voice(): void; send: typeof send; stop: typeof stop }) => {
+  const adapter = { mountHistory, mount: (_node: HTMLElement, options: { voice(): void; send: typeof send; stop: typeof stop }) => {
     ({ voice, send, stop } = options);
     return { update() {}, close() {}, pickFiles };
   } };
@@ -50,11 +59,11 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
     get('#details .choice:last-of-type').click();
   }
   expect(call.mock.calls.some(([op]) => op === 'sidecar.start')).toBe(false);
-  voice();
-  expect(call.mock.calls.filter(([op]) => op === 'sidecar.start')).toHaveLength(1);
+  if (!desktop?.resume) voice();
+  expect(call.mock.calls.filter(([op]) => op === (desktop?'sidecar.dial':'sidecar.start'))).toHaveLength(desktop?.resume?0:1);
   expect(get('#details').hidden).toBe(true);
   await vi.advanceTimersByTimeAsync(0);
-  const push = async (event: object) => { events.push(event); await vi.advanceTimersByTimeAsync(35); };
+  const push = async (event: object) => { events.push(event); await vi.advanceTimersByTimeAsync(desktop?90:35); };
   const replies = () => call.mock.calls.filter(([op]) => op === 'sidecar.reply').map(([,raw]) => JSON.parse(raw));
   const poll = async (text: string, busy = true) => {
     responses.push({ busy, text });
@@ -118,6 +127,16 @@ it('多人讨论：实时结果不误标发言人，定稿分人、改名、重�
   expect(call.mock.calls.some(([op]) => op === 'sidecar.chat_send')).toBe(false);
 });
 
+it('短暂参考失步与持续半双工分开显示，恢复后显示回声消除', async () => {
+  const { get, push } = await mountCall(false, true);
+  get('#signal').click();
+  await push({ audio: { aec:false, resyncing:true } });
+  expect(get('#counts').textContent).toContain('正在同步回声参考');
+  await push({ audio: { aec:true, resyncing:false } });
+  expect(get('#counts').textContent).toContain('回声消除');
+  await push({ audio: { aec:false, resyncing:false } });
+  expect(get('#counts').textContent).toContain('半双工');
+});
 it('掉线时保留通话，切换设备后丢弃旧帧、保留静音并恢复实时转写', async () => {
   const { get, push, call, voice } = await mountCall(false);
   await push({ partial: '旧草稿', audio: { mic_online: true, mic_revision: 0 } });
@@ -151,7 +170,7 @@ it('掉线时保留通话，切换设备后丢弃旧帧、保留静音并恢复�
 // 使用插件内置输入区，在没有共享输入注入的主线 Shadow DOM 下加载。
 it.each([false, true])('开麦后文字输入、焦点与发送不依赖播报（仅转写：%s）', async (listenOnly) => {
   const act = async (run: () => void | Promise<void>) => { await run(); await vi.advanceTimersByTimeAsync(0); };
-  const adapter = await import('../../../plugins/tiangong-plugin-local-bot/input');
+  const adapter = BotInput;
   vi.useFakeTimers();
   document.body.innerHTML = '<div data-local-bot-active></div><star-mount-proxy><div></div></star-mount-proxy>';
   const host = document.querySelector<HTMLElement>('star-mount-proxy div')!;
@@ -341,10 +360,10 @@ it('历史时间只显示到秒，新消息不带小数秒；文字回答未结�
     { role: 'user', text: '历史提问', at: '2026-12-22 13:19:44.654513' },
     { role: 'bot', text: '历史回答', at: '2026-12-22 13:19:50' },
   ]);
-  expect(get('#history time').textContent).toBe('2026-12-22 13:19:44');
-  expect(get('#history .entry:last-child time').textContent).toBe('2026-12-22 13:19:50');
+  expect(get('#history .entry').title).toBe('2026-12-22 13:19:44.654513');
+  expect(get('#history .entry:last-child').title).toBe('2026-12-22 13:19:50');
   await send('新提问');
-  expect(get('#history .entry:last-child time').textContent).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+  expect(get('#history .entry:last-child').title).toMatch(/^\d{2}:\d{2}:\d{2}$/);
   await poll('你');
   expect(replies()).toEqual([]);
   await poll('你好！这是');
@@ -430,7 +449,7 @@ it('扬声器不可用时仍可转写和发送，重试恢复后仅播报新回�
 });
 
 it('插件输入区隔离私人草稿、尊重输入法和换行，不展示配置控件', async () => {
-  const { mount } = await import('../../../plugins/tiangong-plugin-local-bot/input');
+  const { mount } = BotInput;
   const node = document.createElement('div');
   const marker = { draft: '私人草稿', model: 'a' };
   const send = vi.fn(async () => true);
@@ -453,8 +472,31 @@ it('插件输入区隔离私人草稿、尊重输入法和换行，不展示配�
   input.close();
 });
 
+it('旁听时隐藏私人模型、思考强度和用量，返回后恢复', async () => {
+  const { mount } = BotInput;
+  const node = document.createElement('div');
+  const input = mount(node, {
+    marker: { model:'a', effort:'high' }, saveSettings: async () => {},
+    send: async () => true, notify() {}, refresh() {}, voice() {}, stop() {},
+  });
+  const view = { connected:true, busy:false, talking:true, isolated:false,
+    models:[{key:'a', label:'私人模型'}], usage:{tps:32.5, total:1234} };
+  const controls = () => node.querySelectorAll('[role=combobox]');
+  const usage = node.querySelector<HTMLElement>('.bot-usage')!;
+  input.update(view);
+  expect(controls()[0].textContent).toBe('私人模型');
+  input.update({ ...view, isolated:true });
+  expect(controls()).toHaveLength(0);
+  expect(usage.childElementCount).toBe(0);
+  expect(node.textContent).not.toContain('私人模型');
+  expect(usage.textContent).not.toContain('32.5');
+  input.update(view);
+  expect([...controls()].map(el=>el.textContent)).toEqual(['私人模型','高强度']);
+  expect(usage.textContent).toContain('32.5 tok/s');
+  input.close();
+});
 it('项目目录只提取根目录与 docs 进度文档，排除配置、隐藏目录及源码，不自动发送', async () => {
-  const { mount } = await import('../../../plugins/tiangong-plugin-local-bot/input');
+  const { mount } = BotInput;
   const node = document.createElement('div');
   const marker = { draft: '继续项目' };
   const send = vi.fn(async () => true), notify = vi.fn(), refresh = vi.fn();
@@ -767,6 +809,7 @@ it('双人讨论默认只传点名当句，能切换为只旁听', async () => {
   await push({scene,kind:'input',epoch:3,turn:21,isolated:true,text});
   const jobs=call.mock.calls.filter(([op])=>op==='sidecar.chat_send').map(([,raw])=>JSON.parse(raw));
   expect(jobs).toEqual([expect.objectContaining({spoken:true,epoch:3,audio_turn:21,text})]);
+  await vi.advanceTimersByTimeAsync(200);
   expect(get('#history').textContent).toContain('示例回答');
   get('#mode').click();
   expect(get('#scene-privacy').textContent).toContain('只发送点名当句');
@@ -915,7 +958,205 @@ it('私人面板直接查询 Manager，并在多人场景清除查询结果', as
   get('#manager-projects').click();
   await vi.advanceTimersByTimeAsync(0);
   expect(get('#manager-result').textContent).toContain('/demo · 2 个会话');
+  call.mockResolvedValueOnce(JSON.stringify({total:2,items:[
+    {title:'旧任务',state:'idle',current_model:{reference:'old',state:'missing_reference'}},
+    {title:'新任务',state:'idle',current_model:{reference:'new',state:'configured'}},
+  ]}));
+  get('#manager-jobs').click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(get('#manager-result').textContent).toContain('当前配置：old · 模型引用已失效，请重选');
+  expect(get('#manager-result').textContent).toContain('当前配置：new · 配置可解析，未在线验证');
   expect(call.mock.calls.filter(([op]) => op === 'sidecar.chat_send')).toHaveLength(before);
   await push({scene:{epoch:3,isolated:true,group:true,label:'多人旁听'}});
   expect(get('#details').textContent).not.toContain('/demo');
+});
+
+it('独立通话由 Sidecar 提交，切页和卸载不挂断，不重复发音或提交', async () => {
+  const {call,get,push,responses,replies} = await mountCall(false,true,true,[],false,{});
+  const args = (method:string) => call.mock.calls.filter(([op])=>op===method).map(([,raw])=>JSON.parse(raw));
+  expect(args('sidecar.dial')[0]).toMatchObject({model:'key:test',listen_only:false});
+  expect(get('#desktop-call')).toBeNull();
+  expect(get('#calls').hidden).toBe(true);
+  expect(get('#signal').hidden).toBe(true);
+  await push({elapsed_ms:62000,mic_muted:true});
+  expect(get('#mini').hidden).toBe(true);
+  await push({mic_muted:false});
+  expect(args('sidecar.controls')).toEqual([]);
+  await push({kind:'input',epoch:3,turn:1,text:'忽略'});
+  await push({kind:'transcript',rows:[['me','你好']]});
+  responses.push({busy:false,text:'在这里'});
+  await push({kind:'voice_turn',epoch:3,turn:4});
+  await push({kind:'voice_turn',epoch:3,turn:4});
+  await push({kind:'voice_turn',epoch:2,turn:5});
+  expect(get('#history').textContent).toContain('在这里');
+  expect(args('sidecar.chat_poll')).toEqual([{turn:4}]);
+  expect(args('sidecar.chat_send')).toEqual([]);
+  expect(replies()).toEqual([]);
+  const hidden=vi.spyOn(document,'hidden','get').mockReturnValue(true);
+  document.dispatchEvent(new Event('visibilitychange'));
+  hidden.mockRestore();
+  cleanup?.();cleanup=undefined;
+  expect(args('sidecar.stop')).toEqual([]);
+});
+it('重新挂载沿用同一个通话，跳过已存定稿和旧回答，关窗不二次挂断', async () => {
+  const history=[{role:'user',text:'已保存语音',voice:{call_id:'abc',ms:612}}];
+  const {call,get,push}=await mountCall(false,true,true,history,false,{resume:true});
+  expect(JSON.parse(call.mock.calls.find(([op])=>op==='sidecar.poll')![1])).toEqual({owner:'native',native_panel:true});
+  await push({kind:'transcript',rows:[['me','已保存语音']],addressed:true,at:612});
+  await push({kind:'voice_turn',epoch:3,turn:8});
+  expect(get('#history').textContent?.match(/已保存语音/g)).toHaveLength(1);
+  await push({kind:'ended'});
+  expect(get('#desktop-call')).toBeNull();
+  expect(call.mock.calls.some(([op])=>['sidecar.start','sidecar.stop','sidecar.chat_poll'].includes(op))).toBe(false);
+});
+it('独立窗口通话切到普通任务不显示通话条，切回不重新拨号', async () => {
+  const {call,get}=await mountCall(false,false,true,[],false,{});
+  const marker=document.querySelector<HTMLElement>('[data-local-bot-active]')!;
+  const proxy=document.querySelector<HTMLElement>('star-mount-proxy')!;
+  for (const hidden of [true,false]) {
+    marker.hidden=hidden;
+    marker.dispatchEvent(new Event('local-bot:visibility'));
+    expect(get('#workspace').hidden).toBe(hidden);
+    expect(get('#mini').hidden).toBe(true);
+    expect(proxy.style.display).toBe(hidden?'none':'');
+  }
+  await vi.advanceTimersByTimeAsync(200);
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.dial')).toHaveLength(1);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.stop')).toBe(false);
+});
+
+it('独立面板隐藏状态条后仍可以主动确认本人声音',async()=>{
+  const {get,push,call}=await mountCall(false,true,true,[],true,{});
+  await push({scene:sensed(3),kind:'transcript',rows:[['S1','测试语音']]});
+  get('#mode').click();
+  expect(get('.scene-actions button').textContent).toBe('发言人与本人声音');
+  get('.scene-actions button').click();
+  expect(get('#signal').hidden).toBe(true);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.identity')).toBe(false);
+  get('#people button').click();
+  await vi.advanceTimersByTimeAsync(0);
+  const args=JSON.parse(call.mock.calls.find(([op])=>op==='sidecar.identity')![1]);
+  expect(args).toMatchObject({owner:'native',action:'remember',mine:true,confirmed:true,speaker:'S1'});
+});
+
+it('普通任务回报无需打开任务面板，重开、增量、重复轮询和场景切换只显示一次',async()=>{
+  const reports=[{id:'first',text:'任务完成：图片统计，本层 0 个，含子目录共 55 个',at:'2026-01-01 12:01:00'}];
+  const {get,push,call,replies}=await mountCall(false,true,true,[{id:'old',role:'bot',text:'已派工',at:'2026-01-01 12:00:00'}],false,{reports});
+  const history=get('#history');
+  expect(history.textContent).toContain('含子目录共 55 个');
+  expect(get('#details').hidden).toBe(true);
+  reports.unshift({id:'second',text:'任务受阻：<b>项目依赖缺失</b>',at:'2026-01-01 12:03:00'});
+  await vi.advanceTimersByTimeAsync(6400);
+  expect(history.textContent?.match(/图片统计/g)).toHaveLength(1);
+  expect(history.querySelector('[data-message-id="report-second"]')?.textContent).toContain('<b>项目依赖缺失</b>');
+  expect(history.querySelector('b')).toBeNull();
+  await push({scene:{epoch:4,isolated:true,meeting:true,label:'会议'}});
+  expect(history.textContent).not.toContain('图片统计');
+  reports.unshift({id:'third',text:'任务出错：构建未通过',at:'2026-01-01 12:04:00'});
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(history.textContent).not.toContain('构建未通过');
+  await push({scene:{epoch:5,isolated:false,label:'普通对话'}});
+  expect(history.textContent?.match(/构建未通过/g)).toHaveLength(1);
+  expect(history.textContent?.match(/图片统计/g)).toHaveLength(1);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+  expect(replies()).toEqual([]);
+});
+it('私人追问返回本机回报，语音镜像不重复提交，过期回报不显示',async()=>{
+  const {get,push,send,call}=await mountCall(false,true,true,[],false,{});
+  call.mockResolvedValueOnce(JSON.stringify({local:'最近一条回报：图片 55 个',report_reply:true,scene:{epoch:3,label:'普通对话'}}));
+  expect(await send('现在怎么样了？')).toBe(true);
+  expect(get('#history').textContent).toContain('图片 55 个');
+  await push({kind:'report_reply',epoch:3,text:'最近一条回报：文件统计 23 个'});
+  expect(get('#history').textContent).toContain('文件统计 23 个');
+  await push({kind:'report_reply',epoch:3,text:'迟到的私密回报',scene:{epoch:4,isolated:true,label:'会议'}});
+  expect(get('#history').textContent).not.toContain('回报');
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_send')).toHaveLength(1);
+});
+
+it('工作区任务卡显示可信来源、状态和结论，同名项目只在有歧义时带标识',async()=>{
+  const reports=[
+    {id:'image',status:'done',workspace:{name:'leeuwen-images',key:'01234567'},text:'任务完成：图片统计，本层 0 个，含子目录共 55 个',at:'2026-01-01 12:03:00.123'},
+    {id:'build',status:'blocked',workspace:{name:'tiangong',key:'11111111'},text:'任务受阻：等待授权',at:'2026-01-01 12:02:00'},
+    {id:'legacy',text:'任务出错：没有权限',at:''},
+  ];
+  const {get,push}=await mountCall(false,true,true,[],false,{reports});
+  const panel=(id:string)=>get(`#history [data-message-id="report-${id}"] .task-report`);
+  expect(panel('image').querySelector('strong')?.textContent).toBe('leeuwen-images');
+  expect(panel('image').querySelector('time')?.textContent).toBe('2026-01-01 12:03:00');
+  expect(panel('image').querySelector('.report-summary')?.textContent).toBe('图片统计，本层 0 个，含子目录共 55 个');
+  expect(panel('image').querySelector('.report-outcome')?.textContent).toBe('任务完成');
+  expect(panel('image').querySelector('.report-key')).toBeNull();
+  expect(panel('legacy').dataset.outcome).toBe('error');
+  expect(panel('legacy').textContent).toContain('工作区未记录');
+  expect(panel('legacy').querySelector('time')).toBeNull();
+  expect(panel('build').dataset.outcome).toBe('blocked');
+  expect(panel('build').querySelector('.report-key')).toBeNull();
+  reports.unshift({id:'other',status:'error',workspace:{name:'tiangong',key:'22222222'},text:'任务出错：构建失败',at:'2026-01-01 12:04:00'});
+  await vi.advanceTimersByTimeAsync(5200);
+  expect(panel('build').querySelector('.report-key')?.textContent).toBe('#11111111');
+  expect(panel('other').querySelector('.report-key')?.textContent).toBe('#22222222');
+  expect(panel('image').querySelector('.report-key')).toBeNull();
+  await push({scene:{epoch:4,isolated:true,meeting:true,label:'会议'}});
+  expect(get('#history .task-report')).toBeNull();
+  expect(get('#history').textContent).not.toContain('leeuwen-images');
+  await push({scene:{epoch:5,isolated:false,label:'普通对话'}});
+  expect(get('#history').querySelectorAll('.task-report')).toHaveLength(4);
+});
+
+it('语音回报从 Message 历史恢复，重连时不重复显示卡片、追问或播报', async () => {
+  const report={id:'saved',text:'任务完成：图片共 55 个',at:'2026-01-01 12:03:00',status:'done',workspace:{name:'demo',key:'12345678'}};
+  const history=[
+    {id:'report-saved',role:'task-report',text:report.text,at:report.at,report:{workspace:report.workspace,status:report.status}},
+    {id:'q1',role:'report-question',text:'现在怎么样了？',voice:{call_id:'abc',ms:3200},at:'2026-01-01 12:04:00'},
+    {id:'a1',role:'report-reply',text:'最近一条回报：图片共 55 个',at:'2026-01-01 12:04:01'},
+  ];
+  const {get,push,call,replies}=await mountCall(false,true,true,history,false,{resume:true,reports:[report]});
+  const list=get('#history');
+  expect(list.querySelectorAll('.task-report')).toHaveLength(1);
+  expect(get('.report-source').textContent).toContain('demo');
+  expect(get('[data-message-id="q1"]').textContent).toContain('语音');
+  await push({kind:'transcript',rows:[['me','现在怎么样了？']],addressed:true,at:3200});
+  await push({kind:'report_reply',text:history[2].text,epoch:3,reply_id:'a1'});
+  expect(list.textContent?.match(/现在怎么样了/g)).toHaveLength(1);
+  expect(list.textContent?.match(/最近一条回报/g)).toHaveLength(1);
+  expect(list.querySelectorAll('[data-message-id]')).toHaveLength(3);
+  await push({scene:{epoch:4,isolated:true,meeting:true,label:'会议'}});
+  expect(list.textContent).not.toContain('55');
+  await push({scene:{epoch:5,isolated:false,label:'普通对话'}});
+  expect(list.querySelectorAll('[data-message-id]')).toHaveLength(3);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+  expect(replies()).toEqual([]);
+});
+
+it('同一张任务卡可后到一条模型汇报，重复轮询不重播，公共场景隐藏',async()=>{
+  const reports=[{id:'one',at:'2026-01-01 12:00:00',text:'任务完成：目录里 55 张'}];
+  const briefings:object[]=[];
+  const {get,push,replies,call}=await mountCall(false,true,true,[],false,{reports,briefings});
+  briefings.push({id:'answer',role:'briefing',reports:['one'],at:'2026-01-01 12:00:01',text:'图片清点好了，一共有 55 张。'});
+  await vi.advanceTimersByTimeAsync(6500);
+  const history=get('#history');
+  expect(history.querySelectorAll('.task-report')).toHaveLength(1);
+  expect(history.querySelectorAll('[data-message-id="answer"]')).toHaveLength(1);
+  expect(history.textContent).toContain('中枢汇报');
+  expect(history.textContent).toContain('图片清点好了');
+  await push({scene:{epoch:4,isolated:true,label:'会议'}});
+  expect(history.textContent).not.toContain('55');
+  expect(replies()).toEqual([]);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+});
+it('主动汇报独立授权并绑定设置中的模型，保存失败恢复',async()=>{
+  vi.useFakeTimers();
+  const call=vi.fn(async(op:string,args:string)=>{
+    if(op==='sidecar.chat_settings')return JSON.stringify({briefing:false,selected_model:'key:b',models:[{key:'key:b',label:'B'}]});
+    if(op==='sidecar.chat_briefing') {if(!JSON.parse(args).enabled)throw Error('failed');return JSON.stringify({briefing:true});}
+    return '{}';
+  });
+  const get=await mountSettings(call);
+  const box=get('#auto-briefing') as HTMLInputElement;
+  expect(box.checked).toBe(false);
+  expect(get('#briefing-note').textContent).toContain('额度');
+  box.click();await vi.advanceTimersByTimeAsync(0);
+  expect(JSON.parse(call.mock.calls.at(-1)![1])).toEqual({enabled:true,model:'key:b'});
+  box.click();await vi.advanceTimersByTimeAsync(0);
+  expect(box.checked).toBe(true);
 });

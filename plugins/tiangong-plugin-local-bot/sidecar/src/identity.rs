@@ -97,11 +97,39 @@ impl Book {
 #[derive(Default)]
 pub struct Call {
     book: Book,
+    unavailable: bool,
     samples: BTreeMap<String, Zeroizing<Vec<f32>>>,
     // Never bind one saved person to multiple live clusters. Never adapt a saved center implicitly.
     matched: BTreeMap<String, String>,
 }
 impl Call {
+    pub fn unavailable(&mut self) {
+        self.unavailable = true;
+    }
+    #[cfg(target_os = "macos")]
+    pub fn scope_label(&self) -> &'static str {
+        if self.unavailable {
+            "本人识别不可用 · 语音暂停"
+        } else if self.owner_only() {
+            "非会议 · 仅接受本人声音"
+        } else {
+            "未启用本人识别 · 仅过滤噪声"
+        }
+    }
+    pub fn owner_only(&self) -> bool {
+        self.unavailable || self.book.0.iter().any(|person| person.mine)
+    }
+    pub fn is_owner(&self, sample: &[f32]) -> bool {
+        !self.unavailable && self.book.identify(sample).is_some_and(|person| person.mine)
+    }
+    // 只在持久化成功后更新当前通话，不将临时改名或首个说话人当作本人授权。
+    pub fn saved(&mut self, args: &Value, sample: &[f32]) -> Result<()> {
+        ensure!(
+            self.book.remember(args, sample)?["remembered"] == true,
+            "本次声音档案未更新，请重新通话"
+        );
+        Ok(())
+    }
     pub fn load(root: &Path) -> Result<Self> {
         Ok(Self {
             book: read(root, key)?,
@@ -301,6 +329,20 @@ mod tests {
         let forget = json!({"confirmed":true,"id":fresh.book.labels()[0]["id"]});
         update(path, &forget, None, test_key)?;
         assert!(read(path, test_key)?.0.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn owner_filter_uses_consent_not_labels_or_first_speaker() -> Result<()> {
+        let mut call = Call::default();
+        call.observe("S1", &[0., 1.]);
+        assert!(!call.owner_only());
+        assert!(call.saved(&json!({"mine":true}), &[0., 1.]).is_err());
+        call.saved(&json!({"confirmed":true,"mine":true}), &[1., 0.])?;
+        assert!(call.owner_only() && call.is_owner(&[1., 0.]));
+        assert!(!call.is_owner(&[0., 1.]));
+        assert!(!call.is_owner(&[0.70710677, 0.70710677]));
+        call.unavailable();
+        assert!(call.owner_only() && !call.is_owner(&[1., 0.]));
         Ok(())
     }
     #[test]

@@ -249,7 +249,7 @@ impl Echo {
         Ok(Self {
             pipeline: linear::builder(fmt, fmt)
                 .enable_gain_controller2(false)
-                .enable_noise_suppression(false)
+                .enable_noise_suppression(true)
                 .build()?,
             tail: 0,
             warmup: 0,
@@ -319,7 +319,8 @@ fn selected_input(host: &cpal::Host, name: &str) -> Result<Device> {
     Ok(device)
 }
 
-type InputFrame = ([f32; 512], Instant, u32);
+// gap 标记紧跟缺口之后的第一帧，不能被 ASR 尚未取走的旧帧提前消费。
+type InputFrame = ([f32; 512], Instant, u32, bool);
 
 impl Framer {
     fn new(ctrl: &Arc<Control>, tx: SyncSender<Packet>) -> Self {
@@ -483,6 +484,35 @@ fn monitor_input<S>(
     }
 }
 
+// 每包 10ms。失步期间仍接收麦克风，但不允许外放音频进入识别。
+// 约 1 秒的持续异常才提示；稳定 200ms 后自动恢复，不重开设备。
+#[derive(Default)]
+struct ReferenceSync {
+    recovering: bool,
+    stable: u32,
+    missed: u32,
+}
+impl ReferenceSync {
+    fn update(&mut self, ctrl: &Control, paired: bool) {
+        if !paired {
+            self.stable = 0;
+            self.missed = self.missed.saturating_add(1);
+            if !self.recovering {
+                self.recovering = true;
+                ctrl.resyncing.store(true, Ordering::Release);
+            }
+            if self.missed == 100 && ctrl.speaker_online.load(Ordering::Acquire) {
+                ctrl.notice("扬声器参考持续失步，暂用半双工，正在自动恢复");
+            }
+        } else if self.recovering {
+            self.stable += 1;
+            if self.stable >= 20 {
+                *self = Self::default();
+                ctrl.resyncing.store(false, Ordering::Release);
+            }
+        }
+    }
+}
 fn capture_session(
     ctrl: &Control,
     reference: &mpsc::Receiver<Packet>,
@@ -499,6 +529,9 @@ fn capture_session(
     let resample =
         sherpa_onnx::LinearResampler::create(48000, 16000).context("音频重采样初始化失败")?;
     let mut pending = VecDeque::new();
+    let mut sync = ReferenceSync::default();
+    ctrl.resyncing.store(false, Ordering::Release);
+    let mut gap = false;
     let mut last_packet = Instant::now();
     let mut first = true;
     while ctrl.running()
@@ -528,27 +561,44 @@ fn capture_session(
         if !ctrl.aec.load(Ordering::Acquire) {
             echo = None;
         }
-        let r = if echo.is_some() {
-            reference.recv_timeout(Duration::from_millis(40)).ok()
+        let lost = ctrl.lost.swap(false, Ordering::AcqRel);
+        if lost {
+            // 设备队列溢出后不能继续按原偏移配对。两路都丢弃过期积压。
+            while reference.try_recv().is_ok() {}
+            while mic.try_recv().is_ok() {}
+            pending.clear();
+            gap = true;
+            if let Some(e) = &mut echo {
+                sync.update(ctrl, false);
+                e.pipeline.reset_aec3()?;
+                e.started = false;
+            }
+            continue;
+        }
+        let block = if let Some(e) = &mut echo {
+            // 首次失配给异步设备一定宽限，恢复期最多等一帧，避免反压麦克风队列。
+            let wait = if sync.recovering { 10 } else { 40 };
+            let r = reference.recv_timeout(Duration::from_millis(wait)).ok();
+            if r.is_none() && !sync.recovering {
+                pending.clear();
+                gap = true;
+                e.pipeline.reset_aec3()?;
+                e.started = false;
+            }
+            sync.update(ctrl, r.is_some());
+            // 仍投递静音心跳，使识别线程能推进播放超时、清理草稿和响应控制。
+            let suppress = sync.recovering && {
+                let player = ctrl.player.lock().unwrap();
+                player.busy() || at < player.tail
+            };
+            let clean = match r {
+                Some(r) => e.process(&r.pcm, &m.pcm, r.delay + m.delay)?,
+                None => e.process(&[0.; 480], &m.pcm, m.delay)?,
+            };
+            if suppress { [0.; 480] } else { clean }
         } else {
             while reference.try_recv().is_ok() {}
-            None
-        };
-        if ctrl.lost.swap(false, Ordering::AcqRel) {
-            pending.clear();
-            ctrl.reset.store(true, Ordering::Release);
-            if echo.take().is_some() {
-                ctrl.aec.store(false, Ordering::Release);
-                ctrl.notice("音频失步，已退回半双工");
-            }
-        }
-        let block = match (&mut echo, r) {
-            (Some(e), Some(r)) => e.process(&r.pcm, &m.pcm, r.delay + m.delay)?,
-            (Some(_), None) => {
-                ctrl.lost.store(true, Ordering::Release);
-                continue;
-            }
-            _ => m.pcm,
+            m.pcm
         };
         let peak = block.iter().fold(0f32, |a, v| a.max(v.abs()));
         ctrl.input_level
@@ -559,9 +609,10 @@ fn capture_session(
             for v in &mut frame {
                 *v = pending.pop_front().unwrap();
             }
-            match output.try_send((frame, at, revision)) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => ctrl.lost.store(true, Ordering::Release),
+            // ASR 消费慢不代表设备失步；只重置缺口后的识别流，不扰动 AEC。
+            match output.try_send((frame, at, revision, gap)) {
+                Ok(()) => gap = false,
+                Err(TrySendError::Full(_)) => gap = true,
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
             }
         }
@@ -641,6 +692,110 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn temporary_loss_recovers_without_overriding_echo_protection() {
+        let (events, mut ui) = tokio::sync::mpsc::channel(8);
+        let ctrl = Control::new(events, true);
+        ctrl.speaker_online.store(true, Ordering::Release);
+        let mut sync = ReferenceSync::default();
+        for misses in [1, 4, 120] {
+            for _ in 0..misses {
+                sync.update(&ctrl, false);
+            }
+            assert!(!ctrl.duplex());
+            if misses >= 100 {
+                assert!(
+                    ui.try_recv().unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("半双工")
+                );
+            }
+            assert!(ui.try_recv().is_err());
+            for _ in 0..19 {
+                sync.update(&ctrl, true);
+            }
+            assert!(!ctrl.duplex());
+            sync.update(&ctrl, true);
+            assert!(ctrl.duplex());
+        }
+        sync.update(&ctrl, false);
+        ctrl.aec.store(false, Ordering::Release);
+        for _ in 0..30 {
+            sync.update(&ctrl, true);
+        }
+        assert!(!ctrl.duplex());
+    }
+    #[test]
+    fn playback_during_reference_gap_only_forwards_silent_heartbeats() -> Result<()> {
+        let (events, mut ui) = tokio::sync::mpsc::channel(8);
+        let ctrl = Control::new(events, true);
+        ctrl.speaker_online.store(true, Ordering::Release);
+        ctrl.player.lock().unwrap().begin();
+        let (far, reference) = mpsc::sync_channel(60);
+        let (tx, mic) = mpsc::sync_channel(60);
+        let (output, rx) = mpsc::sync_channel(32);
+        let mut step = 0;
+        capture_session(&ctrl, &reference, &output, &mic, 0, || {
+            step += 1;
+            if step == 21 {
+                return true;
+            }
+            tx.try_send(Packet {
+                pcm: [0.25; 480],
+                delay: 0,
+            })
+            .unwrap();
+            if step > 2 {
+                far.try_send(Packet {
+                    pcm: [0.25; 480],
+                    delay: 0,
+                })
+                .unwrap();
+            }
+            false
+        })?;
+        let frames: Vec<_> = rx.try_iter().collect();
+        assert!(frames.len() >= 5 && frames[0].3);
+        assert!(frames.iter().all(|(pcm, ..)| pcm.iter().all(|v| *v == 0.)));
+        assert!(!ctrl.duplex() && ui.try_recv().is_err());
+        Ok(())
+    }
+    #[test]
+    fn delayed_reference_device_overflow_and_slow_recognizer_keep_aec() -> Result<()> {
+        let (events, mut ui) = tokio::sync::mpsc::channel(8);
+        let ctrl = Control::new(events, true);
+        let (far, reference) = mpsc::sync_channel(60);
+        let (tx, mic) = mpsc::sync_channel(60);
+        let (output, rx) = mpsc::sync_channel(1);
+        let mut step = 0;
+        let packet = || Packet {
+            pcm: [0.; 480],
+            delay: 0,
+        };
+        capture_session(&ctrl, &reference, &output, &mic, 0, || {
+            step += 1;
+            if step == 25 {
+                assert!(ctrl.duplex());
+                ctrl.lost.store(true, Ordering::Release);
+            }
+            if step == 50 {
+                assert!(ctrl.duplex());
+                rx.try_recv().unwrap();
+            }
+            if step == 60 {
+                return true;
+            }
+            tx.try_send(packet()).unwrap();
+            if step != 1 {
+                far.try_send(packet()).unwrap();
+            }
+            false
+        })?;
+        assert!(rx.try_recv().unwrap().3, "积压后首帧必须重置识别");
+        assert!(ctrl.duplex() && ui.try_recv().is_err());
+        Ok(())
+    }
     #[test]
     fn device_rates_preserve_duration_and_reference_clock() {
         for rate in [
@@ -777,9 +932,8 @@ mod tests {
         }
         let (name, failed) = attempts.recv_timeout(wait).unwrap();
         assert_eq!(name, "USB");
-        let (_, _, first) = audio.recv_timeout(wait).unwrap();
+        let (_, _, first, _) = audio.recv_timeout(wait).unwrap();
         assert!(ctrl.accepts_input(first));
-        ctrl.player.lock().unwrap().paused = true;
         failed.store(true, Ordering::Release);
         let (name, _) = attempts.recv_timeout(wait).unwrap();
         assert_eq!(name, "USB");

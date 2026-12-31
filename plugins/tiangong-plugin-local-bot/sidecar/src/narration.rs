@@ -148,7 +148,7 @@ fn part(s: &str, done: bool, wait: Duration) -> &str {
         ""
     }
 }
-fn spoken(part: &str, fenced: &mut bool) -> String {
+pub(super) fn spoken(part: &str, fenced: &mut bool) -> String {
     let mut out = String::new();
     for (index, raw) in part.split("```").enumerate() {
         if index > 0 {

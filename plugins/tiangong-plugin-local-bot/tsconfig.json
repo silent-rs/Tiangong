@@ -1,4 +1,12 @@
 {
   "extends": "../../frontend/tsconfig.json",
-  "include": ["input.tsx"]
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["src/*"],
+      "stars-ui": ["../packages/stars/src/index.ts"],
+      "stars-ui/*": ["../packages/stars/src/*"],
+      "*": ["node_modules/@types/*", "node_modules/*"]
+    }
+  },
+  "include": ["*.tsx", "*.ts", "../../frontend/src/vite-env.d.ts", "../../frontend/src/plugin-host/TiangongStarsRoot.tsx"]
 }

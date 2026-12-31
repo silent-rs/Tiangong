@@ -1220,3 +1220,106 @@ async fn ensure携带失效模型引用时报错不建core() {
         "报错时不得创建 Core"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_inherits_execution_and_rejects_rebinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply("收到"))
+        .mount(&server)
+        .await;
+    seed_models(&dir, &server.uri(), "model-a");
+    let manager = manager_at(&dir);
+    assert_eq!(
+        manager
+            .resolve_dispatch_model(None, None)
+            .unwrap()
+            .key
+            .model,
+        "model-a"
+    );
+    let explicit = manager
+        .resolve_dispatch_model(None, Some("model-b"))
+        .unwrap();
+    assert_eq!(explicit.key.model, "model-b");
+    let id = "dispatch-keep-model";
+    let (tx, _rx) = std::sync::mpsc::channel();
+    manager
+        .ensure_core(
+            id,
+            CoreConfig::default(),
+            dir.path().to_string_lossy().into_owned(),
+            explicit.reference.as_deref(),
+            tx,
+            Vec::new,
+        )
+        .await
+        .unwrap();
+    manager
+        .deliver_dispatch(id, "first".into(), "第一轮".into(), explicit)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while manager.is_core_busy(id) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut session = manager.load_session(id).unwrap();
+    assert_eq!(session.model_ref.as_deref(), Some("model-b"));
+    assert!(
+        requested_models(&server)
+            .await
+            .iter()
+            .any(|m| m == "model-b")
+    );
+    session.model_ref = None;
+    let inherited = manager
+        .resolve_dispatch_model(Some(&session), None)
+        .unwrap();
+    assert_eq!(inherited.key.model, "model-b");
+    assert_eq!(
+        manager
+            .resolve_dispatch_model(Some(&session), Some("model-a"))
+            .unwrap()
+            .key
+            .model,
+        "model-a"
+    );
+    assert!(
+        manager
+            .resolve_dispatch_model(Some(&session), Some("gone"))
+            .is_err()
+    );
+    let mut config = tiangong_config::io::load_models_config_at(dir.path());
+    config.upsert_model("model-b", "p", "new-model");
+    std::fs::write(
+        dir.path().join("models.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manager
+            .resolve_dispatch_model(Some(&session), None)
+            .is_err()
+    );
+    config.models.remove("model-b");
+    std::fs::write(
+        dir.path().join("models.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manager
+            .resolve_dispatch_model(Some(&session), None)
+            .is_err()
+    );
+    assert!(
+        manager
+            .resolve_dispatch_model(Some(&session), Some("model-a"))
+            .is_ok()
+    );
+    manager.retire_core(id, true).await.unwrap();
+}

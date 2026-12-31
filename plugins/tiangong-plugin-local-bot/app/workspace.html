@@ -32,15 +32,15 @@
       </div>
     </section>
     <article id="empty"><div><svg width="48" height="48" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none" aria-hidden="true"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 7V3H9M9 12v2m6-2v2M2 12v3m20-3v3"/></svg><h2 id="title">天工·中枢</h2><p>文字与语音共用独立对话，不影响普通会话。</p></div></article>
-    <tiangong-message-list id="history" role="log" aria-label="本次对话" hidden></tiangong-message-list>
+    <div id="history" role="log" aria-label="本次对话" hidden></div>
   </div>
-  <div id="composer">
+  <div id="composer" class="relative isolate border-t bg-background px-4 py-2.5">
     <div id="input">
       <slot name="botEditor" ref="[data-local-bot-active]:not([hidden]) + main [data-chat-composer] [role=textbox][contenteditable]"></slot>
     </div>
   </div>
 </section>
-<!-- 原输入区仍由 React 持有；只借编辑器的空白副本，不接管宿主表单。 -->
+<!-- 原输入区仍由 React 持有；仅借用空白副本，值和操作归 Bot。 -->
 <template target="host:[data-local-bot-active]:not([hidden]) + main > div > div:first-child > .flex-1.overflow-hidden" op="hide"></template>
 <template target="host:[data-local-bot-active]:not([hidden]) + main [data-chat-composer]" op="hide"></template>
 <star-bind target="botEditor:textarea" field="draft"></star-bind>

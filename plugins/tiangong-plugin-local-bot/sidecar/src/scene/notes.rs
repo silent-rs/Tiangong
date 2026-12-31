@@ -313,6 +313,7 @@ mod tests {
         n.append("S1", "已停", 1, 6);
         assert!(n.save(root.path(), false).is_err());
         assert!(!root.path().join("meetings").exists());
+        let _primary = crate::PRIMARY_TEST.blocking_lock();
         let name = n.save(root.path(), true).unwrap();
         let rows = Notes::from_history(root.path(), &name)
             .unwrap()

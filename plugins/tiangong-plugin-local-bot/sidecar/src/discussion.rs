@@ -4,6 +4,9 @@ use ort::{session::Session, value::Tensor};
 use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 use std::{collections::VecDeque, path::Path};
 
+pub(crate) fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
 struct Profile {
     center: Vec<f32>,
     last: u64,
@@ -148,6 +151,41 @@ impl Diarizer {
         s.input_finished();
         Ok(unit(self.extractor.compute(&s).context("无有效声纹")?))
     }
+    // 不使用整通电话累计的说话人编号判断当前这句话。先分段再逐段核对，
+    // 对重叠、低置信度和过短的片段不作猜测，也不将相邻旁人的语音交给 ASR。
+    pub fn owner_segments(
+        &mut self,
+        x: &[f32],
+        identity: &std::sync::Mutex<crate::identity::Call>,
+    ) -> Result<Vec<(usize, usize)>> {
+        let spans = self.regions(x)?;
+        if spans.iter().any(|(_, _, overlap)| *overlap) {
+            return Ok(vec![]);
+        }
+        let mut verified = Vec::new();
+        for (a, b, _) in spans {
+            if b - a < 12800 {
+                continue;
+            }
+            let audio = &x[a..b];
+            let mut matches = true;
+            // 长句也分窗验证，不能凭一个平均向量接受夹在其中的其他声音。
+            for start in (0..audio.len()).step_by(48000) {
+                let end = (start + 48000).min(audio.len());
+                let v = zeroize::Zeroizing::new(
+                    self.embed(&audio[start.min(end.saturating_sub(19200))..end])?,
+                );
+                if !identity.lock().unwrap().is_owner(&v) {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches {
+                verified.push((a, b));
+            }
+        }
+        Ok(verified)
+    }
     pub fn regions(&mut self, x: &[f32]) -> Result<Vec<(usize, usize, bool)>> {
         if x.len() < 8000 {
             return Ok(vec![(0, x.len(), false)]);
@@ -201,9 +239,7 @@ impl Diarizer {
             }
         }
         spans.retain(|(a, b, _)| b - a >= 4800);
-        if spans.is_empty() {
-            spans.push((0, x.len(), true));
-        }
+        // 无有效人声不是多人重叠。只有分声模型明确给出的重叠段才能触发旁听。
         Ok(spans)
     }
     pub fn decode(
@@ -224,6 +260,9 @@ impl Diarizer {
             } else {
                 asr.text(&x[a..b])
             };
+            if !overlap && !has_words(&text) {
+                continue;
+            }
             if echo(&text) {
                 return Ok(None);
             }
@@ -232,9 +271,6 @@ impl Diarizer {
         let start = end.saturating_sub(x.len() as u64 / 16);
         let mut rows = vec![];
         for (a, b, overlap, text) in parts {
-            if text.trim().is_empty() && !overlap {
-                continue;
-            }
             let audio = &x[a..b];
             let mut label = "S?".to_string();
             if overlap {

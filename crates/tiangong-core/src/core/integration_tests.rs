@@ -1136,6 +1136,16 @@ async fn explicit_resume_failed_turn_keeps_committed_tools_and_elapsed() {
     events.wait_done_count(1);
 
     let session = env.load_session(&sid);
+    let history = &session
+        .messages
+        .iter()
+        .find(|m| m.id == "msg-1")
+        .unwrap()
+        .meta
+        .turn_models;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].model, "test-model");
+    assert!(!serde_json::to_string(history).unwrap().contains("test-key"));
     let user_messages_after: Vec<String> = session
         .messages
         .iter()
