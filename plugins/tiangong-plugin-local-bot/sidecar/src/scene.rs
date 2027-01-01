@@ -50,6 +50,7 @@ pub struct Scene {
     agenda_signals: VecDeque<(u64, u8)>,
     protect: bool,
     manual_until: u64,
+    pub correction_epoch: u64,
     agenda: Agenda,
     notes: notes::Notes,
     pub discussion: Meeting,
@@ -86,6 +87,7 @@ impl Default for Scene {
             agenda_signals: VecDeque::new(),
             protect: false,
             manual_until: 0,
+            correction_epoch: 0,
             agenda: Agenda::default(),
             notes: notes::Notes::default(),
             discussion: Meeting::default(),
@@ -293,6 +295,8 @@ impl Scene {
     pub fn begin(&mut self, args: &Value) {
         let now = self.now();
         self.notes.next_call();
+        self.manual_until = 0;
+        self.correction_epoch = 0;
         self.in_call = true;
         self.transcribe = args["listen_only"] == true;
         self.sensing = args["sense"] == true;
@@ -341,6 +345,7 @@ impl Scene {
         self.change(Mode::Personal, "已纠正为普通对话", now);
         self.protect = false;
         self.manual_until = now + 30_000;
+        self.correction_epoch = self.epoch;
     }
     pub fn tick(&mut self, now: u64) {
         if self.role == Role::Host {
@@ -696,6 +701,52 @@ impl Scene {
         self.revise("已更新剩余时间", now);
     }
 
+    // Preserve explicit private mode controls and user-defined triggers without
+    // executing hear() speculatively on an unrelated sentence.
+    pub fn private_instruction(&self, raw: &str) -> bool {
+        let s = clean(raw);
+        s.starts_with("以后我说")
+            || s.starts_with("以后当我说")
+            || (instructions(raw)
+                && (matches!(
+                    s.as_str(),
+                    "列出我的习惯"
+                        | "查看我的习惯"
+                        | "先听着"
+                        | "你先听着"
+                        | "先别打断我"
+                        | "听我讲完"
+                        | "先听我讲完"
+                        | "只听不要说话"
+                        | "接下来你只听不要打断我"
+                        | "开始过方案"
+                        | "我们开始过方案"
+                        | "开始方案评审"
+                        | "我讲完再提风险"
+                        | "听我讲完再提风险"
+                        | "现在开会"
+                        | "开始会议"
+                        | "会议开始"
+                        | "我们开始开会"
+                        | "我们现在开个会"
+                        | "我们开个会"
+                        | "现在开始开会"
+                        | "开始开会"
+                        | "开始记录"
+                        | "只负责记录"
+                        | "只记录"
+                        | "开始会议记录"
+                        | "停止记录"
+                        | "主持会议"
+                        | "恢复普通"
+                        | "恢复普通对话"
+                        | "判断有误"
+                        | "退出当前状态"
+                ) || self
+                    .habits
+                    .iter()
+                    .any(|v| v["auto"] == true && v["trigger"] == s && v["enabled"] == true)))
+    }
     pub fn hear(&mut self, raw: &str, typed: bool, now: u64) -> Action {
         if raw.trim().is_empty() {
             return Action::Quiet;

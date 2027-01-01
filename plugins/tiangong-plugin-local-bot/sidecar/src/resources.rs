@@ -175,6 +175,9 @@ pub fn load(root: &Path) -> Result<Value> {
                     .as_bool()
                     .context("无效的转写偏好")?
             );
+            if saved["judge_barge"] == true {
+                cfg["judge_barge"] = json!(true);
+            }
             if saved["tts"] == "off" {
                 cfg["tts"] = json!("off");
             }
@@ -188,12 +191,15 @@ fn save(root: &Path, value: &Value) -> Result<()> {
     ensure!(
         value.as_object().is_some_and(|o| o
             .keys()
-            .all(|k| matches!(k.as_str(), "transcribe_only" | "tts"))),
+            .all(|k| matches!(k.as_str(), "transcribe_only" | "tts" | "judge_barge"))),
         "语音引擎固定，不支持其他配置"
     );
     let mut cfg = load(root).unwrap_or_else(|_| json!({"transcribe_only":true,"tts":"off"}));
     if let Some(v) = value.get("transcribe_only") {
         cfg["transcribe_only"] = json!(v.as_bool().context("无效的转写偏好")?);
+    }
+    if let Some(v) = value.get("judge_barge") {
+        cfg["judge_barge"] = json!(v.as_bool().context("无效的插话偏好")?);
     }
     if let Some(v) = value.get("tts") {
         ensure!(
@@ -206,7 +212,7 @@ fn save(root: &Path, value: &Value) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(
         &mut tmp,
-        &json!({"tts":cfg["tts"],"transcribe_only":cfg["transcribe_only"]}),
+        &json!({"tts":cfg["tts"],"transcribe_only":cfg["transcribe_only"],"judge_barge":cfg["judge_barge"]==true}),
     )?;
     tmp.flush()?;
     tmp.persist(root.join("preferences.json"))?;
@@ -501,6 +507,19 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method},
     };
+    #[test]
+    fn barge_judgment_requires_explicit_preference() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        assert_ne!(load(root)?["judge_barge"], true);
+        assert!(save(root, &json!({"judge_barge":"yes"})).is_err());
+        save(root, &json!({"judge_barge":true}))?;
+        save(root, &json!({"tts":"off"}))?;
+        assert_eq!(load(root)?["judge_barge"], true);
+        save(root, &json!({"judge_barge":false}))?;
+        assert_ne!(load(root)?["judge_barge"], true);
+        Ok(())
+    }
     #[test]
     fn fixed_catalog_and_legacy_privacy() -> Result<()> {
         let root = tempfile::tempdir()?;

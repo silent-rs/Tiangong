@@ -14,6 +14,7 @@ pub struct Narrator {
     tx: SyncSender<Reply>,
     turn: Option<u64>,
     initial_turn: u64,
+    chat_turn: Option<u64>,
     sent: String,
     waiting: Option<Instant>,
     fenced: bool,
@@ -33,7 +34,10 @@ impl Narrator {
         } else {
             p.cancel();
         }
+        let chat_turn = args["chat_turn"].as_u64();
+        p.chat_turn = chat_turn;
         Some(Self {
+            chat_turn,
             ctrl: std::sync::Arc::downgrade(c),
             tx: w.replies.clone(),
             turn,
@@ -99,6 +103,7 @@ impl Narrator {
                 if p.turn != id || !p.pending {
                     return false;
                 }
+                p.chat_turn = self.chat_turn;
                 drop(p);
                 match self.tx.try_send(Reply { turn: id, text }) {
                     Ok(()) => {}
@@ -119,7 +124,7 @@ impl Narrator {
     }
 }
 fn part(s: &str, done: bool, wait: Duration) -> &str {
-    // 优先在一个请求里读完相邻短句，避免在句号处重新采样。长段仍在自然边界切开。
+    // 相邻短句可以同批入队；Voice::feed 再逐句合成。长段仍在自然边界切开。
     let mut boundary = None;
     let mut long_boundary = None;
     for (n, (i, c)) in s.char_indices().enumerate() {

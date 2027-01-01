@@ -48,13 +48,19 @@ fn recognize(model: &so::OfflineRecognizer, x: &[f32]) -> String {
 }
 impl Asr {
     pub fn new(root: &Path) -> Result<Self> {
+        // 留出采集、回声消除与播报的调度余量，避免大核机器仍固定四线程。
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().saturating_sub(2).clamp(4, 8).min(n.get()));
+        Self::with_threads(root, threads as i32)
+    }
+    pub fn with_threads(root: &Path, threads: i32) -> Result<Self> {
         ensure!(
             crate::resources::ready(root, "asr"),
             "请先准备 Qwen3-ASR 1.7B"
         );
         let mut cfg = so::OfflineRecognizerConfig::default();
         cfg.feat_config.feature_dim = 128;
-        cfg.model_config.num_threads = 4;
+        cfg.model_config.num_threads = threads;
         cfg.model_config.provider = Some("cpu".into());
         cfg.decoding_method = Some("greedy_search".into());
         cfg.model_config.qwen3_asr = so::OfflineQwen3ASRModelConfig {
@@ -172,10 +178,10 @@ pub fn completion(model: &mut Session, x: &[f32]) -> Result<f32> {
     Ok(output[0].try_extract_tensor::<f32>()?.1[0])
 }
 
-// 仅在播报中、Silero 已连续触发后调用。16kHz 下逐帧检查近似基音周期
+// Silero 连续触发后复核。16kHz 下逐帧检查近似基音周期
 // (约 75–400 Hz)，同时要求非平稳包络，不按音量大小单独判断人声。
 fn voiced_syllables(samples: &[f32], floor: f32) -> bool {
-    // 仅用于抢话。要求几个带基音的音节明显高于近期底噪；单个响声不算。
+    // 要求几个带基音的音节明显高于近期底噪；单个响声不算。
     let threshold = (floor * 3.).clamp(0.008, 0.025);
     let mut strong = 0;
     let mut voiced = 0;
@@ -215,6 +221,7 @@ pub struct Listener {
     checked: bool,
     run: usize,
     confirmed: bool,
+    last_voiced: Option<usize>,
     probing: bool,
     noise_floor: f32,
 }
@@ -222,7 +229,8 @@ pub struct Listener {
 pub struct Detection {
     pub start: bool,
     pub discarded: bool,
-    pub interrupt: bool,
+    // 达到声学门槛不等于请求打断。
+    pub sustained: bool,
     pub audio: Option<Vec<f32>>,
     pub gap: usize,
 }
@@ -252,6 +260,7 @@ impl Listener {
             checked: false,
             run: 0,
             confirmed: false,
+            last_voiced: None,
             probing: false,
             noise_floor: 0.,
         })
@@ -259,6 +268,14 @@ impl Listener {
     // Includes the bounded pre-roll and the frame that activated VAD.
     pub fn onset_audio(&self) -> &[f32] {
         &self.buf
+    }
+    // 句末等待保留整句，但不能拿上一音节的结论维持讲话状态。
+    pub fn confirmed(&self) -> bool {
+        self.active
+            && self.end.is_none()
+            && self
+                .last_voiced
+                .is_some_and(|at| self.pos.saturating_sub(at) <= 5120)
     }
     pub fn active(&self) -> bool {
         self.active
@@ -272,17 +289,18 @@ impl Listener {
         self.buf.clear();
         self.active = false;
         self.confirmed = false;
+        self.last_voiced = None;
         self.probing = false;
         self.run = 0;
         self.pos = 0;
         self.end = None;
         self.checked = false;
     }
-    // 还没有足够的本人证据，保留流供稍后复核；不会暂停播放器。
-    pub fn defer_interruption(&mut self) {
-        self.confirmed = false;
-    }
+    #[cfg(test)]
     pub fn feed(&mut self, x: &[f32], playing: bool) -> Result<Detection> {
+        self.detect(x, playing, false)
+    }
+    pub fn detect(&mut self, x: &[f32], playing: bool, personal: bool) -> Result<Detection> {
         let mut d = Detection::default();
         self.vad.accept_waveform(x);
         self.pos += x.len();
@@ -299,7 +317,8 @@ impl Listener {
         if speech {
             d.start = !self.active;
             if d.start {
-                self.probing = playing;
+                // 空闲时的候选同样不是有效输入；不要把短响声送去 ASR 猜词。
+                self.probing = playing || personal;
             }
             self.active = true;
             self.checked = false;
@@ -307,14 +326,18 @@ impl Listener {
             self.run += x.len();
             // VAD 起点只建候选，不操作播放器。每 ~160ms 复核最近 352ms 的人声，
             // 避免把一次敲击、连续底噪或恒定电机声当成插话。
+            let sustained = playing && self.run >= 13_312; // 832ms（26 帧）
             if self.probing
-                && !self.confirmed
+                && (personal || !self.confirmed || sustained)
                 && self.run >= 5632
                 && (self.run - 5632) % 2560 < x.len()
                 && voiced_syllables(&self.buf[self.buf.len() - 5632..], self.noise_floor)
             {
+                // 352ms 只保留短句供最终 ASR 判断，连续 832ms 仍有人声才可抢话。
+                // 跨静音间隔不能累计时长，持续发言需复核最近窗口而非沿用旧证据。
+                d.sustained = sustained;
                 self.confirmed = true;
-                d.interrupt = playing;
+                self.last_voiced = Some(self.pos);
             }
         }
         while !self.vad.is_empty() {
@@ -331,6 +354,15 @@ impl Listener {
             }
             return Ok(d);
         }
+        // 持续水声可能让 Silero 长时间不报句末。只在没有自然端点、
+        // 且连续 1.1s 没有新的音节证据时按原兜底时长收尾。
+        if personal
+            && self.end.is_none()
+            && let Some(at) = self.last_voiced
+            && self.pos.saturating_sub(at) >= 17600
+        {
+            self.end = Some(at);
+        }
         if self.probing && !self.confirmed && (self.end.is_some() || self.buf.len() >= 480000) {
             self.clear_segment();
             d.discarded = true;
@@ -338,6 +370,7 @@ impl Listener {
         }
         let gap = self.pos.saturating_sub(self.end.unwrap_or(self.pos));
         let len = self.buf.len().saturating_sub(gap);
+        // 保留 Smart Turn 句末确认，避免「不对，重新算一下」被切成两次抢话。
         let mut done = self.buf.len() >= 480000 || gap >= 17600;
         if !done && gap >= 11200 && !self.checked {
             self.checked = true;

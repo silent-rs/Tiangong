@@ -408,7 +408,7 @@ it('繁星消息列表共用宿主翻页与增量行，Markdown 不执行 HTML�
     expect(list.textContent).toBe('');
   } finally { richHistory = false; hold = false; }
 });
-it('长历史走宿主虚拟行，切换旁听同步清除旧正文和翻页动作', () => {
+it('长历史走宿主虚拟行，切换旁听只收起翻页入口，复用原来的行', () => {
   const viewport = document.body.appendChild(document.createElement('div'));
   Object.defineProperties(viewport, {
     clientHeight: {value:336}, offsetHeight: {value:336}, offsetWidth: {value:700},
@@ -419,14 +419,14 @@ it('长历史走宿主虚拟行，切换旁听同步清除旧正文和翻页动�
     const rows = Array.from({length:150}, (_, i) => ({
       id:`msg-${i}`, role:'assistant' as const, text:`私人回答 ${i}`, label:'Bot', at:'10:01:02',
     }));
-    history.update(rows, true, false);
+    history.update(rows, true);
     const visible = viewport.querySelectorAll('[data-index] [data-message-id]');
     expect(visible.length).toBeGreaterThan(0);
     expect(visible.length).toBeLessThan(rows.length);
-    history.update([{id:'public', role:'notice', text:'共同讨论', label:'发言人', at:'10:03:04'}], false, true);
-    expect(viewport.textContent).toContain('共同讨论');
-    expect(viewport.textContent).not.toContain('私人回答');
-    expect(viewport.querySelector('button,[data-index]')).toBeNull();
+    history.update([...rows,{id:'public', role:'notice', text:'共同讨论', label:'发言人', at:'10:03:04'}], false);
+    expect(viewport.querySelector('[data-index] [data-message-id]')).toBe(visible[0]);
+    expect(viewport.textContent).toContain('私人回答');
+    expect(viewport.textContent).not.toContain('加载更早的对话');
   } finally { history.close(); height.mockRestore(); viewport.remove(); }
 });
 it('从宿主列表回查指定的通话消息，打开核对不发起推理', async () => {

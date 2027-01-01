@@ -108,6 +108,9 @@ pub(super) struct Chat {
     lease: Option<File>,
     running: Option<Running>,
     models: Vec<HostModel>,
+    selected_voice_model: Option<String>,
+    #[cfg(test)]
+    replay_endpoint: Option<tiangong_llm::ModelEndpoint>,
     turn: u64,
     usage: Value,
     preview_id: String,
@@ -118,6 +121,7 @@ pub(super) struct Chat {
     failed: bool,
     cancelled: bool,
     pending: bool,
+    unsent_voice: Vec<tiangong_types::Message>,
     anchor: Option<String>,
 }
 impl Drop for Chat {
@@ -128,6 +132,21 @@ impl Drop for Chat {
     }
 }
 impl Chat {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn replay_model(&mut self, root: PathBuf, uri: String) -> Result<()> {
+        self.root = Some(root);
+        self.acquire_storage()?;
+        self.models.push(serde_json::from_value(
+            json!({"id":"test","name":"test","is_default":true}),
+        )?);
+        self.replay_endpoint = Some(tiangong_llm::ModelEndpoint {
+            base_url: uri,
+            model: "test".into(),
+            api_key: "test".into(),
+            ..Default::default()
+        });
+        Ok(())
+    }
     pub(super) fn storage(&self) -> Result<&std::path::Path> {
         ensure!(self.lease.is_some(), "请先打开中枢");
         self.root.as_deref().context("缺少私有会话目录")
@@ -196,6 +215,65 @@ impl Chat {
         };
         Ok(json!({"history":rows,"before":cursor}))
     }
+    // Only authenticated, private final turns rejected before Core delivery.
+    // Notice rows are display-only; never retry them as agent input.
+    pub(super) fn retain_unsent(&mut self, args: &Value, ctrl: &super::Control, revision: u32) {
+        use std::sync::atomic::Ordering;
+        let scene = self.scene.lock().unwrap();
+        if self.lease.is_none()
+            || scene.public()
+            || !scene.in_call
+            || scene.transcribe
+            || args["isolated"] == true
+            || args["epoch"] != scene.epoch
+            || args["voice_source"]["call_id"] != ctrl.call_id
+            || ctrl.listen_only.load(Ordering::Acquire)
+            || ctrl.mic_muted.load(Ordering::Acquire)
+            || !ctrl.running()
+            || ctrl.input_revision.load(Ordering::Acquire) != revision
+            || ctrl.player.lock().unwrap().turn != args["audio_turn"].as_u64().unwrap_or_default()
+        {
+            return;
+        }
+        let Some(text) = args["text"]
+            .as_str()
+            .filter(|t| !t.trim().is_empty() && t.len() <= 65536)
+        else {
+            return;
+        };
+        drop(scene);
+        if self.unsent_voice.len() >= 32 {
+            ctrl.notice("本机待保存语音已满，本句未保存");
+            return;
+        }
+        let mut source = args["voice_source"].clone();
+        source["unsent"] = json!(true);
+        self.unsent_voice.push(
+            tiangong_types::Message::new(tiangong_types::MessageRole::Notice, text)
+                .with_render(Some(crate::scene::voice_render(source))),
+        );
+        self.flush_voice();
+    }
+    fn flush_voice(&mut self) {
+        if self.unsent_voice.is_empty()
+            || self.pending
+            || self.attention.maintenance
+            || tiangong_core::shared_runtime::is_running(BOT_SESSION_ID)
+        {
+            return;
+        }
+        if let Some(root) = &self.root
+            && self.lease.is_some()
+        {
+            if Session::append_display_messages(root, BOT_SESSION_ID, self.unsent_voice.clone())
+                .is_ok()
+            {
+                self.unsent_voice.clear();
+            } else {
+                self.attention.notice = "未发送语音写入失败，稍后重试".into();
+            }
+        }
+    }
     fn completed(&mut self) {
         self.attention.idle_since = (!self.cancelled).then(std::time::Instant::now);
         if !self.cancelled
@@ -222,6 +300,13 @@ impl Chat {
         if let Some(n) = self.narrator.as_mut() {
             n.wait_for_final();
         }
+    }
+    pub(super) fn voice_model(&self, args: &Value) -> Option<HostModel> {
+        let id = self.selected_voice_model.as_ref()?;
+        self.models
+            .iter()
+            .find(|m| args["model"] == *id && m.id == *id)
+            .cloned()
     }
     pub(super) fn interruptible(&self) -> bool {
         self.has_pending_reply()
@@ -524,6 +609,13 @@ impl Chat {
             view["briefing"] = json!(self.attention.briefing.is_some());
             return Ok(view);
         }
+        self.selected_voice_model = if view["missing_model"] == true {
+            None
+        } else {
+            selected
+                .cloned()
+                .or_else(|| view["default_model"].as_str().map(str::to_owned))
+        };
         self.models = entries;
         view["history"] = json!([]);
         view["reports_saved"] = json!(self.attention.reports_saved());
@@ -631,6 +723,7 @@ impl Chat {
                 &root.join("chat-preferences.json"),
                 &serde_json::to_vec(&(id, effort))?,
             )?;
+            self.selected_voice_model = Some(id.to_owned());
             self.models = entries;
             if self.attention.briefing.is_some() {
                 self.briefing = Default::default();
@@ -704,7 +797,14 @@ impl Chat {
                 .iter()
                 .find(|m| m.id == model)
                 .context("请重新选择天工模型")?;
+            #[cfg(not(test))]
             let provider = host_model::resolve(Some(model)).await?;
+            #[cfg(test)]
+            let provider = if self.replay_endpoint.is_some() {
+                selected.clone()
+            } else {
+                host_model::resolve(Some(model)).await?
+            };
             if let Some((ctrl, revision)) = spoken_guard {
                 use std::sync::atomic::Ordering;
                 ensure!(
@@ -749,6 +849,12 @@ impl Chat {
             }
             let model_id = provider.id.clone();
             let binding = tiangong_llm::ModelBinding::from(provider);
+            #[cfg(test)]
+            let binding = self
+                .replay_endpoint
+                .clone()
+                .map(tiangong_llm::ModelBinding::from)
+                .unwrap_or(binding);
             let effort: ReasoningEffort = serde_json::from_value(args["effort"].clone())
                 .map_err(|_| anyhow::anyhow!("无效思考强度"))?;
             ensure!(
@@ -853,6 +959,48 @@ mod speech_tests {
     use crate::{Control, Worker, narration::Narrator};
     use std::sync::atomic::Ordering;
 
+    #[tokio::test]
+    async fn private_voice_rejected_before_delivery_is_display_only_after_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _primary = crate::PRIMARY_TEST.lock().await;
+        let (mut chat, w, _rx) = call("off", 4);
+        chat.root = Some(dir.path().to_owned());
+        chat.acquire_storage()?;
+        let bot = crate::Bot {
+            scene: chat.scene.clone(),
+            ..Default::default()
+        };
+        let ctrl = w.ctrl.clone();
+        let epoch = bot.scene.lock().unwrap().epoch;
+        *bot.voice.lock().await = Some(w);
+        *bot.chat.lock().await = chat;
+        let turn = ctrl.player.lock().unwrap().begin();
+        let args = json!({"spoken":true,"epoch":epoch,"voice_owner":"call","audio_turn":turn,"text":"你能听见我的声音吗？"});
+        *ctrl.accepted.lock().unwrap() = Some((
+            turn,
+            epoch,
+            args["text"].as_str().unwrap().into(),
+            json!({"call_id":ctrl.call_id,"ms":91,"speaker":"me"}),
+        ));
+        let mut forged = args.clone();
+        forged["text"] = json!("错误定稿");
+        assert!(bot.handle("chat_send", forged).await.is_err());
+        assert!(!dir.path().join("sessions/primary.json").exists());
+        assert!(bot.handle("chat_send", args.clone()).await.is_err());
+        assert!(bot.handle("chat_send", args).await.is_err());
+        bot.handle("stop", json!({"owner":"call"})).await?;
+        drop(bot);
+        let stored =
+            Session::load_from_storage(dir.path(), BOT_SESSION_ID).map_err(anyhow::Error::msg)?;
+        assert!(stored.context().is_empty());
+        let history = Chat::history(&stored, None)?;
+        let rows = history["history"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["voice"]["unsent"], true);
+        assert_eq!(rows[0]["voice"]["call_id"], ctrl.call_id);
+        assert_eq!(rows[0]["text"], "你能听见我的声音吗？");
+        Ok(())
+    }
     #[test]
     fn attachment_speech_is_automatic_only_for_current_local_personal_turn() {
         let mut scene = crate::scene::Scene::default();

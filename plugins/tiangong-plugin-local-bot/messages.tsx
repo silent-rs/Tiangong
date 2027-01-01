@@ -107,8 +107,8 @@ export function mountHistory(viewport: HTMLElement, activate: MessageSource['act
   hostStyles(viewport);
   const root = createRoot(viewport);
   return {
-    update(rows: Row[], more: boolean, isolated: boolean) {
-      flushSync(() => root.render(<History key={String(isolated)} viewport={viewport} activate={activate}
+    update(rows: Row[], more: boolean) {
+      flushSync(() => root.render(<History viewport={viewport} activate={activate}
         more={more ? earlier : undefined} rows={rows.map(r => ({id:String(r.id), role:r.role, text:String(r.text),
           at:String(r.at || ''), label:String(r.label), badge:r.badge && String(r.badge),
           action:r.action && String(r.action), report:r.report, streaming:!!r.streaming}))} />));

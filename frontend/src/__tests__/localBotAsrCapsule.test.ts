@@ -730,6 +730,17 @@ it('原生播报不向 Sidecar 重发正文；本地挂断不请求模型', asyn
   expect(get('#calls').hidden).toBe(true);
   expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_send')).toHaveLength(1);
 });
+it('插话判断默认关闭，只有用户操作才保存授权',async()=>{
+  vi.useFakeTimers();
+  const call=vi.fn(async (_op:string,args:string)=>JSON.stringify({config:{tts:'voxcpm4',...JSON.parse(args)},packs:[{id:'voxcpm4',ready:true}]}));
+  const get=await mountSettings(call);
+  const judge=get('#judge-barge') as HTMLInputElement;
+  expect(judge.checked).toBe(false);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.voice_save')).toBe(false);
+  judge.click();await vi.advanceTimersByTimeAsync(0);
+  expect(judge.checked).toBe(true);
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.voice_save').map(([,args])=>JSON.parse(args))).toEqual([{judge_barge:true}]);
+});
 it('仅本地转写不会因为已配置模型而向模型发消息', async () => {
   const { get, call, voice, push } = await mountCall(false,true);
   voice();
@@ -742,6 +753,48 @@ it('仅本地转写不会因为已配置模型而向模型发消息', async () =
 });
 
 const sensed = (epoch: number, group = false) => ({epoch,group,isolated:group,label:group?'讨论 · 旁听':'普通对话',reason:group?'连续交替发言':'正常交流',sensing:true,can_send:false});
+it.each([false,true])('普通、旁听、会议和纠正复用消息行，旧事件不追加，挂断清除临时转写（原生 %s）',async native=>{
+  const {get,push,call,voice}=await mountCall(false,true,true,[
+    {id:'q',role:'user',text:'已显示的问题'},{id:'a',role:'bot',text:'已显示的回答'},
+  ],false,native?{}:undefined);
+  const list=get('#history');
+  const rows=()=>Array.from(list.querySelectorAll<HTMLElement>('[data-message-id]'));
+  const original=rows();
+  expect(original).toHaveLength(2);
+  Object.defineProperties(list,{scrollHeight:{value:1800},clientHeight:{value:320}});
+  list.scrollTop=260;list.dispatchEvent(new Event('scroll'));
+  await push({scene:sensed(4,true),epoch:4,kind:'transcript',rows:[['S1','旁听定稿']]});
+  const spoken=rows()[2];
+  expect(spoken.textContent).toContain('旁听定稿');
+  await push({scene:{...sensed(5,true),meeting:true,label:'会议 · 旁听'}});
+  await push({scene:sensed(6)});
+  await push({epoch:4,kind:'transcript',rows:[['S1','过期发言']]});
+  expect(list.scrollTop).toBe(260);
+  expect(rows()).toHaveLength(3);
+  [...original,spoken].forEach((node,i)=>expect(rows()[i]).toBe(node));
+  expect(list.textContent).not.toContain('过期发言');
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send'||op==='sidecar.chat_history')).toBe(false);
+  if(native) await push({kind:'ended'}); else voice();
+  expect(rows()).toHaveLength(2);
+  expect(rows()[0]).toBe(original[0]);
+});
+it('切换后保留已展示的临时回答，不拼接过期正文，也不重发',async()=>{
+  const {get,push,send,call,responses}=await mountCall(false,true);
+  const scene=sensed(3,true);
+  await push({scene});
+  responses.push({scene,busy:true,text:'已经收到的部分'});
+  await send('公开提问');
+  await vi.advanceTimersByTimeAsync(0);
+  const answer=get('#history .entry:last-child');
+  expect(answer.textContent).toContain('已经收到的部分');
+  responses.push({scene,busy:false,text:'迟到的正文'});
+  await push({scene:sensed(4)});
+  await vi.advanceTimersByTimeAsync(120);
+  expect(get('#history .entry:last-child')).toBe(answer);
+  expect(answer.textContent).toContain('已经收到的部分');
+  expect(get('#history').textContent).not.toContain('迟到的正文');
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_send')).toHaveLength(1);
+});
 it('不重启通话即可显示自动状态、理由和接管入口；过时代次不能覆盖新状态',async()=>{
   const {get,push,call}=await mountCall(false,true);
   await push({scene:sensed(2)});
@@ -753,7 +806,7 @@ it('不重启通话即可显示自动状态、理由和接管入口；过时代�
   call.mockResolvedValueOnce(JSON.stringify(sensed(4)));
   get('.scene-actions button').click();await vi.advanceTimersByTimeAsync(0);
   expect(get('#mode span').textContent).toBe('普通对话');
-  expect(get('#history').textContent).not.toContain('旁听发言');
+  expect(get('#history').textContent).toContain('旁听发言');
   expect(call.mock.calls.filter(([op])=>op==='sidecar.start')).toHaveLength(1);
   expect(call.mock.calls.some(([op])=>op==='sidecar.stop')).toBe(false);
 });
@@ -762,7 +815,10 @@ it.each(['正常续接','挂断','静音','状态变化'])('插话时等原回�
   const scene=sensed(2);await push({scene});
   await send('原问题');await vi.advanceTimersByTimeAsync(0);
   await push({scene,epoch:2,kind:'barge',turn:32});
-  await push({scene,epoch:2,kind:'input',turn:33,text:'等一下，改到周五'});
+  await push({scene,audio:{mic_online:true,speaker_online:true,phase:1,paused:true,playback_status:'已暂停 · 正在听你说'}});
+  expect(get('#phase').textContent).toBe('已暂停 · 正在听你说');
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_cancel')).toBe(false);
+  await push({scene,epoch:2,kind:'input',turn:33,replaces:7,text:'等一下，改到周五'});
   expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_cancel')).toHaveLength(1);
   if(action==='挂断')get('#hangup').click();
   if(action==='静音')get('#mic').click();
@@ -780,11 +836,11 @@ it('会议主持提醒只更新状态，不会把控制语句再当成普通消�
   expect(call.mock.calls.some(([op])=>op==='sidecar.chat_poll')).toBe(false);
 });
 
-it('会议记录需要单独确认，公开状态隐藏私人历史与任务，不自动保存',async()=>{
+it('会议记录仍需单独确认，模式不切换列表，任务入口受限',async()=>{
   const {get,push,call}=await mountCall(false,true);
   const scene={...sensed(6,true),meeting:true,label:'会议 · 旁听',notes:{requested:true,active:false,count:0}};
   await push({scene});
-  expect(get('#history').hasAttribute('data-isolated')).toBe(true);
+  expect(get('#history').hasAttribute('data-isolated')).toBe(false);
   expect((get('#tasks') as HTMLButtonElement).disabled).toBe(true);
   get('#mode').click();
   const record=get('#scene-notes button:last-child');record.click();
@@ -811,6 +867,12 @@ it('双人讨论默认只传点名当句，能切换为只旁听', async () => {
   expect(jobs).toEqual([expect.objectContaining({spoken:true,epoch:3,audio_turn:21,text})]);
   await vi.advanceTimersByTimeAsync(200);
   expect(get('#history').textContent).toContain('示例回答');
+  const question=get('#history [data-user]');
+  expect(question.textContent).toContain('发言人 2 · @天工');
+  get('#signal').click();
+  const name=get('#people [data-person=S2] input') as HTMLInputElement;
+  name.value='小林'; name.dispatchEvent(new Event('change'));
+  expect(question.textContent).toContain('小林 · @天工');
   get('#mode').click();
   expect(get('#scene-privacy').textContent).toContain('只发送点名当句');
   const stop = Array.from(get('.scene-actions').querySelectorAll('button')).find(b=>b.textContent==='只旁听，不发送提问')!;
@@ -856,8 +918,10 @@ it('会议核对按原句纠正，重确认后只发整理请求，不让模型�
   expect(sends()[0]).toMatchObject({share_notes:true,confirmed:true,epoch:10,model:'key:test',text:'整理会议材料'});
   expect(sends()[0].native_speech).toBeUndefined();expect(replies()).toHaveLength(0);
   expect(get('#history').textContent).toContain('小林负责验收');
+  const answer=get('#history .entry:last-child');
   await push({scene:sensed(11)});
-  expect(get('#history').textContent).not.toContain('小林负责验收');
+  expect(get('#history .entry:last-child')).toBe(answer);
+  expect(answer.textContent).toContain('小林负责验收');
 });
 
 it('自然通话只在用户标记后记住本人或经同意的同事，匹配不覆盖本场更正',async()=>{
@@ -1051,7 +1115,7 @@ it('普通任务回报无需打开任务面板，重开、增量、重复轮询�
   expect(history.querySelector('[data-message-id="report-second"]')?.textContent).toContain('<b>项目依赖缺失</b>');
   expect(history.querySelector('b')).toBeNull();
   await push({scene:{epoch:4,isolated:true,meeting:true,label:'会议'}});
-  expect(history.textContent).not.toContain('图片统计');
+  expect(history.textContent?.match(/图片统计/g)).toHaveLength(1);
   reports.unshift({id:'third',text:'任务出错：构建未通过',at:'2026-01-01 12:04:00'});
   await vi.advanceTimersByTimeAsync(1500);
   expect(history.textContent).not.toContain('构建未通过');
@@ -1069,7 +1133,8 @@ it('私人追问返回本机回报，语音镜像不重复提交，过期回报�
   await push({kind:'report_reply',epoch:3,text:'最近一条回报：文件统计 23 个'});
   expect(get('#history').textContent).toContain('文件统计 23 个');
   await push({kind:'report_reply',epoch:3,text:'迟到的私密回报',scene:{epoch:4,isolated:true,label:'会议'}});
-  expect(get('#history').textContent).not.toContain('回报');
+  expect(get('#history').textContent).toContain('文件统计 23 个');
+  expect(get('#history').textContent).not.toContain('迟到的私密回报');
   expect(call.mock.calls.filter(([op])=>op==='sidecar.chat_send')).toHaveLength(1);
 });
 
@@ -1097,8 +1162,8 @@ it('工作区任务卡显示可信来源、状态和结论，同名项目只在�
   expect(panel('other').querySelector('.report-key')?.textContent).toBe('#22222222');
   expect(panel('image').querySelector('.report-key')).toBeNull();
   await push({scene:{epoch:4,isolated:true,meeting:true,label:'会议'}});
-  expect(get('#history .task-report')).toBeNull();
-  expect(get('#history').textContent).not.toContain('leeuwen-images');
+  expect(get('#history').querySelectorAll('.task-report')).toHaveLength(4);
+  expect(panel('image').textContent).toContain('leeuwen-images');
   await push({scene:{epoch:5,isolated:false,label:'普通对话'}});
   expect(get('#history').querySelectorAll('.task-report')).toHaveLength(4);
 });
@@ -1121,14 +1186,15 @@ it('语音回报从 Message 历史恢复，重连时不重复显示卡片、追�
   expect(list.textContent?.match(/最近一条回报/g)).toHaveLength(1);
   expect(list.querySelectorAll('[data-message-id]')).toHaveLength(3);
   await push({scene:{epoch:4,isolated:true,meeting:true,label:'会议'}});
-  expect(list.textContent).not.toContain('55');
+  expect(list.querySelectorAll('[data-message-id]')).toHaveLength(3);
+  expect(list.textContent).toContain('55');
   await push({scene:{epoch:5,isolated:false,label:'普通对话'}});
   expect(list.querySelectorAll('[data-message-id]')).toHaveLength(3);
   expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
   expect(replies()).toEqual([]);
 });
 
-it('同一张任务卡可后到一条模型汇报，重复轮询不重播，公共场景隐藏',async()=>{
+it('同一张任务卡可后到一条模型汇报，重复轮询不重播，切换场景保留已显示内容',async()=>{
   const reports=[{id:'one',at:'2026-01-01 12:00:00',text:'任务完成：目录里 55 张'}];
   const briefings:object[]=[];
   const {get,push,replies,call}=await mountCall(false,true,true,[],false,{reports,briefings});
@@ -1140,7 +1206,8 @@ it('同一张任务卡可后到一条模型汇报，重复轮询不重播，公�
   expect(history.textContent).toContain('中枢汇报');
   expect(history.textContent).toContain('图片清点好了');
   await push({scene:{epoch:4,isolated:true,label:'会议'}});
-  expect(history.textContent).not.toContain('55');
+  expect(history.textContent).toContain('图片清点好了');
+  expect(history.querySelectorAll('.task-report')).toHaveLength(1);
   expect(replies()).toEqual([]);
   expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
 });
@@ -1159,4 +1226,39 @@ it('主动汇报独立授权并绑定设置中的模型，保存失败恢复',as
   expect(JSON.parse(call.mock.calls.at(-1)![1])).toEqual({enabled:true,model:'key:b'});
   box.click();await vi.advanceTimersByTimeAsync(0);
   expect(box.checked).toBe(true);
+});
+
+it('单人语音按用户消息显示，回执可补丢失的定稿但不重复提交，挂断后仍可见',async()=>{
+  const {get,push,call,responses}=await mountCall(false,true,true,[],false,{});
+  responses.push({busy:false,text:'能听见。'});
+  await push({kind:'voice_turn',epoch:3,turn:1,at:10,text:'你能听见我吗？',isolated:false});
+  await push({kind:'transcript',epoch:3,rows:[['me','你能听见我吗？']],addressed:true,at:10});
+  await push({kind:'transcript',epoch:3,rows:[['S1','下一句']],addressed:true,at:20});
+  await push({kind:'voice_unsent',epoch:3,at:20});
+  await push({kind:'ended'});
+  const users=get('#history').querySelectorAll('[data-user]');
+  expect(users).toHaveLength(2);
+  expect(users[0].textContent).toContain('你能听见我吗？');
+  expect(users[1].textContent).toContain('语音 · 未发送');
+  expect(get('#history').textContent).toContain('能听见。');
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+});
+it('重连只恢复本次通话的未发送消息一次，切模式不清空',async()=>{
+  const history=[{id:'stored',role:'voice',text:'本地保留',voice:{call_id:'abc',ms:44,unsent:true}}];
+  const {get,push}=await mountCall(false,true,true,history,false,{resume:true});
+  await push({kind:'transcript',epoch:3,at:44,addressed:true,rows:[['me','本地保留']]});
+  expect(get('#history').textContent?.match(/本地保留/g)).toHaveLength(1);
+  expect(get('#history [data-user]').textContent).toContain('未发送');
+  await push({scene:sensed(4,true)});
+  expect(get('#history').textContent?.match(/本地保留/g)).toHaveLength(1);
+});
+
+it('半双工在分段间隔和尾音保护期间不提前提示等待发言', async () => {
+  const {get,push}=await mountCall(false,true);
+  for(const playback_status of ['正在播报','等待续播','等待回声消退',null]) {
+    await push({audio:{mic_online:true,speaker_online:true,phase:0,output:0,aec:false,playback_status}});
+    expect(get('#phase').textContent).toBe(playback_status ?? '等待发言');
+  }
+  await push({audio:{mic_online:true,phase:1}});
+  expect(get('#phase').textContent).toBe('检测到发言');
 });

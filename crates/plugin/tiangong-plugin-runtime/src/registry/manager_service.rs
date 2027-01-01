@@ -29,6 +29,14 @@ pub fn register_dispatch(dispatch: &Arc<SessionDispatch>) -> Result<()> {
         .set(Arc::downgrade(dispatch))
         .map_err(|_| anyhow::anyhow!("会话派工已注册"))
 }
+/// 桌面新会话的实时默认目录。只读元数据，不创建会话、不读取目录内容。
+pub type DefaultWorkspace = dyn Fn() -> Result<String> + Send + Sync;
+static DEFAULT_WORKSPACE: OnceLock<Weak<DefaultWorkspace>> = OnceLock::new();
+pub fn register_default_workspace(read: &Arc<DefaultWorkspace>) -> Result<()> {
+    DEFAULT_WORKSPACE
+        .set(Arc::downgrade(read))
+        .map_err(|_| anyhow::anyhow!("默认工作区查询已注册"))
+}
 const PERMISSION: &str = "core.manager";
 impl RegistrySidecarEvents {
     // 握手和每次反向调用使用同一个整体权限，不按方法拆分授权。
@@ -74,6 +82,16 @@ impl RegistrySidecarEvents {
         let action = args["action"].as_str().context("缺少操作")?;
         let key = args["work_id"].as_str().context("缺少查询条件")?;
         ensure!(key.len() <= 1024, "查询条件过长");
+        if method == "manager.work" && action == "default_workspace" {
+            ensure!(key.is_empty(), "默认工作区查询不接受筛选条件");
+            let read = DEFAULT_WORKSPACE
+                .get()
+                .and_then(Weak::upgrade)
+                .context("桌面默认工作区不可用")?;
+            let path = read()?;
+            ensure!(!path.trim().is_empty(), "未设置默认工作区");
+            return Ok(json!({"default_workspace":path}));
+        }
         if method == "manager.work" && action == "models" {
             let config = tiangong_config::io::load_models_config_at(manager.storage_root());
             let mut keys = config.models.keys().collect::<Vec<_>>();
@@ -624,6 +642,15 @@ mod tests {
             peer.manager_call(&id, "manager.control", cancel.clone())
                 .is_err()
         );
+        let default_dir = json!({"action":"default_workspace","work_id":""});
+        let current = Arc::new(std::sync::Mutex::new(String::from("/example/first")));
+        let source = current.clone();
+        let read: Arc<DefaultWorkspace> = Arc::new(move || Ok(source.lock().unwrap().clone()));
+        register_default_workspace(&read).unwrap();
+        assert!(
+            peer.manager_call(&id, "manager.work", default_dir.clone())
+                .is_err()
+        );
         peer.permissions.push(PERMISSION.into());
         update(|p| p.manifest.permissions.push(PERMISSION.into()));
         assert!(!peer.offers_core_manager(&id));
@@ -635,6 +662,29 @@ mod tests {
                 .push(PERMISSION.into())
         });
         assert!(peer.offers_core_manager(&id));
+        for path in ["/example/first", "/example/second"] {
+            *current.lock().unwrap() = path.into();
+            assert_eq!(
+                peer.manager_call(&id, "manager.work", default_dir.clone())
+                    .unwrap(),
+                json!({"default_workspace":path})
+            );
+        }
+        assert!(dispatch_rx.try_recv().is_err());
+        assert!(
+            peer.manager_call(
+                &id,
+                "manager.work",
+                json!({"action":"default_workspace","work_id":"/other"})
+            )
+            .is_err()
+        );
+        current.lock().unwrap().clear();
+        assert!(
+            peer.manager_call(&id, "manager.work", default_dir.clone())
+                .is_err()
+        );
+        *current.lock().unwrap() = "/example/third".into();
         assert!(
             peer.manager_call(
                 &id,
@@ -714,6 +764,7 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap(), ("task".into(), action.to_owned()));
         }
         update(|p| p.enabled = false);
+        assert!(peer.manager_call(&id, "manager.work", default_dir).is_err());
         assert!(peer.manager_call(&id, "manager.control", cancel).is_err());
         assert!(rx.try_recv().is_err());
         assert!(!peer.is_current_instance(&id, &manager));

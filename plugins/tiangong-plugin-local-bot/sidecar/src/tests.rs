@@ -153,6 +153,13 @@ async fn protocol_and_lease() {
     for i in 0..100 {
         ctrl.preview(i.to_string());
     }
+    ctrl.input_level.store(180, Ordering::Release);
+    ctrl.emit(json!({"kind":"notice"}));
+    let idle = bot.handle("poll", owner.clone()).await.unwrap();
+    assert_eq!(idle["audio"]["input"], 0);
+    assert_eq!(idle["audio"]["phase"], 0);
+    ctrl.activity.store(1, Ordering::Release);
+    ctrl.preview("99".into());
     ctrl.input_level.store(42, Ordering::Release);
     ctrl.output_level.store(55, Ordering::Release);
     ctrl.emit(json!({"kind":"ready"}));
@@ -223,25 +230,31 @@ fn native_endpoints() -> Result<()> {
     println!("full={full} half={half}");
     assert!(full >= 0.8 && half <= 0.4);
     let mut vad = speech::Listener::new(&root())?;
-    for ms in [128, 192, 600] {
+    for ms in [128, 192, 600, 1400] {
         let mut x = wav("interrupt");
         x.truncate(ms * 16);
-        x.extend([0.; 12000]);
+        x.extend([0.; 20000]);
         let mut events = vec![];
         for (i, block) in x.as_chunks::<512>().0.iter().enumerate() {
             let d = vad.feed(block, true)?;
             if d.start {
                 events.push(("candidate", (i + 1) * 32))
             }
-            if d.interrupt {
+            if d.sustained {
                 events.push(("cancel", (i + 1) * 32))
+            }
+            if d.audio.is_some() {
+                events.push(("decode", (i + 1) * 32));
             }
             if d.discarded {
                 events.push(("discard", (i + 1) * 32))
             }
         }
         println!("{ms} {events:?}");
-        if ms < 250 {
+        if ms == 600 {
+            assert!(events.iter().any(|(kind, _)| *kind == "decode"));
+        }
+        if ms < 832 {
             assert!(!events.iter().any(|(kind, _)| *kind == "cancel"));
         } else {
             assert!(events.iter().any(|(kind, _)| *kind == "cancel"));
@@ -356,7 +369,7 @@ fn native_echo() -> Result<()> {
                     + 0.12 * delayed(delay + 13)
                     + 0.75 * near.get(t.wrapping_sub(96000)).copied().unwrap_or_default();
             }
-            let out = e.process(&r, &m, delay as i32)?;
+            let out = e.process(&r, &m, delay as i32, false)?;
             if (100..500).contains(&i) {
                 energy += m.iter().map(|v| v * v).sum::<f32>();
                 rest += out.iter().map(|v| v * v).sum::<f32>();
@@ -368,8 +381,8 @@ fn native_echo() -> Result<()> {
         let mut events = vec![];
         for (i, x) in clean.as_chunks::<512>().0.iter().enumerate() {
             let d = vad.feed(x, true)?;
-            if d.start || d.interrupt {
-                events.push((i * 32, d.interrupt));
+            if d.start || d.sustained {
+                events.push((i * 32, d.sustained));
             }
         }
         println!("{delay}ms echo attenuation {erle}dB events {events:?}");
@@ -751,7 +764,7 @@ fn native_ambient_does_not_create_overlap() -> Result<()> {
             at += Duration::from_millis(32);
             pipe.feed(&ctrl, block, at, 0)?;
         }
-        pipe.route(&ctrl, vec![("S?".into(), " …… ".into())], 0)?;
+        pipe.route(&ctrl, vec![("S?".into(), " …… ".into())], 0, None)?;
         let after = ctrl.scene.lock().unwrap().view();
         assert_eq!(after["epoch"], scene["epoch"]);
         assert_eq!(after["label"], scene["label"]);
@@ -765,7 +778,7 @@ fn native_ambient_does_not_create_overlap() -> Result<()> {
             );
         }
     }
-    pipe.route(&ctrl, vec![("重叠".into(), String::new())], 0)?;
+    pipe.route(&ctrl, vec![("重叠".into(), String::new())], 0, None)?;
     assert!(ctrl.scene.lock().unwrap().public());
     Ok(())
 }
@@ -782,10 +795,39 @@ fn native_playback_noise_and_real_barge() -> Result<()> {
         .resample(&speech, true);
     let args = json!({"commands":true});
     let mut pipe = Pipeline::new(&root(), &args)?;
-    let (ctrl, mut rx) = control();
+    let (mut ctrl, mut rx) = control();
+    allow_replay(&mut ctrl);
     ctrl.scene.lock().unwrap().begin(&args);
     ctrl.speaker_online.store(true, Ordering::Release);
     let mut at = pipe.origin;
+    // 空闲时触发真实 Silero 的低电平背景语音和短促突发也不能冒充输入。
+    let peak = speech.iter().map(|v| v.abs()).fold(0f32, f32::max);
+    let faint: Vec<_> = speech.iter().map(|x| x * 0.019 / peak).collect();
+    let mut probed = false;
+    for clip in [&faint[..], &speech[..3200]] {
+        for block in clip
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .chain(std::iter::repeat_n(&[0.; 512], 48))
+        {
+            at += Duration::from_millis(32);
+            pipe.feed(&ctrl, block, at, 0)?;
+            probed |= pipe.vad.active();
+            assert_eq!(ctrl.activity.load(Ordering::Acquire), 0, "空闲未核实的候选");
+            assert!(
+                ctrl.partial
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            assert!(ctrl.accepted.lock().unwrap().is_none());
+        }
+    }
+    assert!(probed);
+    assert!(rx.try_recv().is_err());
     // 播报启动前已有一段短声触发 VAD，不能等启动后把旧候选当作新输入。
     for block in speech[..3200].as_chunks::<512>().0 {
         at += Duration::from_millis(32);
@@ -798,8 +840,6 @@ fn native_playback_noise_and_real_barge() -> Result<()> {
         pipe.feed(&ctrl, &[0.; 512], at, 0)?;
     }
     // 首段合成等待时、实际播放中，低电平但带音节的背景声都不应抢占。
-    let peak = speech.iter().map(|v| v.abs()).fold(0f32, f32::max);
-    let faint: Vec<_> = speech.iter().map(|x| x * 0.019 / peak).collect();
     for playing in [false, true] {
         if playing {
             assert!(ctrl.enqueue(turn, &vec![0.123; 48000 * 20]));
@@ -860,6 +900,36 @@ fn native_playback_noise_and_real_barge() -> Result<()> {
             Some("barge" | "input" | "transcript")
         ));
     }
+    // 私人对话：确认讲话立即暂停，不能凭时长取消；「等一下，帮我把会议改到下午五点」无需唤醒词。
+    let mut paused = None;
+    for (i, block) in speech.as_chunks::<512>().0.iter().enumerate() {
+        at += Duration::from_millis(32);
+        pipe.feed(&ctrl, block, at, 0)?;
+        let mut p = ctrl.player.lock().unwrap();
+        assert_eq!(p.turn, turn);
+        if p.held {
+            paused.get_or_insert((i + 1) * 32);
+            assert!(pipe.vad.active());
+            assert_frozen(&mut p);
+        }
+    }
+    println!("语音定稿前暂停: {paused:?} ms");
+    assert!(paused.is_some_and(|ms| (832..=1500).contains(&ms)));
+    for _ in 0..50 {
+        at += Duration::from_millis(32);
+        pipe.feed(&ctrl, &[0.; 512], at, 0)?;
+    }
+    let mut actions = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event["kind"].as_str(), Some("input" | "barge" | "command")) {
+            actions.push(event["kind"].clone());
+        }
+    }
+    assert_eq!(actions, vec![json!("input")]);
+    // 公开场景保持原持续发言让出话权的时限。
+    ctrl.scene.lock().unwrap().control("group", 1)?;
+    let turn = ctrl.player.lock().unwrap().begin();
+    assert!(ctrl.enqueue(turn, &vec![0.123; 48000 * 5]));
     let mut interrupted = false;
     for (i, block) in speech.as_chunks::<512>().0.iter().enumerate() {
         at += Duration::from_millis(32);
@@ -891,7 +961,8 @@ fn native_owner_gate() -> Result<()> {
     };
     let args = json!({"commands":true,"sense":true});
     let mut pipe = Pipeline::new(&root(), &args)?;
-    let (ctrl, mut events) = control();
+    let (mut ctrl, mut events) = control();
+    allow_replay(&mut ctrl);
     ctrl.scene.lock().unwrap().begin(&args);
     let d = pipe.diarizer.as_mut().unwrap();
     for i in 0..4 {
@@ -904,21 +975,44 @@ fn native_owner_gate() -> Result<()> {
         .saved(&json!({"mine":true,"confirmed":true}), center)?;
     ctrl.speaker_online.store(true, Ordering::Release);
     let mut at = pipe.origin;
+    let mut holds = vec![];
     let mut replay = |who, n| -> Result<Vec<Value>> {
         let mut audio = vec![0.; 6400];
         audio.extend(clip(who, n)?);
         audio.extend([0.; 25600]);
-        for block in audio.as_chunks::<512>().0 {
+        let mut frozen = false;
+        for (i, block) in audio.as_chunks::<512>().0.iter().enumerate() {
             at += Duration::from_millis(32);
             pipe.feed(&ctrl, block, at, 0)?;
+            let mut p = ctrl.player.lock().unwrap();
+            if p.held {
+                assert_eq!(who, 0, "访客触发暂停");
+                assert_frozen(&mut p);
+                if !frozen && pipe.vad.active() {
+                    println!(
+                        "本人样本 {n} 定稿前暂停（含400ms前导）: {} ms",
+                        (i + 1) * 32
+                    );
+                    holds.push(n);
+                    frozen = true;
+                }
+            }
         }
+        assert!(!ctrl.player.lock().unwrap().held, "定稿后仍在暂停");
         let mut results = vec![];
         while let Ok(e) = events.try_recv() {
             results.push(e);
         }
         Ok(results)
     };
-    let turn = ctrl.player.lock().unwrap().begin();
+    // 「这个修改会影响多少人」：本人直接提问，不需要唤醒词。
+    let question = replay(0, 2)?;
+    assert_eq!(
+        question.iter().filter(|ev| ev["kind"] == "input").count(),
+        1
+    );
+    let accepted = ctrl.accepted.lock().unwrap().clone();
+    let turn = accepted.as_ref().unwrap().0;
     assert!(ctrl.enqueue(turn, &[0.1; 4800]));
     let actionable = |ev: &Value| {
         matches!(
@@ -926,9 +1020,18 @@ fn native_owner_gate() -> Result<()> {
             Some("input" | "barge" | "command" | "transcript")
         )
     };
+    assert!(!replay(0, 3)?.iter().any(actionable));
+    assert_eq!(*ctrl.accepted.lock().unwrap(), accepted);
+    assert_eq!(ctrl.player.lock().unwrap().pcm.len(), 4800);
     for i in 4..8 {
         assert!(!replay(1, i)?.iter().any(actionable));
         assert_eq!(ctrl.player.lock().unwrap().turn, turn, "访客不能打断");
+    }
+    // 即使已核验本人，陈述或与同事交流也不应停播或进入私人对话。
+    for i in [1, 3, 5, 9] {
+        assert!(!replay(0, i)?.iter().any(actionable), "owner aside {i}");
+        assert_eq!(ctrl.player.lock().unwrap().turn, turn);
+        assert!(!ctrl.player.lock().unwrap().pcm.is_empty());
     }
     let owner = replay(0, 6)?;
     assert!(
@@ -955,5 +1058,1122 @@ fn native_owner_gate() -> Result<()> {
         !replay(0, 6)?.iter().any(actionable),
         "档案不可用时不能放行"
     );
+    assert!(holds.contains(&6), "本人插话应在定稿前暂停: {holds:?}");
+    assert!(
+        holds.iter().any(|n| [1, 3, 5, 9].contains(n)),
+        "未覆盖本人旁聊后恢复"
+    );
+    Ok(())
+}
+fn allow_replay(c: &mut Arc<Control>) {
+    c.input_online.store(true, Ordering::Release);
+    Arc::get_mut(c).unwrap().judge = Some(barge::Judge::Replay(|request, tx| {
+        assert!(
+            request.tools.is_empty() && request.messages.len() == 1 && request.session_id.is_none()
+        );
+        tx.send(true).unwrap();
+    }));
+}
+fn assert_frozen(p: &mut Player) {
+    let len = p.pcm.len();
+    assert!(p.held && p.busy() && !p.interrupt.load(Ordering::Acquire));
+    assert_eq!(p.next(), None);
+    assert_eq!(p.pcm.len(), len);
+    assert!(
+        p.stall_reason(Instant::now() + Duration::from_secs(5), true)
+            .is_none()
+    );
+}
+#[test]
+fn speech_pause_preserves_samples_and_never_restores_a_replaced_turn() {
+    let (c, _events) = control();
+    c.speaker_online.store(true, Ordering::Release);
+    let t = c.player.lock().unwrap().begin();
+    assert!(c.enqueue(t, &[0.1, 0.2, 0.3]));
+    assert_eq!(c.player.lock().unwrap().next(), Some(0.1));
+    let pause = SpeechHold::acquire(&c, t).unwrap();
+    c.check_output(Instant::now() + Duration::from_secs(6));
+    assert!(c.enqueue(t, &[0.4, 0.5]));
+    c.player.lock().unwrap().finish_segment(t, false);
+    assert_frozen(&mut c.player.lock().unwrap());
+    drop(pause);
+    for v in [0.2, 0.3, 0.4, 0.5] {
+        assert_eq!(c.player.lock().unwrap().next(), Some(v));
+    }
+    let t = c.player.lock().unwrap().begin();
+    let pause = SpeechHold::acquire(&c, t).unwrap();
+    let next = c.player.lock().unwrap().begin();
+    assert!(c.enqueue(next, &[0.6]));
+    let current = SpeechHold::acquire(&c, next).unwrap();
+    drop(pause);
+    assert_frozen(&mut c.player.lock().unwrap());
+    c.player.lock().unwrap().cancel();
+    drop(current);
+    assert!(!c.player.lock().unwrap().busy());
+}
+#[test]
+#[ignore = "local Qwen ASR and synthetic 16 kHz mono PCM16 clips; no devices"]
+fn native_backchannel_replay() -> Result<()> {
+    let base = PathBuf::from(std::env::var_os("LOCAL_BOT_BARGE_CLIPS").unwrap());
+    let args = json!({"commands":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (mut ctrl, mut rx) = control();
+    allow_replay(&mut ctrl);
+    ctrl.scene.lock().unwrap().begin(&args);
+    ctrl.speaker_online.store(true, Ordering::Release);
+    let mut at = pipe.origin;
+    let mut mismatches = vec![];
+    // Tingting 170 wpm: 嗯嗯、对对对、哦哦哦、好的好的、嗯嗯嗯嗯、啊啊、
+    // 嗯等一下先别说了、不对重新算一下、等一下、请把时间改到明天下午、对对不对刚才说错了。
+    for i in 0..11 {
+        let mut wav = hound::WavReader::open(base.join(format!("{i}.wav")))?;
+        let mut audio = vec![0.; 6400];
+        audio.extend(wav.samples::<i16>().map(|v| v.unwrap() as f32 / 32768.));
+        audio.extend([0.; 25600]);
+        let turn = ctrl.player.lock().unwrap().begin();
+        assert!(ctrl.enqueue(turn, &vec![0.123; 48000 * 6]));
+        let mut stopped = None;
+        let start = Instant::now();
+        for (j, frame) in audio.as_chunks::<512>().0.iter().enumerate() {
+            at += Duration::from_millis(32);
+            pipe.feed(&ctrl, frame, at, 0)?;
+            let mut p = ctrl.player.lock().unwrap();
+            if p.turn != turn {
+                stopped.get_or_insert(((j + 1) * 32, start.elapsed().as_millis()));
+            } else if p.held {
+                assert_frozen(&mut p);
+            } else {
+                assert!((0..1536).all(|_| p.next() == Some(0.123)));
+            }
+        }
+        let mut actions = vec![];
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev["kind"].as_str(),
+                Some("barge" | "command" | "input" | "transcript")
+            ) {
+                actions.push(ev["kind"].clone());
+            }
+        }
+        println!("clip={i} stopped={stopped:?} events={actions:?}");
+        let barges = actions.iter().filter(|e| *e == "barge").count();
+        if i < 6 && (stopped.is_some() || !actions.is_empty())
+            || i >= 6
+                && (stopped.is_none() || barges != 0 || !actions.iter().any(|a| a == "transcript"))
+        {
+            mismatches.push(i);
+        }
+    }
+    assert!(mismatches.is_empty(), "unexpected clips: {mismatches:?}");
+    // 解码迟到、输入失步或切换场景，不应中断下一轮。
+    let old = ctrl.player.lock().unwrap().begin();
+    pipe.playback_at_onset = Some(old);
+    let new = ctrl.player.lock().unwrap().begin();
+    assert!(ctrl.enqueue(new, &[0.25; 512]));
+    assert!(!pipe.interrupt(&ctrl, false));
+    pipe.playback_at_onset = Some(new);
+    ctrl.reset.store(true, Ordering::Release);
+    assert!(!pipe.interrupt(&ctrl, false));
+    ctrl.reset.store(false, Ordering::Release);
+    pipe.active_epoch = ctrl.scene.lock().unwrap().epoch.wrapping_add(1);
+    assert!(!pipe.interrupt(&ctrl, false));
+    assert_eq!(ctrl.player.lock().unwrap().next(), Some(0.25));
+    Ok(())
+}
+
+#[test]
+fn backchannel_is_not_a_turn_or_a_blanket_prefix_filter() {
+    for text in [
+        "嗯嗯，嗯！",
+        "啊，哦。",
+        "对对对对",
+        "好，好的",
+        "嗯，明白了",
+        "噢，你继续说",
+        "嗯嗯嗯嗯嗯",
+        "嗯哼，嗯哼",
+        "是是是是",
+        "...",
+        "Okay.",
+    ] {
+        assert!(!takes_floor(text, false, false), "{text}");
+        assert!(!takes_floor(text, false, true), "{text}");
+    }
+    for text in [
+        "嗯，不对",
+        "等一下",
+        "好的，改成明天",
+        "天工",
+        "先别说了",
+        "停！",
+        "怎么了？",
+        "不对，重新算一下",
+        "stop",
+    ] {
+        assert!(takes_floor(text, false, false), "{text}");
+    }
+    for text in ["好", "好的", "可以", "请讲", "不用", "先别"] {
+        assert!(takes_floor(text, true, false), "{text}");
+    }
+    assert!(!takes_floor("报我！我。", false, false));
+    assert!(takes_floor("报我！我。", false, true));
+}
+
+#[test]
+#[ignore = "offline local ASR rows from a standup with no assistant requests"]
+fn standup_as_private_negatives() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("LOCAL_BOT_STANDUP").context("standup directory")?);
+    let mut total = 0;
+    let mut hits = vec![];
+    for i in 0..32 {
+        let clip: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(format!("{i:03}.json")))?)?;
+        for row in clip["rows"].as_array().context("rows")? {
+            let text = row["text"].as_str().unwrap_or_default();
+            if !discussion::has_words(text) {
+                continue;
+            }
+            total += 1;
+            // Ignore diarization/identity as a deliberate worst case. No raw transcripts in logs.
+            for playing in [false, true] {
+                if address::Focus::default().accept(1, 1, "me", text, playing, "")
+                    || scene::Scene::default().private_instruction(text)
+                {
+                    hits.push((i, playing));
+                }
+            }
+        }
+    }
+    println!("{total} nonempty rows x 2 conditions, hits={hits:?}");
+    assert!(total >= 31 && hits.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "offline 48 kHz capture replay, synthetic owner and visitor, no physical device"]
+fn native_owner_capture_path() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").context("voices")?);
+    let clip = |who: usize, n: usize| -> Result<Vec<f32>> {
+        let mut r = hound::WavReader::open(dir.join(format!("{who}-{n}.wav")))?;
+        assert_eq!(r.spec().sample_rate, 16000);
+        let mut x = vec![0.; 6400];
+        x.extend(r.samples::<i16>().map(|v| v.unwrap() as f32 / 32768.));
+        x.extend([0.; 25600]);
+        Ok(x)
+    };
+    let args = json!({"sense":true,"commands":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (ctrl, mut events) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    let d = pipe.diarizer.as_mut().unwrap();
+    for i in 0..4 {
+        d.decode(&pipe.asr, &clip(0, i)?, 5000 * (i as u64 + 1), |_| false)?;
+    }
+    let center = d.people.confirmed("S1").context("no center")?;
+    ctrl.identity
+        .lock()
+        .unwrap()
+        .saved(&json!({"mine":true,"confirmed":true}), center)?;
+    let mut at = pipe.origin;
+    // 直通、48k 往返、静音参考、40ms 延迟外放混音、仅本人录音回声。
+    for path in 0..5 {
+        pipe.focus = address::Focus::default();
+        pipe.vad.reset();
+        let mut echo = audio::Echo::new()?;
+        let mut matched = [0; 2];
+        let mut sent = [0; 2];
+        for who in 0..2 {
+            for n in [4, 6, 7, 8, 11] {
+                let mut x = clip(who, n)?;
+                ctrl.owner_hint.lock().unwrap().take();
+                let before = sent[who];
+                if path != 0 {
+                    let mut reference = vec![0.; x.len()];
+                    if path >= 3 {
+                        if path == 4 {
+                            x.fill(0.);
+                        }
+                        let far = clip(
+                            if path == 4 { 0 } else { 1 - who },
+                            if path == 4 { 6 } else { 1 },
+                        )?;
+                        reference
+                            .iter_mut()
+                            .enumerate()
+                            .for_each(|(i, v)| *v = far[(i + 6400) % far.len()]);
+                        for (i, v) in x.iter_mut().enumerate().skip(640) {
+                            *v += 0.25 * reference[i - 640];
+                        }
+                    }
+                    let reference = sherpa_onnx::LinearResampler::create(16000, 48000)
+                        .unwrap()
+                        .resample(&reference, true);
+                    let up = sherpa_onnx::LinearResampler::create(16000, 48000)
+                        .unwrap()
+                        .resample(&x, true);
+                    let mut buf = Vec::new();
+                    for (mic, far) in up
+                        .as_chunks::<480>()
+                        .0
+                        .iter()
+                        .zip(reference.as_chunks::<480>().0)
+                    {
+                        if path >= 2 {
+                            echo.process(far, mic, 40, true)?;
+                            buf.extend_from_slice(&echo.take_owner_frame().context("缺少 16k 帧")?);
+                        } else {
+                            buf.extend_from_slice(mic);
+                        }
+                    }
+                    x = if path >= 2 {
+                        buf
+                    } else {
+                        sherpa_onnx::LinearResampler::create(48000, 16000)
+                            .unwrap()
+                            .resample(&buf, true)
+                    };
+                }
+                let d = pipe.diarizer.as_mut().unwrap();
+                let spans = d.owner_segments(&x, &ctrl.identity, true)?;
+                matched[who] += usize::from(!spans.is_empty());
+                for block in x.as_chunks::<512>().0 {
+                    at += Duration::from_millis(32);
+                    pipe.feed(&ctrl, block, at, 0)?;
+                }
+                while let Ok(ev) = events.try_recv() {
+                    if ev["kind"] == "input" {
+                        sent[who] += 1;
+                    }
+                    if who == 1 || path == 4 {
+                        assert!(!matches!(
+                            ev["kind"].as_str(),
+                            Some("input" | "command" | "transcript" | "barge")
+                        ));
+                    }
+                }
+                assert!(sent[who] - before <= 1, "同句重复投递");
+                if who == 0 && path != 4 && sent[who] == before {
+                    println!(
+                        "missed clip={n} status={:?}",
+                        ctrl.owner_hint.lock().unwrap().as_ref().map(|v| v.3)
+                    );
+                }
+                ctrl.player.lock().unwrap().cancel();
+            }
+        }
+        println!("path={path} matched={matched:?} submitted={sent:?}");
+        assert_eq!((matched[1], sent[1]), (0, 0));
+        match path {
+            0..=2 => assert_eq!(sent[0], 5),
+            3 => assert!(sent[0] >= 4, "混响下本人插话回归"),
+            _ => assert_eq!(sent[0], 0),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "ESC-50 toilet_flush files resampled to 16 kHz mono s16le, .wav.pcm suffix"]
+fn native_flush_replay() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("LOCAL_BOT_FLUSH").context("flush clips")?);
+    let mut files: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|f| f.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "pcm"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 40);
+    let mut vad = speech::Listener::new(&root())?;
+    let mut totals = [0; 3];
+    for path in &files {
+        let bytes = std::fs::read(path)?;
+        let mut x: Vec<f32> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b) as f32 / 32768.)
+            .collect();
+        assert_eq!(x.len(), 80000);
+        x.extend([0.; 24000]);
+        for playing in [false, true] {
+            vad.reset();
+            let mut any = [false; 3];
+            for frame in x.as_chunks::<512>().0 {
+                let d = vad.detect(frame, playing, true)?;
+                any[0] |= d.start;
+                any[1] |= vad.confirmed();
+                any[2] |= d.audio.is_some();
+            }
+            for (n, hit) in totals.iter_mut().zip(any) {
+                *n += usize::from(hit);
+            }
+            if any[1] || any[2] {
+                println!("{:?} playing={playing} {any:?}", path.file_name());
+            }
+        }
+    }
+    println!("flush 40 x idle/playback: starts, visible, ASR = {totals:?}");
+    assert_eq!(&totals[1..], &[0, 0]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "ESC-50 toilet_flush plus an existing spoken fixture; no devices"]
+fn native_flush_pipeline() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("LOCAL_BOT_FLUSH").context("flush clips")?);
+    let mut files: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|f| f.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "pcm"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 40);
+    let mut speech = hound::WavReader::open(
+        PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").unwrap()).join("0-2.wav"),
+    )?
+    .samples::<i16>()
+    .map(|s| s.unwrap() as f32 / 32768.)
+    .collect::<Vec<_>>();
+    speech.truncate(speech.iter().rposition(|s| s.abs() > 0.01).unwrap() + 1);
+    let mut pipe = Pipeline::new(&root(), &json!({}))?;
+    let mut results = vec![];
+    for mode in 0..3 {
+        let (ctrl, mut rx) = control();
+        ctrl.listen_only.store(mode == 1, Ordering::Release);
+        ctrl.scene
+            .lock()
+            .unwrap()
+            .begin(&json!({"listen_only":mode==1}));
+        let mut at = pipe.origin;
+        let mut live = 0;
+        let mut finals = 0;
+        let mut inputs = 0;
+        let mut tail_ms = 0;
+        for path in &files {
+            let water = std::fs::read(path)?;
+            let mut x = vec![0.; 6400];
+            if mode == 2 {
+                x.extend_from_slice(&speech);
+            }
+            let boundary = x.len();
+            x.extend(
+                water
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b) as f32 / 32768.),
+            );
+            x.extend([0.; 24000]);
+            pipe.vad.reset();
+            let mut visible = false;
+            for (i, frame) in x.as_chunks::<512>().0.iter().enumerate() {
+                at += Duration::from_millis(32);
+                pipe.feed(&ctrl, frame, at, 0)?;
+                if ctrl.activity.load(Ordering::Acquire) == 1 {
+                    visible = true;
+                    tail_ms = tail_ms.max(((i + 1) * 512usize).saturating_sub(boundary) / 16);
+                }
+                while let Ok(ev) = rx.try_recv() {
+                    finals += usize::from(ev["kind"] == "transcript");
+                    inputs += usize::from(ev["kind"] == "input");
+                }
+            }
+            live += usize::from(visible);
+            if mode == 2 && live >= 4 {
+                break;
+            }
+        }
+        println!("mode={mode} visible={live} finals={finals} inputs={inputs} tail_ms={tail_ms}");
+        results.push((live, finals, inputs, tail_ms));
+    }
+    assert_eq!(&results[..2], &[(0, 0, 0, 0); 2]);
+    assert_eq!((results[2].1, results[2].2), (4, 4));
+    assert!(results[2].3 <= 640);
+    Ok(())
+}
+
+#[test]
+#[ignore = "local VoxCPM2 + ASR; 48k virtual sink, no physical devices"]
+fn native_long_reply_then_followup() -> Result<()> {
+    let dir = root();
+    let (ctrl, events) = control();
+    ctrl.speaker_online.store(true, Ordering::Release);
+    ctrl.input_online.store(true, Ordering::Release);
+    ctrl.aec.store(false, Ordering::Release);
+    ctrl.scene.lock().unwrap().begin(&json!({}));
+    let (replies, rx) = mpsc::sync_channel(128);
+    let mut w = Worker {
+        owner: "test".into(),
+        last: Instant::now(),
+        ctrl: ctrl.clone(),
+        events,
+        replies,
+        thread: None,
+    };
+    let turn = ctrl.player.lock().unwrap().begin();
+    let mut narrator =
+        narration::Narrator::attach(&w, &json!({"voice_owner":"test","audio_turn":turn})).unwrap();
+    let body = "我不太确定你说的统计图指什么。是统计图里某个角色、某个项目，还是你之前看到的一张图？我目前只能看到 example_project 工作区的会话标题和状态，没看到图片内容。你把那张图发来，或告诉我图里指的是谁，我就能帮你看看还有没有其他类型的图片。";
+    let c = ctrl.clone();
+    let job = thread::spawn(move || -> Result<()> {
+        synth(c, tts::Voice::load(&dir)?, rx);
+        Ok(())
+    });
+    assert!(!narrator.update(body, true, false));
+    let mut consumed = 0;
+    let mut rendered = Vec::new();
+    let mut sound = 0;
+    let mut quiet = 0;
+    let mut max_quiet = 0;
+    let start = Instant::now();
+    loop {
+        let mut p = ctrl.player.lock().unwrap();
+        assert_eq!(p.turn, turn, "合成中途取消");
+        for _ in 0..480 {
+            let Some(x) = p.next() else { break };
+            consumed += 1;
+            rendered.push(x);
+            if x.abs() > 0.001 {
+                sound += 1;
+                quiet = 0;
+            } else {
+                quiet += 1;
+                max_quiet = max_quiet.max(quiet);
+            }
+        }
+        if !p.busy() {
+            ensure!(p.recent.ends_with("图片。"), "未交付最后一段");
+            break;
+        }
+        drop(p);
+        ensure!(
+            !job.is_finished() && start.elapsed() < Duration::from_secs(90),
+            "合成卡住"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    println!(
+        "virtual output {}ms, max quiet {}ms, elapsed {:?}",
+        consumed / 48,
+        max_quiet / 48,
+        start.elapsed()
+    );
+    ensure!(sound > 48000 && consumed > 480000, "长播报过早结束");
+    let mut pipe = Pipeline::new(&root(), &json!({}))?;
+    let x = sherpa_onnx::LinearResampler::create(48000, 16000)
+        .unwrap()
+        .resample(&rendered, true);
+    let heard = pipe.asr.text(&x);
+    println!("long reply heard={heard}");
+    ensure!(max_quiet < 48000 * 2, "合成产生超过两秒的静音");
+    ensure!(
+        heard.contains("统计图") && heard.contains("工作区") && heard.contains("其他类型"),
+        "缺少中段或末句"
+    );
+    let mut file = hound::WavReader::open(
+        PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").unwrap()).join("0-2.wav"),
+    )?;
+    let mut x = vec![0.; 6400];
+    x.extend(file.samples::<i16>().map(|v| v.unwrap() as f32 / 32768.));
+    x.extend([0.; 25600]);
+    let mut at = Instant::now();
+    let mut inputs = 0;
+    for frame in x.as_chunks::<512>().0 {
+        at += Duration::from_millis(32);
+        let t = Instant::now();
+        pipe.feed(&ctrl, frame, at, 0)?;
+        while let Ok(e) = w.events.try_recv() {
+            if e["kind"] == "input" {
+                inputs += 1;
+                println!("followup final frame compute {:?}", t.elapsed());
+            }
+        }
+    }
+    assert_eq!(inputs, 1);
+    drop(narrator);
+    drop(w);
+    job.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "local ASR benchmark, fixed synthetic clips; no device"]
+fn native_followup_cost() -> Result<()> {
+    let base = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").unwrap());
+    let mut expected = Vec::new();
+    for threads in [4, 6, 8] {
+        let asr = speech::Asr::with_threads(&root(), threads)?;
+        let mut times = Vec::new();
+        let mut texts = Vec::new();
+        for n in [2, 7, 5, 2, 7] {
+            let x = hound::WavReader::open(base.join(format!("0-{n}.wav")))?
+                .samples::<i16>()
+                .map(|s| s.unwrap() as f32 / 32768.)
+                .collect::<Vec<_>>();
+            let t = Instant::now();
+            texts.push(asr.text(&x));
+            times.push(t.elapsed().as_millis());
+        }
+        println!(
+            "threads={threads} ms={times:?} total={} equal={}",
+            times.iter().sum::<u128>(),
+            expected.is_empty() || texts == expected
+        );
+        if expected.is_empty() {
+            expected = texts;
+        } else {
+            assert_eq!(texts, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_audio_failure_and_stall_recovery() {
+    let (ctrl, mut events) = control();
+    let turn = ctrl.player.lock().unwrap().begin();
+    assert!(ctrl.enqueue(turn, &[0.2, 0.3]));
+    let at = Instant::now();
+    {
+        let mut p = ctrl.player.lock().unwrap();
+        p.finish_segment(turn, true);
+        assert_eq!(p.playback_status(at, false), Some("正在播报"));
+        assert_eq!(p.next(), Some(0.2));
+        p.last_progress = Some(at);
+    }
+    assert!(!ctrl.enqueue(turn, &[0.1]));
+    ctrl.check_output(at + Duration::from_millis(2999));
+    assert!(ctrl.player.lock().unwrap().busy());
+    ctrl.check_output(at + Duration::from_secs(3));
+    assert_eq!(events.try_recv().unwrap()["kind"], "notice");
+    assert!(!ctrl.enqueue(turn, &[0.1]));
+    let mut p = ctrl.player.lock().unwrap();
+    assert!(!p.busy());
+    p.tail = at + Duration::from_millis(600);
+    assert_eq!(p.playback_status(at, false), Some("等待回声消退"));
+    assert_eq!(p.playback_status(at, true), None);
+    assert_eq!(p.playback_status(p.tail, false), None);
+    let next = p.begin();
+    p.finish_segment(turn, true);
+    assert!(p.pending && p.turn == next);
+}
+#[test]
+#[ignore = "uses prepared models, virtual clock and simulated output"]
+fn native_recover_long_turn() -> Result<()> {
+    let (ctrl, mut events) = control();
+    ctrl.speaker_online.store(true, Ordering::Release);
+    ctrl.aec.store(false, Ordering::Release);
+    ctrl.scene.lock().unwrap().begin(&json!({}));
+    let mut pipe = Pipeline::new(&root(), &json!({}))?;
+    let epoch = ctrl.scene.lock().unwrap().epoch;
+    assert!(
+        pipe.focus
+            .accept(epoch, 0, "me", "分析一下这个项目", false, "")
+    );
+    pipe.route(
+        &ctrl,
+        vec![("me".into(), "分析一下这个项目".into())],
+        1,
+        None,
+    )?;
+    let turn = ctrl.player.lock().unwrap().turn;
+    assert!(ctrl.enqueue(turn, &[0.3; 480]));
+    let at = pipe.origin + Duration::from_secs(35);
+    pipe.feed(&ctrl, &[0.; 512], at, 0)?;
+    assert!(pipe.focus.accept(epoch, 35100, "me", "然后呢", false, ""));
+    ctrl.check_output(Instant::now() + Duration::from_secs(4));
+    assert!(!ctrl.player.lock().unwrap().busy());
+    while events.try_recv().is_ok() {}
+    let file = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").unwrap()).join("0-2.wav");
+    let mut x = vec![0.; 6400];
+    x.extend(
+        hound::WavReader::open(file)?
+            .samples::<i16>()
+            .map(|s| s.unwrap() as f32 / 32768.),
+    );
+    x.extend([0.; 25600]);
+    let mut count = 0;
+    for (i, b) in x.as_chunks::<512>().0.iter().enumerate() {
+        pipe.feed(
+            &ctrl,
+            b,
+            at + Duration::from_millis(4000 + (i as u64) * 32),
+            0,
+        )?;
+        while let Ok(ev) = events.try_recv() {
+            count += usize::from(ev["kind"] == "input");
+        }
+    }
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[test]
+fn half_duplex_gap_releases_only_stalled_audio_after_first_segment() {
+    let (ctrl, mut events) = control();
+    let start = Instant::now();
+    let turn = ctrl.player.lock().unwrap().begin();
+    ctrl.aec.store(false, Ordering::Release);
+    ctrl.check_output(start + Duration::from_secs(20));
+    assert!(
+        ctrl.player.lock().unwrap().pending,
+        "首段等待不能当作续播卡住"
+    );
+    assert!(ctrl.enqueue(turn, &[0.5]));
+    {
+        let mut p = ctrl.player.lock().unwrap();
+        assert_eq!(p.next(), Some(0.5));
+        p.last_progress = Some(start);
+        assert_eq!(p.playback_status(start, false), Some("等待续播"));
+    }
+    ctrl.check_output(start + Duration::from_secs(11));
+    assert!(ctrl.player.lock().unwrap().pending);
+    ctrl.aec.store(true, Ordering::Release);
+    ctrl.check_output(start + Duration::from_secs(12));
+    assert!(ctrl.player.lock().unwrap().pending);
+    ctrl.aec.store(false, Ordering::Release);
+    ctrl.check_output(start + Duration::from_secs(13));
+    assert!(!ctrl.player.lock().unwrap().busy());
+    assert!(!ctrl.enqueue(turn, &[0.7]));
+    assert!(
+        events.try_recv().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("续播超时")
+    );
+}
+
+#[test]
+#[ignore = "offline: local speech models, ESC-50 toilet_flush, 48k playback and synthetic voice fixtures"]
+fn native_interference_continuity() -> Result<()> {
+    let dir = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .context("missing replay directory")
+    };
+    let voices = dir("LOCAL_BOT_VARIATIONS")?;
+    let flush = dir("LOCAL_BOT_FLUSH")?;
+    let mut water: Vec<_> = std::fs::read_dir(flush)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "pcm"))
+        .collect();
+    water.sort();
+    assert_eq!(water.len(), 40);
+    let read = |file: PathBuf| -> Result<Vec<f32>> {
+        let mut r = hound::WavReader::open(file)?;
+        assert_eq!(r.spec().sample_rate, 16000);
+        Ok(r.samples::<i16>()
+            .map(|v| v.unwrap() as f32 / 32768.)
+            .collect())
+    };
+    let mut far = hound::WavReader::open(dir("LOCAL_BOT_VOICES")?.join("raw/quant4-1.wav"))?;
+    assert_eq!((far.spec().sample_rate, far.spec().channels), (48000, 1));
+    let far = far
+        .samples::<f32>()
+        .collect::<Result<Vec<_>, _>>()?
+        .repeat(2);
+    let args = json!({"sense":true,"commands":true});
+    let (ctrl, mut events) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    ctrl.speaker_online.store(true, Ordering::Release);
+    ctrl.input_online.store(true, Ordering::Release);
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let d = pipe.diarizer.as_mut().unwrap();
+    for n in 0..4 {
+        d.decode(
+            &pipe.asr,
+            &read(voices.join(format!("0-{n}.wav")))?,
+            5000 * (n + 1),
+            |_| false,
+        )?;
+    }
+    ctrl.identity.lock().unwrap().saved(
+        &json!({"mine":true,"confirmed":true}),
+        d.people.confirmed("S1").context("owner")?,
+    )?;
+    let mut at = pipe.origin;
+    let mut cases = Vec::new();
+    for path in water {
+        let bytes = std::fs::read(path)?;
+        let x: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b) as f32 / 32768.)
+            .collect();
+        cases.push(("flush", x));
+    }
+    let mut click = vec![0.; 16000];
+    for i in (0..16000).step_by(3200) {
+        click[i..i + 36].fill(0.12);
+    }
+    cases.push(("click", click));
+    let mut faint = read(voices.join("1-6.wav"))?;
+    let peak = faint.iter().map(|x| x.abs()).fold(0f32, f32::max);
+    for v in &mut faint {
+        *v *= 0.019 / peak;
+    }
+    cases.push(("faint", faint));
+    cases.push(("ack", read(dir("LOCAL_BOT_BARGE_CLIPS")?.join("0.wav"))?));
+    cases.push(("visitor", read(voices.join("1-6.wav"))?));
+    // 在同一轮内先交付前段，干扰后再补入后段，逐样本核对播放器输出。
+    let mut candidates = 0;
+    for (index, (kind, x)) in cases.iter().enumerate() {
+        let turn = ctrl.player.lock().unwrap().begin();
+        let split = far.len() / 2;
+        ctrl.player.lock().unwrap().deadline = Some(at + Duration::from_secs(120));
+        assert!(ctrl.enqueue(turn, &far[..split]));
+        let mut mic = vec![0.; far.len() / 3];
+        mic[16000..16000 + x.len()].copy_from_slice(x);
+        let mut probed = false;
+        for (i, frame) in mic.as_chunks::<512>().0.iter().enumerate() {
+            at += Duration::from_millis(32);
+            if i == split / 1536 {
+                assert!(
+                    ctrl.enqueue(turn, &far[split..]),
+                    "后段被拒绝 {index} {kind}"
+                );
+                ctrl.player.lock().unwrap().finish_segment(turn, false);
+            }
+            pipe.feed(&ctrl, frame, at, 0)?;
+            probed |= pipe.vad.active();
+            let mut p = ctrl.player.lock().unwrap();
+            assert_eq!(p.turn, turn, "误取消 {index} {kind}");
+            assert!(!p.held, "误暂停 {index} {kind}");
+            assert!(
+                far[i * 1536..][..1536].iter().all(|v| p.next() == Some(*v)),
+                "断帧 {index} {kind}"
+            );
+            p.last_progress = Some(at);
+            p.tail = at + Duration::from_millis(640);
+            drop(p);
+            ctrl.check_output(at);
+        }
+        candidates += usize::from(probed);
+        assert!(!ctrl.player.lock().unwrap().busy());
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(
+                    ev["kind"].as_str(),
+                    Some("barge" | "command" | "input" | "transcript")
+                ),
+                "unexpected event {index} {kind}"
+            );
+        }
+        assert!(ctrl.running() && ctrl.duplex());
+    }
+    println!(
+        "{} complete turns, {candidates} VAD candidates, {} samples/turn",
+        cases.len(),
+        far.len()
+    );
+    assert!(candidates > 0);
+    let mut next = vec![0.; 16000];
+    next.extend(read(voices.join("0-2.wav"))?);
+    next.extend([0.; 25600]);
+    let mut count = 0;
+    for frame in next.as_chunks::<512>().0 {
+        at += Duration::from_millis(32);
+        pipe.feed(&ctrl, frame, at, 0)?;
+        while let Ok(ev) = events.try_recv() {
+            count += usize::from(ev["kind"] == "input");
+        }
+    }
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "local ASR and simulated decision, no device or real model call"]
+fn native_barge_decision_boundaries() -> Result<()> {
+    let mut pipe = Pipeline::new(&root(), &json!({"commands":true}))?;
+    for case in [
+        "off", "resume", "failure", "reset", "device", "mute", "aec", "replaced", "meeting",
+        "stop", "approved",
+    ] {
+        let (mut c, mut events) = control();
+        c.input_online.store(true, Ordering::Release);
+        c.speaker_online.store(true, Ordering::Release);
+        match case {
+            "off" => (),
+            "resume" => {
+                Arc::get_mut(&mut c).unwrap().judge =
+                    Some(barge::Judge::Replay(|_, tx| tx.send(false).unwrap()))
+            }
+            "failure" => {
+                Arc::get_mut(&mut c).unwrap().judge = Some(barge::Judge::Replay(|_, _| ()))
+            }
+            "stop" => {
+                Arc::get_mut(&mut c).unwrap().judge =
+                    Some(barge::Judge::Replay(|_, _| panic!("local command escaped")))
+            }
+            _ => allow_replay(&mut c),
+        }
+        let epoch = {
+            let mut s = c.scene.lock().unwrap();
+            s.begin(&json!({}));
+            s.epoch
+        };
+        pipe.active_epoch = epoch;
+        let t = c.player.lock().unwrap().begin();
+        c.player.lock().unwrap().chat_turn = Some(7);
+        assert!(c.enqueue(t, &[0.11, 0.22]));
+        pipe.playback_at_onset = Some(t);
+        let hold = SpeechHold::acquire(&c, t).unwrap();
+        let text = if case == "stop" {
+            "停止播报"
+        } else {
+            "不对，重新算一下"
+        };
+        pipe.route(
+            &c,
+            vec![("me".into(), text.into())],
+            1,
+            Some((hold, address::Focus::default())),
+        )?;
+        if case == "stop" {
+            assert!(!c.player.lock().unwrap().busy());
+            assert_eq!(events.try_recv()?["kind"], "transcript");
+            assert_eq!(events.try_recv()?["action"], "stop");
+            continue;
+        }
+        if case != "off" {
+            assert_frozen(&mut c.player.lock().unwrap());
+        }
+        match case {
+            "device" => c.invalidate_input(),
+            "reset" => c.reset.store(true, Ordering::Release),
+            "mute" => c.mic_muted.store(true, Ordering::Release),
+            "aec" => c.resyncing.store(true, Ordering::Release),
+            "meeting" => c.scene.lock().unwrap().control("meeting", 1)?,
+            "replaced" => {
+                let next = c.player.lock().unwrap().begin();
+                assert!(c.enqueue(next, &[0.7]));
+            }
+            _ => (),
+        }
+        pipe.settle(&c);
+        pipe.settle(&c);
+        assert!(pipe.decision.is_none());
+        if case == "approved" {
+            assert_eq!(events.try_recv()?["kind"], "transcript");
+            let ev = events.try_recv()?;
+            assert_eq!(ev["kind"], "input");
+            assert_eq!(ev["replaces"], 7);
+            assert!(
+                !c.consume_replacement(&json!({"turn":8,"epoch":epoch,"audio_turn":ev["turn"]}))
+            );
+            let permit = json!({"turn":7,"epoch":epoch,"audio_turn":ev["turn"]});
+            assert!(c.consume_replacement(&permit));
+            assert!(!c.consume_replacement(&permit));
+            assert!(events.try_recv().is_err());
+        } else {
+            assert!(c.accepted.lock().unwrap().is_none());
+            while let Ok(e) = events.try_recv() {
+                assert_eq!(e["kind"], "notice");
+            }
+            let mut p = c.player.lock().unwrap();
+            assert!(!p.held);
+            match case {
+                "replaced" => assert_eq!(p.next(), Some(0.7)),
+                "meeting" => assert!(!p.busy()),
+                _ => {
+                    assert_eq!(p.turn, t);
+                    assert_eq!(p.next(), Some(0.11));
+                    assert_eq!(p.next(), Some(0.22));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "offline VoxCPM2 and Qwen ASR, no audio devices"]
+fn native_punctuation_roundtrip() -> Result<()> {
+    let root = root();
+    let mut voice = tts::Voice::load(&root)?;
+    let asr = speech::Asr::new(&root)?;
+    let mut misses = vec![];
+    for (i, (body, words)) in [
+        ("你好。今天我们去北京。明天我们去上海。", ["北京", "上海"]),
+        (
+            "你准备好了吗？我们先去图书馆。然后去动物园。",
+            ["图书馆", "动物园"],
+        ),
+        (
+            "我在。你想聊点什么？你可以问我天气，也可以让我帮你整理文件。",
+            ["天气", "文件"],
+        ),
+        (
+            "好的！已经为你整理好了。第一项是苹果。第二项是香蕉。第三项是西瓜。",
+            ["香蕉", "西瓜"],
+        ),
+        (
+            "你是想查看今天的天气吗？还是想知道明天的天气？出门记得带雨伞。",
+            ["明天", "雨伞"],
+        ),
+        (
+            "当然可以。\n\n你喜欢什么颜色？\n\n我喜欢蓝色和红色。",
+            ["蓝色", "红色"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ctrl, events) = control();
+        ctrl.speaker_online.store(true, Ordering::Release);
+        let (replies, rx) = mpsc::sync_channel(32);
+        let w = Worker {
+            ctrl: ctrl.clone(),
+            events,
+            replies,
+            owner: "test".into(),
+            last: Instant::now(),
+            thread: None,
+        };
+        let mut narrator = narration::Narrator::attach(&w, &json!({"voice_owner":"test"})).unwrap();
+        assert!(!narrator.update(body, true, false));
+        let mut samples = vec![];
+        let mut parts = vec![];
+        for r in rx.try_iter() {
+            if r.text.is_empty() {
+                break;
+            }
+            parts.push(r.text.clone());
+            voice.feed(&r.text, &ctrl.stop, |pcm| {
+                samples.extend_from_slice(pcm);
+                true
+            })?;
+        }
+        let x = sherpa_onnx::LinearResampler::create(48000, 16000)
+            .unwrap()
+            .resample(&samples, true);
+        let heard = asr.text(&x);
+        println!(
+            "{i} sent={parts:?} duration={}ms heard={heard}",
+            samples.len() / 48
+        );
+        if !words.iter().all(|w| heard.contains(w)) {
+            misses.push(i);
+        }
+    }
+    assert!(misses.is_empty(), "missing tail words in {misses:?}");
+    let mut callbacks = 0;
+    voice.feed(
+        "你好。还有下一句吗？",
+        &AtomicBool::new(false),
+        |_| {
+            callbacks += 1;
+            false
+        },
+    )?;
+    assert_eq!(callbacks, 1, "回调拒绝后不应再合成下一句");
+    Ok(())
+}
+
+#[test]
+fn punctuation_in_stream_never_ends_turn_before_final_text() {
+    let (ctrl, events) = control();
+    ctrl.speaker_online.store(true, Ordering::Release);
+    let (replies, rx) = mpsc::sync_channel(8);
+    let w = Worker {
+        ctrl: ctrl.clone(),
+        events,
+        replies,
+        owner: "test".into(),
+        last: Instant::now(),
+        thread: None,
+    };
+    let mut n = narration::Narrator::attach(&w, &json!({"voice_owner":"test"})).unwrap();
+    let mut body = String::new();
+    for sentence in ["我在。", "你想聊点什么？", "那就明天见！"] {
+        body.push_str(sentence);
+        assert!(n.update(&body, false, false));
+        thread::sleep(Duration::from_millis(175));
+        assert!(n.update(&body, false, false));
+        assert_eq!(rx.try_recv().unwrap().text, sentence);
+        assert!(rx.try_recv().is_err());
+    }
+    let turn = ctrl.player.lock().unwrap().turn;
+    body.push_str("记得带伞");
+    assert!(!n.update(&body, true, false));
+    let tail = rx.try_recv().unwrap();
+    assert_eq!((tail.turn, tail.text.as_str()), (turn, "记得带伞"));
+    let end = rx.try_recv().unwrap();
+    assert_eq!((end.turn, end.text.as_str()), (turn, ""));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+#[ignore = "local Qwen ASR, CAM++ and 16 kHz synthetic question, no devices"]
+fn native_workspace_question() -> Result<()> {
+    let query = PathBuf::from(std::env::var_os("LOCAL_BOT_QUERY").context("query fixture")?);
+    let voices = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").context("voices")?);
+    let read = |p: &Path| -> Result<Vec<f32>> {
+        let mut wav = hound::WavReader::open(p)?;
+        assert_eq!(wav.spec().sample_rate, 16000);
+        Ok(wav
+            .samples::<i16>()
+            .map(|v| v.unwrap() as f32 / 32768.)
+            .collect())
+    };
+    let audio = read(&query)?;
+    let args = json!({"sense":true,"commands":true});
+    let mut pipe = Pipeline::new(&root(), &args)?;
+    let (ctrl, mut events) = control();
+    ctrl.scene.lock().unwrap().begin(&args);
+    let mut at = pipe.origin;
+    let raw = pipe.asr.text(&audio);
+    println!("ASR: {raw}");
+    let mut run = |pipe: &mut Pipeline, samples: &[f32]| -> Result<Vec<Value>> {
+        let mut x = vec![0.; 6400];
+        x.extend_from_slice(samples);
+        x.extend([0.; 25600]);
+        for b in x.as_chunks::<512>().0 {
+            at += Duration::from_millis(32);
+            pipe.feed(&ctrl, b, at, 0)?;
+        }
+        let mut inputs = vec![];
+        while let Ok(ev) = events.try_recv() {
+            if ev["kind"] == "input" {
+                inputs.push(ev);
+            }
+        }
+        let scene = ctrl.scene.lock().unwrap().view();
+        println!(
+            "mode={} counts={:?} inputs={} hint={:?}",
+            scene["label"],
+            pipe.counts,
+            inputs.len(),
+            ctrl.owner_hint.lock().unwrap().as_ref().map(|v| v.3)
+        );
+        Ok(inputs)
+    };
+    let check = |inputs: Vec<Value>| {
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["isolated"], false);
+        assert!(inputs[0]["text"].as_str().unwrap().contains("默认工作"));
+    };
+    for _ in 0..3 {
+        check(run(&mut pipe, &audio)?);
+    }
+    let other = read(&voices.join("1-2.wav"))?;
+    assert!(run(&mut pipe, &other)?.is_empty());
+    assert!(
+        !ctrl.scene.lock().unwrap().public(),
+        "一个未确认候选不应永久改场景"
+    );
+    check(run(&mut pipe, &audio)?);
+    assert!(run(&mut pipe, &other)?.is_empty());
+    assert!(ctrl.scene.lock().unwrap().public(), "两人已确认，必须隔离");
+    assert!(run(&mut pipe, &audio)?.is_empty());
+    ctrl.scene.lock().unwrap().control("personal", 1)?;
+    check(run(&mut pipe, &audio)?);
+    let d = pipe.diarizer.as_ref().unwrap();
+    ctrl.identity.lock().unwrap().saved(
+        &json!({"mine":true,"confirmed":true}),
+        d.people.confirmed("S1").context("S1")?,
+    )?;
+    check(run(&mut pipe, &audio)?);
+    assert!(run(&mut pipe, &other)?.is_empty());
     Ok(())
 }

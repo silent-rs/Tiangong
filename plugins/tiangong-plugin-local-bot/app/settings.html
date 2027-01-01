@@ -21,7 +21,10 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
 <label>空闲 30 分钟后自动整理上下文<input type="checkbox" id="idle-auto" disabled></label>
 <p>达到上下文窗口一半后可调用模型整理，会消耗额度。关闭时仅提醒。</p></section>
 <section><h3>语音通话</h3>
-<p>点击语音按钮直接接通。单人通话会把定稿交给所选模型，使用本机声音时也会朗读带资料的最终回答。多人讨论默认只发送明确点名天工的当句，可在状态栏切换为只旁听。</p>
+<p>点击语音按钮直接接通。单人通话无需唤醒词，本机判断是在对助手说话后才显示定稿并交给所选模型。判断可能出错，谈及隐私时请静音。使用本机声音时也会朗读带资料的最终回答。多人讨论默认只发送明确点名天工的当句，可在状态栏切换为只旁听。</p>
+<p>单人全双工通话中，确认持续人声后暂停播报。已记住本人时还会核对声纹，未登记时无法排除旁人。附和或未听清时从暂停处继续。</p>
+<label>让中枢判断插话是否需要改答<input id="judge-barge" type="checkbox" disabled aria-describedby="judge-help"></label>
+<p id="judge-help">默认关闭：播报中说话只暂停，想换问题可先说「停止播报」。开启后，本机判定是对助手说的插话定稿会额外发送给所选模型判断，可能消耗额度。不发送音频、声纹或聊天历史。判断失败或超时会续播。</p>
 <div id="voice-prefs">读取本地设置…</div><output id="message" role="alert"></output></section>
 <section><h3>记住的声音</h3><p>在通话的语音胶囊中直接标记自己或经同意的常用人员，无需专门录音。忘记后不再自动匹配，已保存的会议文字不变。</p>
 <button id="show-people">管理本机称呼</button><div id="saved-people"></div></section>
@@ -118,6 +121,8 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
   void chatSettings();
   void voiceSettings();
   async function voiceSettings(op = 'voice_settings', args = {}) {
+    const judge=at('#judge-barge');
+    judge.disabled=true;
     const epoch = ++settingsEpoch;
     clearTimeout(packTimer);
     const host = at('#voice-prefs');
@@ -134,6 +139,9 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
       const running = transfer?.running;
 
       const vox = packs.find(pack=>pack.id==='voxcpm4');
+      judge.checked=config.judge_barge===true;
+      judge.disabled=!!active || !!running || !!config.transcribe_only || !!data.invalid || !vox || config.tts==='off';
+      judge.onchange=()=>void voiceSettings('voice_save',{judge_barge:judge.checked});
       host.innerHTML = `<p id="voice-help"></p><button id="preview">试听声音</button>
         <div id="pack-list"></div><p id="transfer" role="status"></p>`;
       const help=at('#voice-help');

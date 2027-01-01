@@ -159,10 +159,17 @@ fn playback<T: SizedSample + FromSample<f32>>(
                 playback.prev = 0.;
                 playback.next = 0.;
             }
+            // 暂停时连插值相位也保持不动，回声参考只收到实际播放的静音。
+            let held = q.as_ref().is_none_or(|p| p.held);
+            let queued = q.as_ref().map_or(0, |p| p.pcm.len());
             let mut played = false;
             let mut peak = 0f32;
             for frame in samples.chunks_exact_mut(channels) {
-                let v = playback.pull(|| q.as_mut().and_then(|p| p.next()).unwrap_or_default());
+                let v = if held {
+                    0.
+                } else {
+                    playback.pull(|| q.as_mut().and_then(|p| p.next()).unwrap_or_default())
+                };
                 played |= v != 0.;
                 peak = peak.max(v.abs());
                 frame.fill(T::from_sample(v));
@@ -172,8 +179,14 @@ fn playback<T: SizedSample + FromSample<f32>>(
                 .ctrl
                 .output_level
                 .fetch_max((peak * 1000.) as u32, Ordering::Relaxed);
-            if played && let Some(p) = q.as_mut() {
-                p.tail = Instant::now() + Duration::from_millis(delay as u64 + 600)
+            if let Some(p) = q.as_mut() {
+                let now = Instant::now();
+                if p.pcm.len() < queued {
+                    p.last_progress = Some(now);
+                }
+                if played {
+                    p.tail = now + Duration::from_millis(delay as u64 + 600);
+                }
             }
         },
         move |_| failed.store(true, Ordering::Release),
@@ -237,6 +250,7 @@ fn stream(device: Device, input: bool, frames: Framer) -> Result<Stream> {
 
 pub struct Echo {
     pipeline: linear::LinearPipeline,
+    owner_frame: Option<[f32; 160]>,
     tail: i32,
     warmup: usize,
     started: bool,
@@ -247,9 +261,11 @@ impl Echo {
     pub fn new() -> Result<Self> {
         let fmt = AudioFormat::ten_ms(48000, 1);
         Ok(Self {
+            owner_frame: None,
             pipeline: linear::builder(fmt, fmt)
                 .enable_gain_controller2(false)
                 .enable_noise_suppression(true)
+                .export_linear_output(true)
                 .build()?,
             tail: 0,
             warmup: 0,
@@ -258,7 +274,13 @@ impl Echo {
             delay: -1,
         })
     }
-    pub fn process(&mut self, render: &Block, mic: &Block, delay: i32) -> Result<Block> {
+    pub fn process(
+        &mut self,
+        render: &Block,
+        mic: &Block,
+        delay: i32,
+        owner: bool,
+    ) -> Result<Block> {
         let delay = delay.clamp(0, 500);
         if self.delay.abs_diff(delay) > 5 || self.delay < 0 {
             self.pipeline.set_delay_ms(delay)?;
@@ -267,6 +289,13 @@ impl Echo {
         self.pipeline.handle_render_frame(render)?;
         let mut out = [0.; 480];
         self.pipeline.process_capture_frame(mic, &mut out)?;
+        // AEC3 的线性消回声输出保留更多音色信息。仅已登记本人的私人通话使用，
+        // 其余场景仍走原降噪输出。两种模式都必须消费旁路，避免阻塞图。
+        let linear = self.pipeline.try_pull_linear_output()?;
+        self.owner_frame = linear
+            .as_ref()
+            .filter(|_| owner)
+            .and_then(|packet| packet.payload().samples().try_into().ok());
         if render.iter().any(|v| *v != 0.) {
             self.tail = 30 + delay / 10;
             if !self.started {
@@ -276,20 +305,32 @@ impl Echo {
         }
         if self.tail > 0 {
             self.tail -= 1;
-            let power = |x: &Block| x.iter().map(|v| v * v).sum::<f32>() / 480.;
+            let power = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
             self.power = power(mic).max(self.power * 0.9);
-            if power(&out) < (self.power * 0.055).max(1e-6) {
-                out.fill(0.)
+            let threshold = (self.power * 0.055).max(1e-6);
+            if power(&out) < threshold {
+                out.fill(0.);
+            }
+            if let Some(frame) = self.owner_frame.as_mut()
+                && power(frame) < threshold
+            {
+                frame.fill(0.);
             }
         }
         if self.warmup > 0 {
             out.fill(0.);
+            if let Some(frame) = self.owner_frame.as_mut() {
+                frame.fill(0.);
+            }
             self.warmup -= 1
         }
         Ok(out)
     }
+    // 直接消费 AEC 的 16 kHz 帧，避免声纹在 16→48→16 kHz 往返时失真。
+    pub fn take_owner_frame(&mut self) -> Option<[f32; 160]> {
+        self.owner_frame.take()
+    }
 }
-
 /// 仅展示能唯一定位的名称；同名设备可通过系统默认路由选中，避免误开其他麦克风。
 pub fn input_devices() -> Result<Vec<String>> {
     let mut names: Vec<_> = cpal::default_host()
@@ -351,6 +392,7 @@ fn monitor_output<S>(
             while ctrl.running() && !failed.load(Ordering::Acquire) {
                 if tick.swap(false, Ordering::AcqRel) {
                     last = Instant::now();
+                    ctrl.check_output(last);
                     if !ctrl.speaker_online.swap(true, Ordering::AcqRel) {
                         if !ready {
                             ctrl.emit(serde_json::json!({"kind":"ready"}));
@@ -575,6 +617,7 @@ fn capture_session(
             }
             continue;
         }
+        let mut owner_frame = None;
         let block = if let Some(e) = &mut echo {
             // 首次失配给异步设备一定宽限，恢复期最多等一帧，避免反压麦克风队列。
             let wait = if sync.recovering { 10 } else { 40 };
@@ -591,19 +634,36 @@ fn capture_session(
                 let player = ctrl.player.lock().unwrap();
                 player.busy() || at < player.tail
             };
+            let owner = ctrl.owner_audio.load(Ordering::Acquire);
             let clean = match r {
-                Some(r) => e.process(&r.pcm, &m.pcm, r.delay + m.delay)?,
-                None => e.process(&[0.; 480], &m.pcm, m.delay)?,
+                Some(r) => e.process(&r.pcm, &m.pcm, r.delay + m.delay, owner)?,
+                None => e.process(&[0.; 480], &m.pcm, m.delay, owner)?,
             };
-            if suppress { [0.; 480] } else { clean }
+            owner_frame = e.take_owner_frame();
+            if suppress {
+                owner_frame = Some([0.; 160]);
+                [0.; 480]
+            } else {
+                clean
+            }
         } else {
             while reference.try_recv().is_ok() {}
             m.pcm
         };
-        let peak = block.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let peak = owner_frame
+            .as_ref()
+            .map_or(block.as_slice(), |frame| frame.as_slice())
+            .iter()
+            .fold(0f32, |a, v| a.max(v.abs()));
         ctrl.input_level
             .fetch_max((peak * 1000.) as u32, Ordering::Relaxed);
-        pending.extend(resample.resample(&block, false));
+        // 常规重采样器连续推进，切换场景时不会带出切换前的缓存。
+        let regular = resample.resample(&block, false);
+        if let Some(frame) = owner_frame {
+            pending.extend(frame);
+        } else {
+            pending.extend(regular);
+        }
         while pending.len() >= 512 {
             let mut frame = [0.; 512];
             for v in &mut frame {

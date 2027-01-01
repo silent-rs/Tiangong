@@ -104,6 +104,12 @@ impl Client {
                     }
                     json!({"accepted":true,"terminal":false,"work_id":"session:target","message_id":"test-dispatched"})
                 }
+                "manager.work"
+                    if self.offer_manager && v["payload"]["action"] == "default_workspace" =>
+                {
+                    assert_eq!(v["payload"]["work_id"], "");
+                    json!({"default_workspace":"/example/current-default"})
+                }
                 "manager.work" if self.offer_manager => {
                     assert_eq!(v["payload"]["action"], "workspaces");
                     json!({"items":[{"workspace":"test-project"}]})
@@ -736,6 +742,52 @@ async fn stored_voice_messages_are_paged_and_shared_only_by_selected_batch() {
     c.close().await;
 }
 
+#[tokio::test]
+async fn default_workspace_uses_desktop_query_only_in_private_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = project_client(dir.path()).await;
+    c.offer_manager = true;
+    c.stream = Some(vec![
+        json!("MessageStart"),
+        json!({"ToolCallMetadata":{"key":1,"id":"default-dir","name":"core_manager__work"}}),
+        json!({"ToolArgumentsSnapshot":{"key":1,"arguments":r#"{"action":"default_workspace"}"#}}),
+        json!({"ToolCallFinished":{"key":1}}),
+        json!({"MessageEnd":{"stop_reason":"tool_use"}}),
+    ]);
+    let args = json!({"text":"查看默认工作空间的地址","model":"key:a","effort":"low"});
+    let turn = c.call("chat_send", args.clone()).await;
+    assert_eq!(turn["scene"]["isolated"], false);
+    let view = timeout(Duration::from_secs(15), finish(&mut c, turn))
+        .await
+        .unwrap();
+    assert_eq!(view["tool_failed"], false);
+    assert!(
+        c.calls[0]["tools"]
+            .to_string()
+            .contains("default_workspace")
+    );
+    assert!(
+        c.calls
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("/example/current-default")
+    );
+    c.call(
+        "scene",
+        json!({"action":"group","epoch":view["scene"]["epoch"]}),
+    )
+    .await;
+    let turn = c.call("chat_send", args).await;
+    assert_eq!(turn["isolated"], true);
+    timeout(Duration::from_secs(15), finish(&mut c, turn))
+        .await
+        .unwrap();
+    let public = c.calls.last().unwrap();
+    assert_eq!(public["tools"], json!([]));
+    assert!(!public.to_string().contains("/example/current-default"));
+    c.close().await;
+}
 #[tokio::test]
 async fn task_offer_routes_only_private_manager_requests() {
     let dir = tempfile::tempdir().unwrap();

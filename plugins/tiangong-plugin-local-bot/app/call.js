@@ -87,10 +87,10 @@
     const final = !draft && Date.now() < state.showUntil && rows.length;
     const [id, text] = final ? rows[rows.length - 1] : ['', draft];
     const who = draft ? (discussion || state.identity ? '待区分' : '我') : final ? caption(id) : '';
-    const label = who || (micMuted ? '麦克风静音' : state.playing ? '天工播报中'
+    const label = who || (micMuted ? '麦克风静音' : state.paused ? state.playbackStatus : state.playing ? '天工播报中'
       : state.micOnline === false ? (state.listenOnly ? '等待麦克风' : speakerMuted || state.speakerOnline === false ? '文字输入' : '文字输入 · 语音回复')
       : !state.started || state.micOnline === null ? '连接中' : state.phase === 2 ? '正在识别' : state.phase === 1 ? '检测到发言'
-      : discussion ? `聆听 · ${names.size} 人` : '聆听中');
+      : state.playbackStatus || state.ownerStatus || (discussion ? `聆听 · ${names.size} 人` : '等待发言'));
     if (phase.textContent !== label) phase.textContent = label;
     const kind = draft ? 'live' : final ? 'final' : 'idle';
     if (signal.dataset.asr !== kind) signal.dataset.asr = kind;
@@ -123,14 +123,16 @@
       if(String(current?.key).startsWith('agenda-'))dismiss();
       pendingVoice = null;
       if (active) { active.playback=null; active.rows=[]; active.draft=''; active.examples.clear(); for(const p of caps.querySelectorAll('#people section p'))p.textContent=''; }
-      if (chatJob?.epoch && chatJob.epoch !== next.epoch && chatJob.isolated) chatJob.expired=true;
-      timeline = timeline.filter(row => !row.transient);
+      if (chatJob?.isolated && chatJob.epoch !== next.epoch && !chatJob.expired) {
+        chatJob.expired=true;
+        endExpiredReply(chatJob);
+      }
     }
     scene = next; discussion = !!scene.group;
     if (changed && connected && !scene.isolated) void syncReports();
     if (changed) {
-      history.toggleAttribute('data-isolated', !!next.isolated);
-      paint();
+      // 通话中消息操作不依赖场景，切模式不动列表与当前阅读位置。
+      if (!active) paint();
       at('#tasks').disabled=!!next.isolated;
       refresh();
       jump.hidden=!!next.isolated||!attention.unread;
@@ -239,7 +241,7 @@
   function renderScene(){
     details.innerHTML=`<h3>当前行为 · 自动判断</h3><p id="scene-reason"></p><p id="scene-privacy"></p><p id="scene-agenda"></p><div class="scene-actions"></div><div id="scene-rules"></div>`;
     at('#scene-reason').textContent=scene?.reason || '无需预选模式。正常交流即可，识别有误时在此纠正。';
-    at('#scene-privacy').textContent=scene?.isolated ? '不带私人历史或工具。'+(scene.can_send?'可点名、同人短追问和确认补充。':scene.accepts_call?'说“天工，请发表意见”即可提问，只发送点名当句。':'语音仅在本机旁听。') : (active?.listenOnly?'仅本地转写':active&&!scene?.sensing?'当前仅按对话内容判断，未启用分声。':'可根据语义和发言关系调整，未授权不记录会议。');
+    at('#scene-privacy').textContent=scene?.isolated ? '已显示的消息仍在列表中。模型不接收私人历史或工具。'+(scene.can_send?'可点名、同人短追问和确认补充。':scene.accepts_call?'说“天工，请发表意见”即可提问，只发送点名当句。':'语音仅在本机旁听。') : (active?.listenOnly?'仅本地转写':active&&!scene?.sensing?'当前仅按对话内容判断，未启用分声。':'可根据语义和发言关系调整，未授权不记录会议。');
     const add=(where,title,fn,cls='')=>{const b=document.createElement('button'); b.textContent=title;b.className=cls;b.onclick=fn;where.append(b);return b;};
     const actions=at('.scene-actions');
     if(active?.native && active.identity) add(actions,'发言人与本人声音',()=>toggle('signal'));
@@ -496,7 +498,7 @@
   }
   document.addEventListener('pointerdown', outside, true);
   document.addEventListener('keydown', escape, true);
-  // The host owns the list DOM. Older hosts keep the small text-only fallback below.
+  // 所有场景共用同一条时间线；显示消息不改变模型上下文或记录权限。
   const messages = BotInput.mountHistory(history, activateMessage, () => void loadHistory());
   let timeline=[], before=null, loading=false, serial=0;
   // 会话历史与实时回报使用同一消息 ID；实时事件只补充尚未载入的记录。
@@ -557,14 +559,14 @@
   }
   function paint(){
     if (disposed) return;
-    const privateView=!scene?.isolated;
-    const visible=timeline.filter(r=>privateView || r.transient || (r.publicVoice && r.call===active?.owner && (r.retained || r.batch)));
-    history.hidden=!visible.length;empty.hidden=!!active||visible.length>0;
-    messages.update(visible.map((r,i)=>{
-      const lastInBatch=r.batch && visible[i+1]?.batch!==r.batch;
+    const canReview=!scene?.isolated && !active;
+    history.hidden=!timeline.length;empty.hidden=!!active||timeline.length>0;
+    messages.update(timeline.map((r,i)=>{
+      const lastInBatch=r.batch && timeline[i+1]?.batch!==r.batch;
       const rename=!r.batch && r.person && r.call===active?.owner;
-      return {...r,action:lastInBatch && !active && privateView?'核对并整理':rename?'改名':undefined};
-    }), !!before && privateView && !active, !privateView);
+      const badge=r.mention ? `${r.label} · @天工` : r.badge;
+      return {...r,badge,action:lastInBatch && canReview?'核对并整理':rename?'改名':undefined};
+    }), !!before && canReview);
   }
   function changeLabel(id,name){
     for(const row of timeline)if(!row.batch && !row.corrected && row.person===id && row.call===active?.owner)row.label=name;
@@ -576,9 +578,9 @@
     row.text = text;
     paint();
   }
-  function removeLine(row) {
-    timeline = timeline.filter(r => r !== row);
-    paint();
+  function endExpiredReply(job) {
+    // 保留已经显示的正文，不用过期轮次的取消事件覆盖它。
+    if (job.row) setBody(job.row, job.received ? job.row.text : '已停止');
   }
   function storedRow(item){
     if (item.role==='briefing') return {id:item.id,role:'assistant',text:item.text,at:item.at,
@@ -591,6 +593,7 @@
     if (item.role==='report-reply') return {id:item.id,role:'notice',text:item.text,label:'任务回报',at:item.at};
     if (item.role==='report-question') return {id:item.id,role:'user',text:item.text,label:'我',at:item.at,badge:item.voice?'语音':''};
     const v=item.voice;
+    if (v?.unsent) return {id:item.id,role:'user',text:item.text,label:v.name||'我',at:item.at,badge:'语音 · 未发送'};
     const label=v?.name || (item.role==='user'?'我':item.role==='bot'?find('#title').textContent:v?.speaker==='S?'?'未确认发言人':`发言人 ${v?.speaker?.slice(1) || '?'}`);
     return {id:item.id||`old-${++serial}`,role:item.role==='bot'?'assistant':item.role==='user'?'user':'notice',text:item.text,label,at:item.at,badge:v?'语音':'',batch:v?.batch};
   }
@@ -617,13 +620,19 @@
       names.set(id, caption(id)); updatePeople(); pop(`已确认${caption(id)} · 可在消息上修改名称`,3,id);
     }
     const person=/^S\d+$/.test(id)?id:null;
-    const role=id==='bot'?'assistant':id==='user'?'user':'notice';
+    const role=id==='bot'?'assistant':id==='user'||addressed?'user':'notice';
     const row={id:`live-${++serial}`,text:id==='重叠'?overlapNote:text,role,transient,person,
-      call:role==='notice'?active?.owner:null,retained,publicVoice:!!scene?.isolated,
-      label:role==='assistant'?find('#title').textContent:role==='user'?'我':caption(id),
-      badge:addressed&&discussion?'@天工':role==='notice'?'语音':'',
+      call:active?.owner,retained,
+      label:id==='bot'?find('#title').textContent:id==='user'?'我':caption(id),
+      mention:addressed && discussion,
+      badge:addressed||role==='notice'?'语音':'',
       at:new Date().toLocaleTimeString('zh-CN',{hour12:false})};
     timeline.push(row);paint();return row;
+  }
+  function voiceLine(state,at,id,text) {
+    if(Number.isFinite(at) && (state.restored.has(at) || state.voiceRows.has(at))) return;
+    const row=line(id,text,true);
+    if(Number.isFinite(at)) state.voiceRows.set(at,row);
   }
   const call = async (method,data) => JSON.parse(await bridge.call(method,JSON.stringify(data)) || '{}');
   const live = state => active === state && !disposed && (state.native || !panel.hidden) && marker.isConnected;
@@ -652,8 +661,9 @@
     speaker.title = retry ? '重新连接系统默认扬声器' : speakerMuted ? '开启扬声器' : '关闭扬声器';
   }
   function renderCall(state) {
-    let kind = 'listening', text = discussion ? `聆听中 · ${names.size} 人` : '聆听中';
+    let kind = 'listening', text = discussion ? `聆听中 · ${names.size} 人` : '等待发言';
     if (!state.started) { kind = 'dialing'; text = '正在连接…'; }
+    else if (state.paused && !micMuted && !speakerMuted) text=state.playbackStatus;
     else if (state.playing && !speakerMuted) { kind = 'speaking'; text = '正在播报'; }
     else if (chatJob?.voice === state) { kind = 'thinking'; text = '正在回答…'; }
     else if (state.micOnline === false) {
@@ -665,6 +675,7 @@
     else if (state.micOnline === null) { kind = 'dialing'; text = '正在连接麦克风…'; }
     else if (state.phase === 2 || state.draft) text = '正在识别';
     else if (state.phase === 1) text = '检测到发言';
+    else if (state.playbackStatus) text = state.playbackStatus;
     if (panel.dataset.state !== kind) panel.dataset.state = kind;
     if (status.textContent !== text) status.textContent = text;
   }
@@ -672,6 +683,8 @@
     const state = active;
     if (!state) return;
     clearCaption(state);
+    // 未保存的旁听内容只属于本通话，切换模式不是挂断。
+    timeline=timeline.filter(row=>!row.transient || row.call!==state.owner);
     marker.removeAttribute("data-in-call");
     active = null; pendingVoice=null; if (!disposed) refresh();
     clearTimeout(state.timer);
@@ -693,6 +706,8 @@
       speakerMuted = value;
       if (value) state.playback = null; // controls 会清空播放器，恢复时不补播静音期间的文字。
       state.playing = false;
+      state.playbackStatus = null;
+      state.paused = false;
       state.lastOutput = undefined;
     }
     drawLevels(state.levels.fill(0));
@@ -734,8 +749,12 @@
     state.levels.push(Math.min(1,Math.sqrt((level || 0) / 250))); state.levels.shift();
     drawLevels(state.levels);
     state.phase = audible ? frame.phase : 0;
+    state.playbackStatus = !speakerMuted && !state.listenOnly ? frame.playback_status : null;
+    state.ownerStatus = audible && !scene?.isolated ? frame.owner_status : null;
     // 跨过音节间的短暂停顿，避免颜色和读屏状态频繁跳动。
-    if (output) state.lastOutput = Date.now();
+    state.paused = !!state.playbackStatus && frame.paused === true && audible;
+    if (state.paused) state.lastOutput = undefined;
+    else if (output) state.lastOutput = Date.now();
     state.playing = state.lastOutput != null && Date.now() - state.lastOutput < 320;
   }
   function updateInput(state, frame) {
@@ -775,7 +794,13 @@
         if(Number.isFinite(event.elapsed_ms)) state.started=Date.now()-event.elapsed_ms;
         if(!state.changing && revision===state.micRevision && typeof event.mic_muted==='boolean' && micMuted!==event.mic_muted){micMuted=event.mic_muted;state.micRevision++;clearCaption(state);controls();}
         if(!state.changing && typeof event.speaker_muted==='boolean' && speakerMuted!==event.speaker_muted){speakerMuted=event.speaker_muted;controls();}
+        if(event.kind==='voice_unsent' && event.epoch===scene?.epoch && !scene?.isolated){
+          const row=state.voiceRows.get(event.at);
+          if(row){ row.badge='语音 · 未发送';paint(); }
+        }
         if(event.kind==='voice_turn' && event.epoch===scene?.epoch && event.turn>state.seenTurn){
+          if(!event.isolated && !scene?.isolated && !state.listenOnly && Number.isFinite(event.at) && event.text)
+            voiceLine(state,event.at,'me',event.text);
           state.seenTurn=event.turn;
           if(!chatJob || (chatJob.turn && chatJob.turn < event.turn)){
             if(chatJob?.row && !chatJob.expired) setBody(chatJob.row,'已停止');
@@ -807,7 +832,7 @@
       updateInput(state, event.audio);
       const audible = !micMuted && revision === state.micRevision && event.audio?.mic_online !== false && state.micOnline !== false
         && (event.audio?.mic_revision == null || event.audio.mic_revision === state.deviceRevision);
-      if (event.kind === 'transcript' && audible) {
+      if (event.kind === 'transcript' && audible && (event.epoch == null || event.epoch === scene?.epoch)) {
         state.draft = '';
         state.rows = event.rows.map(([id,text]) => [id, id === '重叠' ? overlapNote : text]);
         state.showUntil = Date.now() + 3500;
@@ -826,7 +851,10 @@
         }
         for (const [i,[id,text]] of state.rows.entries()) {
           // 重连时最后一行可能已作为本次通话的语音输入从会话载入。
-          if(state.native && event.addressed && i===state.rows.length-1 && state.restored.delete(event.at)) continue;
+          if(event.addressed && i===state.rows.length-1 && !scene?.isolated && !discussion && !state.listenOnly) {
+            voiceLine(state,event.at,id,text);
+            continue;
+          }
           const retained=event.recorded?.[i]||false;
           line(id,text,event.addressed && i===state.rows.length-1,!!scene?.isolated && !retained,retained);
 
@@ -843,7 +871,6 @@
         if (event.action === 'silent' || event.action === 'resume') change('speaker_muted',event.action === 'silent');
         if (event.action === 'stop') { state.playback = null; pop('已停止播报'); }
       }
-      if(!state.native && event.kind==='barge' && audible && !state.listenOnly && !scene?.isolated && chatJob?.voice===state && !chatJob.privateContext && !chatJob.cancel && event.epoch===scene?.epoch && (!chatJob.audioTurn||event.turn===chatJob.audioTurn)) void interruptJob(chatJob,state);
       if (!state.native && event.kind === 'input' && !state.listenOnly) {
         if (audible) void submit(event.text,state,event.turn,event);
         else cancelAudio(state,event.turn);
@@ -862,6 +889,7 @@
     const state = {examples:new Map(), saved:new Set(), recognized:new Set(), manual:new Set(), micRevision:0, changing:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
     state.native=desktopCall;
     state.restored=existing?.restored || new Set();
+    state.voiceRows=new Map();
     state.seenTurn=existing ? existing.seenTurn || 0 : 0;
     active = state;
     marker.setAttribute("data-in-call", "");
@@ -875,7 +903,7 @@
     try {
       const result = existing || await call(state.native?'sidecar.dial':'sidecar.start',{
         owner:state.owner,discussion:discussion&&!scene,listen_only:state.listenOnly,speaker_muted:speakerMuted,
-        ...(state.native ? {name:find('#title').textContent,model:marker.model,effort:marker.effort||'medium'} : {})});
+        model:marker.model,...(state.native ? {name:find('#title').textContent,effort:marker.effort||'medium'} : {})});
       if(state.native && result.owner) state.owner=result.owner;
       if (live(state) && state.native) {
         micMuted=!!result.mic_muted;
@@ -1074,10 +1102,11 @@
   at('#settings').onclick = openSettings;
   releases.push(()=>stopNavigation?.());
   async function interruptJob(job,state){
-    if(job.interrupting || job.cancel || !job.turn) return;
+    const next=pendingVoice;
+    if(job.interrupting || job.cancel || !job.turn || next?.state!==state || next.event.replaces!==job.turn || next.epoch!==scene?.epoch) return;
     job.interrupting=true;
     try {
-      const result=await call('sidecar.chat_cancel',{turn:job.turn,barge:true,owner:state.owner,epoch:scene?.epoch});
+      const result=await call('sidecar.chat_cancel',{turn:job.turn,barge:true,owner:state.owner,epoch:next.epoch,audio_turn:next.turn});
       if(result.protected){job.privateContext=true;return;}
       job.cancel=true;stopSpeech(job);
     }catch{if(live(state))pop('原回答还在结束，等待提交插话',1);}
@@ -1182,7 +1211,12 @@
       const view = await call('sidecar.chat_poll',{turn:job.turn});
       if (disposed || chatJob !== job) return;
       acceptScene(view.scene);
-      if (job.expired || (view.scene && job.isolated && job.epoch!==view.scene.epoch)) { removeLine(job.row); if(view.busy){chatTimer=setTimeout(()=>watch(job),85);return;} chatJob=null;refresh();resumeVoice();return; }
+      if (job.expired || (job.isolated && job.epoch!==scene?.epoch)) {
+        endExpiredReply(job);
+        if (view.busy) { chatTimer=setTimeout(()=>watch(job),85); return; }
+        chatJob=null;refresh();resumeVoice();return;
+      }
+      job.received = !!view.text;
       const stopped = job.cancel || view.cancelled;
       updateManager(view);
       showAttention(view.attention);
@@ -1201,7 +1235,8 @@
     } catch {
       if (disposed || chatJob!==job) return;
       stopSpeech(job);
-      setBody(job.row,'连接已中断，请重新打开对话查看结果');
+      if (job.expired) endExpiredReply(job);
+      else setBody(job.row,'连接已中断，请重新打开对话查看结果');
     }
     if (!disposed && job === chatJob) { chatJob = null; refresh(); void acknowledge();resumeVoice(); }
   }
@@ -1216,7 +1251,7 @@
     if (attention.maintenance) { if(state)cancelAudio(state,turn);pop("正在整理上下文，请稍后发送",1); return false; }
     if (chatJob) {
       if (state) {
-        if (event.epoch && event.epoch===scene?.epoch && chatJob.voice===state && !chatJob.privateContext) {
+        if (event.epoch && event.epoch===scene?.epoch && chatJob.voice===state && !chatJob.privateContext && Number.isSafeInteger(event.replaces) && (!chatJob.turn || event.replaces===chatJob.turn)) {
           // 只接续同一通话中最新的有效定稿，不触及独立后台任务。
           pendingVoice={state,turn,text,event,epoch:event.epoch,revision:state.micRevision};
           void interruptJob(chatJob,state);
@@ -1264,7 +1299,11 @@
       return true;
     } catch {
       stopSpeech(job);
-      if(state && live(state))cancelAudio(state,turn);
+      if(state && live(state)) {
+        cancelAudio(state,turn);
+        const row=state.voiceRows.get(event.at);
+        if(row && !job.isolated){row.badge='语音 · 未发送';paint();}
+      }
       if (!disposed) { chatJob = null; refresh(); if(!job.cancel) pop('发送失败，请检查模型或当前状态',0);resumeVoice(); }
       return false;
     }
@@ -1287,11 +1326,11 @@
     paint();
     showAttention(view.attention);
     if (view.call?.native_panel) {
-      const restored=new Set(view.history.filter(item=>(item.role==='user'||item.role==='report-question') && item.voice?.call_id && item.voice.call_id===view.call.call_id).map(item=>item.voice.ms));
+      const restored=new Set(view.history.filter(item=>(item.role==='user'||item.role==='report-question'||item.voice?.unsent) && item.voice?.call_id && item.voice.call_id===view.call.call_id).map(item=>item.voice.ms));
       void start({...view.call,seenTurn:view.turn||0,restored});
     }
     if (view.busy && !view.attention?.maintenance) {
-      chatJob = {turn:view.turn,nativeSpeech:true,voice:active,epoch:scene?.epoch,isolated:!!view.isolated,row:line('bot',view.text || '正在回答…',false,!!view.isolated)};
+      chatJob = {turn:view.turn,nativeSpeech:true,voice:active,epoch:scene?.epoch,isolated:!!view.isolated,received:!!view.text,row:line('bot',view.text || '正在回答…',false,!!view.isolated)};
       void watch(chatJob);
     }
     refresh();

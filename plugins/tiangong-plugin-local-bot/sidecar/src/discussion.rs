@@ -9,6 +9,8 @@ pub(crate) fn has_words(text: &str) -> bool {
 }
 struct Profile {
     center: Vec<f32>,
+    first: u64,
+    confirmed_at: Option<u64>,
     last: u64,
     hits: u32,
     required: u32,
@@ -30,6 +32,7 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
 pub struct People {
     profiles: Vec<Profile>,
     known: usize,
+    active_since: u64,
 }
 impl People {
     pub fn confirmed(&self, label: &str) -> Option<&[f32]> {
@@ -39,6 +42,33 @@ impl People {
             .find(|p| id > 0 && p.id == id)
             .map(|p| p.center.as_slice())
     }
+    // 手动纠正只重启场景观察窗口，不复用编号或清除已确认的发言人资料。
+    pub fn restart_activity(&mut self, now: u64) {
+        self.profiles.retain(|p| p.id != 0);
+        self.active_since = now;
+    }
+    // 只有在疑似新声源出现前就已稳定的发言人，才能继续原来的普通对话。
+    // 后出现的声源即使先获得编号，也不能靠确认次序成为原发言人。
+    pub fn established_before_candidates(&self, label: &str) -> bool {
+        let Some(id) = label
+            .strip_prefix('S')
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        let Some(since) = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.confirmed_at)
+        else {
+            return false;
+        };
+        self.profiles
+            .iter()
+            .filter(|p| p.id == 0)
+            .all(|p| since < p.first)
+    }
     pub fn counts(&mut self, now: u64) -> (usize, usize, usize) {
         self.profiles
             .retain(|p| p.id != 0 || now.saturating_sub(p.last) < 30000);
@@ -46,7 +76,9 @@ impl People {
             self.known,
             self.profiles
                 .iter()
-                .filter(|p| p.id != 0 && now.saturating_sub(p.last) < 60000)
+                .filter(|p| {
+                    p.id != 0 && p.last >= self.active_since && now.saturating_sub(p.last) < 60000
+                })
                 .count(),
             self.profiles.len() - self.known,
         )
@@ -106,6 +138,7 @@ impl People {
             if p.id == 0 && p.hits >= p.required && p.ms >= 3000 {
                 self.known += 1;
                 p.id = self.known;
+                p.confirmed_at = Some(end);
             }
             return p.id;
         }
@@ -116,6 +149,8 @@ impl People {
             2
         };
         self.profiles.push(Profile {
+            first: start,
+            confirmed_at: None,
             required,
             last_turn: turn,
             center: v,
@@ -157,11 +192,26 @@ impl Diarizer {
         &mut self,
         x: &[f32],
         identity: &std::sync::Mutex<crate::identity::Call>,
+        require_all: bool,
     ) -> Result<Vec<(usize, usize)>> {
-        let spans = self.regions(x)?;
+        // 实时 VAD 在句末裁掉了静音。仅给分声模型补一小段右侧上下文，
+        // 让尾音不落在模型边界；核验与 ASR 仍只接受原始帧。
+        let spans = if require_all && x.len() < 160000 {
+            let mut padded = x.to_vec();
+            padded.resize((x.len() + 16000).min(160000), 0.);
+            let mut spans = self.regions(&padded)?;
+            spans.retain(|(a, _, _)| *a < x.len());
+            for (_, b, _) in &mut spans {
+                *b = (*b).min(x.len());
+            }
+            spans
+        } else {
+            self.regions(x)?
+        };
         if spans.iter().any(|(_, _, overlap)| *overlap) {
             return Ok(vec![]);
         }
+        let count = spans.len();
         let mut verified = Vec::new();
         for (a, b, _) in spans {
             if b - a < 12800 {
@@ -183,6 +233,10 @@ impl Diarizer {
             if matches {
                 verified.push((a, b));
             }
+        }
+        // 私人定稿只能合并每一段均通过本人核验的停顿，不能跨过访客或未知片段。
+        if require_all && verified.len() != count {
+            verified.clear();
         }
         Ok(verified)
     }
@@ -433,6 +487,14 @@ pub fn normalize_call(raw: &str) -> String {
     }
     format!("天工{body}")
 }
+pub(crate) fn invitation_answer(t: &str) -> Option<bool> {
+    match t {
+        "可以" | "说吧" | "好的" | "好" | "你说" | "可以你说吧" | "请讲" | "同意" | "可以啊"
+        | "OK" => Some(true),
+        "不用" | "拒绝" | "不了" | "等会儿" | "先别" => Some(false),
+        _ => None,
+    }
+}
 impl Meeting {
     pub fn tick(&mut self, now: u64) -> bool {
         if self.deadline.is_some_and(|v| now >= v) {
@@ -477,25 +539,15 @@ impl Meeting {
         self.due = None;
         let (speaker, text) = last?;
         let t: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
-        if asking && rows.is_empty() {
-            if matches!(
-                t.as_str(),
-                "可以"
-                    | "说吧"
-                    | "好的"
-                    | "好"
-                    | "你说"
-                    | "可以你说吧"
-                    | "请讲"
-                    | "同意"
-                    | "可以啊"
-                    | "OK"
-            ) {
-                return self.prompt("已获同意，请补充一句。");
-            }
-            if matches!(t.as_str(), "不用" | "拒绝" | "不了" | "等会儿" | "先别") {
-                return None;
-            }
+        if asking
+            && rows.is_empty()
+            && let Some(granted) = invitation_answer(&t)
+        {
+            return if granted {
+                self.prompt("已获同意，请补充一句。")
+            } else {
+                None
+            };
         }
         let follow = self.follow_until > 0
             && end <= self.follow_until
@@ -604,6 +656,26 @@ mod speaker_tests {
         }
         assert_eq!(people.counts(12000), (2, 2, 0));
         assert_eq!(people.counts(80000), (2, 0, 0));
+    }
+    #[test]
+    fn candidate_order_does_not_grant_private_access() {
+        let mut people = People::default();
+        let a = vec![1., 0., 0.];
+        let b = vec![0., 1., 0.];
+        assert_eq!(people.observe(a.clone(), 0, 1600, 1600), 0);
+        assert_eq!(people.observe(b.clone(), 2000, 3600, 3600), 0);
+        assert_eq!(people.observe(b.clone(), 4000, 5600, 5600), 1);
+        assert_eq!(people.counts(5600), (1, 1, 1));
+        assert!(!people.established_before_candidates("S1"));
+        assert!(!people.established_before_candidates("S?"));
+        assert_eq!(people.observe(a.clone(), 6000, 7600, 7600), 2);
+        assert_eq!(people.counts(7600), (2, 2, 0));
+        people.restart_activity(8000);
+        assert_eq!(people.counts(8000), (2, 0, 0));
+        assert_eq!(people.observe(a, 8500, 10100, 10100), 2);
+        assert_eq!(people.counts(10100), (2, 1, 0));
+        assert_eq!(people.observe(b, 10500, 12100, 12100), 1);
+        assert_eq!(people.counts(12100), (2, 2, 0));
     }
     #[test]
     fn normalize_only_when_addressed() {

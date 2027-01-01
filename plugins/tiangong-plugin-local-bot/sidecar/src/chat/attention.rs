@@ -270,6 +270,7 @@ impl Attention {
 
 impl Chat {
     pub(super) fn flush_reports(&mut self) {
+        self.flush_voice();
         if let Some(root) = &self.root
             && self.lease.is_some()
             && !self.pending

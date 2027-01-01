@@ -47,17 +47,26 @@ impl Voice {
         stop: &AtomicBool,
         mut push: impl FnMut(&[f32]) -> bool,
     ) -> Result<()> {
-        if !text.is_empty() && !stop.load(Ordering::Acquire) {
+        for sentence in super::sentences(text) {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let request = SynthesisRequest::builder()
-                .text(text)
+                .text(sentence)
                 .seed(VOICE_SEED)
                 .temperature(0.65)
-                .auto_chunk(text.chars().count() > 80)
+                .auto_chunk(sentence.chars().count() > 80)
                 .voice_prompt((*self.prompt).clone())
                 .build();
+            let mut accepted = true;
             self.model.synthesize_streaming(&request, |chunk| {
-                !stop.load(Ordering::Acquire) && push(&chunk.samples)
+                accepted = !stop.load(Ordering::Acquire) && push(&chunk.samples);
+                accepted
             })?;
+            // 回调拒绝后模型也可以正常返回；不再尝试本段剩余句子。
+            if !accepted {
+                break;
+            }
         }
         Ok(())
     }

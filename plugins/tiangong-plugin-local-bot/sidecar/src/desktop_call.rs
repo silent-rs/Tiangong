@@ -437,6 +437,8 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
             f.focus = mirror.focus;
             f.status = if mirror.started.is_none() {
                 "正在连接"
+            } else if audio["paused"] == true && !f.mic_muted && !f.speaker_muted {
+                "已暂停 · 正在听你说"
             } else if speaking {
                 "正在播报"
             } else if f.mic_muted {
@@ -449,15 +451,15 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
                 "听到讲话"
             } else if audio["resyncing"] == true {
                 "正在同步"
-            } else if c.player.lock().unwrap().pending {
-                "正在回答"
+            } else if let Some(status) = audio["playback_status"].as_str() {
+                status
             } else {
-                "正在聆听"
+                audio["owner_status"].as_str().unwrap_or("等待发言")
             }
             .into();
             mirror.audio = audio;
             match kind.as_str() {
-                "input" | "barge" if !f.listen_only && !f.mic_muted => {
+                "input" if !f.listen_only && !f.mic_muted => {
                     tx.send_replace(ev);
                 }
                 "ready" | "notice" => mirror.push(ev),
@@ -483,7 +485,6 @@ async fn converse(
     args: Value,
     mut rx: tokio::sync::watch::Receiver<Value>,
 ) {
-    let mut active: Option<(u64, Value, Value)> = None;
     while rx.changed().await.is_ok() && c.running() {
         let event = rx.borrow_and_update().clone();
         let Some(bot) = weak.upgrade() else { break };
@@ -495,11 +496,11 @@ async fn converse(
         {
             continue;
         }
-        if let Some((turn, previous, audio)) = active.as_ref()
-            && previous == epoch
-            && (event["kind"] != "barge" || audio == &event["turn"])
-        {
-            let cancel = json!({"turn":turn,"owner":owner,"epoch":epoch,"barge":true});
+        if event["kind"] != "input" {
+            continue;
+        }
+        if let Some(turn) = event["replaces"].as_u64() {
+            let cancel = json!({"turn":turn,"owner":owner,"epoch":epoch,"barge":true,"audio_turn":event["turn"]});
             if let Ok(view) = bot.handle("chat_cancel", cancel).await
                 && view["busy"] == true
             {
@@ -515,29 +516,40 @@ async fn converse(
                 }
             }
         }
-        if event["kind"] != "input" || !c.running() || rx.has_changed().unwrap_or(true) {
+        if !c.running() || rx.has_changed().unwrap_or(true) {
             continue;
         }
         let audio_turn = &event["turn"];
         let send = json!({"text":event["text"],"epoch":epoch,"spoken":true,"voice_owner":owner,"audio_turn":audio_turn,"native_speech":true,"model":args["model"],"effort":args["effort"]});
         match bot.handle("chat_send", send).await {
             Ok(result) => {
-                active = Some((
-                    result["turn"].as_u64().unwrap(),
-                    epoch.clone(),
-                    audio_turn.clone(),
-                ));
                 let mut mirror = c.panel.get().unwrap().lock().unwrap();
                 if mirror.epoch == *epoch {
-                    mirror.push(json!({"kind":"voice_turn","turn":result["turn"],"epoch":epoch,"isolated":result["isolated"]==true}));
+                    let mut receipt = json!({"kind":"voice_turn","turn":result["turn"],"epoch":epoch,"isolated":result["isolated"]==true});
+                    // The transcript can be evicted before the workspace reconnects. Only
+                    // attach a private, accepted message, never the surrounding audio rows.
+                    if result["isolated"] != true && event["isolated"] == false {
+                        receipt["at"] = event["at"].clone();
+                        receipt["text"] = event["text"].clone();
+                    }
+                    mirror.push(receipt);
                 }
             }
             Err(_) => {
-                let mut p = c.player.lock().unwrap();
-                if *audio_turn == p.turn {
+                {
+                    let mut p = c.player.lock().unwrap();
+                    if *audio_turn != p.turn {
+                        continue;
+                    }
                     p.cancel();
-                    c.notice("本次语音未提交，请检查模型或等待当前任务结束");
                 }
+                if let Some(panel) = c.panel.get() {
+                    let mut mirror = panel.lock().unwrap();
+                    if mirror.epoch == *epoch && event["isolated"] == false {
+                        mirror.push(json!({"kind":"voice_unsent","epoch":epoch,"at":event["at"]}));
+                    }
+                }
+                c.notice("本次语音未提交，请检查模型或等待当前任务结束");
             }
         }
     }
@@ -576,6 +588,113 @@ mod tests {
             thread: None,
         });
         (bot, ctrl)
+    }
+    #[tokio::test]
+    #[ignore = "offline speech models, synthetic voice, wiremock, temporary private session"]
+    async fn native_voice_message_reopen() -> Result<()> {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let _guard = crate::PRIMARY_TEST.lock().await;
+        let dir = tempfile::tempdir()?;
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"role":"assistant","content":"收到。"},"finish_reason":"stop"}]}))).mount(&server).await;
+        let (bot, c) = fixture();
+        let args = json!({"sense":true,"owner":"demo","model":"test","effort":"low"});
+        bot.chat
+            .lock()
+            .await
+            .replay_model(dir.path().into(), server.uri())
+            .unwrap();
+        c.scene.lock().unwrap().begin(&args);
+        let epoch = c.scene.lock().unwrap().epoch;
+        c.panel
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .clear_stale(&c, epoch);
+        let root = std::env::var_os("LOCAL_BOT_TEST_VOICE").context("models")?;
+        let mut pipeline = Pipeline::new(Path::new(&root), &args)?;
+        let voices = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").context("voices")?);
+        let clip = |n| -> Result<Vec<f32>> {
+            let mut f = hound::WavReader::open(voices.join(format!("0-{n}.wav")))?;
+            Ok(f.samples::<i16>()
+                .map(|s| s.unwrap() as f32 / 32768.)
+                .collect())
+        };
+        let d = pipeline.diarizer.as_mut().unwrap();
+        for n in 0..4 {
+            d.decode(&pipeline.asr, &clip(n)?, 5000 * (n + 1), |_| false)?;
+        }
+        c.identity.lock().unwrap().saved(
+            &json!({"confirmed":true,"mine":true}),
+            d.people.confirmed("S1").context("owner")?,
+        )?;
+        let mut x = vec![0.; 6400];
+        // 已核验本人普通陈述「我希望下个星期能够完成」，没有唤醒词或问句。
+        x.extend(clip(5)?);
+        x.extend([0.; 25600]);
+        let mut at = pipeline.origin;
+        for frame in x.as_chunks::<512>().0 {
+            at += Duration::from_millis(32);
+            pipeline.feed(&c, frame, at, 0)?;
+        }
+        let mut input = None;
+        while let Ok(e) = bot.voice.lock().await.as_mut().unwrap().events.try_recv() {
+            if e["kind"] == "input" {
+                assert!(input.replace(e).is_none());
+            }
+        }
+        let event =
+            input.with_context(|| format!("未生成输入，阶段：{:?}", c.owner_status(epoch, 0)))?;
+        let text = event["text"].clone();
+        let (tx, rx) = tokio::sync::watch::channel(Value::Null);
+        let worker = tokio::spawn(converse(Arc::downgrade(&bot), c.clone(), args, rx));
+        tx.send_replace(event);
+        timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let view = bot.handle("chat_poll", json!({"turn":1})).await;
+                if let Ok(view) = view
+                    && view["busy"] == false
+                {
+                    assert_eq!(view["text"], "收到。");
+                    break;
+                }
+            }
+        })
+        .await?;
+        drop(tx);
+        worker.await?;
+        bot.handle("stop", json!({"owner":"demo"})).await?;
+        drop(bot);
+        let session = tiangong_core::session::Session::load_from_storage(dir.path(), "primary")
+            .map_err(anyhow::Error::msg)?;
+        let users = session
+            .messages
+            .iter()
+            .filter(|m| m.is_user_input())
+            .collect::<Vec<_>>();
+        assert_eq!(users.len(), 1);
+        assert_eq!(
+            crate::scene::voice_data(users[0]).unwrap()["call_id"],
+            c.call_id
+        );
+        assert!(users[0].final_reply().is_some());
+        let reopened = Bot::default();
+        reopened.rules_loaded.set(()).unwrap();
+        reopened
+            .chat
+            .lock()
+            .await
+            .replay_model(dir.path().into(), server.uri())?;
+        let history = reopened.desktop("chat_open", json!({})).await?["history"].clone();
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        assert_eq!(history[0]["role"], "user");
+        assert_eq!(history[0]["text"], text);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(history[1]["role"], "bot");
+        assert_eq!(history[1]["text"], "收到。");
+        Ok(())
     }
     fn pipe(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
