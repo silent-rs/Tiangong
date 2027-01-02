@@ -21,7 +21,7 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
 <label>空闲 30 分钟后自动整理上下文<input type="checkbox" id="idle-auto" disabled></label>
 <p>达到上下文窗口一半后可调用模型整理，会消耗额度。关闭时仅提醒。</p></section>
 <section><h3>语音通话</h3>
-<p>点击语音按钮直接接通。单人通话无需唤醒词，本机判断是在对助手说话后才显示定稿并交给所选模型。判断可能出错，谈及隐私时请静音。使用本机声音时也会朗读带资料的最终回答。多人讨论默认只发送明确点名天工的当句，可在状态栏切换为只旁听。</p>
+<p>Apple Silicon 上的单人通话可使用 LLaDA3.0-Live。请准备 Live 和 Qwen3-ASR。Live 负责听说，语音识别只在本机记录你的发言。双方文字保存到中枢消息，不保存录音。</p><h3>原通话 · 转写、声纹和会议</h3><p>以下设置和资源供原通话使用。单人定稿交给所选模型，多人讨论默认只发送点名天工的当句。</p>
 <p>单人全双工通话中，确认持续人声后暂停播报。已记住本人时还会核对声纹，未登记时无法排除旁人。附和或未听清时从暂停处继续。</p>
 <label>让中枢判断插话是否需要改答<input id="judge-barge" type="checkbox" disabled aria-describedby="judge-help"></label>
 <p id="judge-help">默认关闭：播报中说话只暂停，想换问题可先说「停止播报」。开启后，本机判定是对助手说的插话定稿会额外发送给所选模型判断，可能消耗额度。不发送音频、声纹或聊天历史。判断失败或超时会续播。</p>
@@ -145,7 +145,7 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
       host.innerHTML = `<p id="voice-help"></p><button id="preview">试听声音</button>
         <div id="pack-list"></div><p id="transfer" role="status"></p>`;
       const help=at('#voice-help');
-      help.textContent = !vox ? '当前平台仅支持识别与文字回复。' : !vox.ready ? '准备 VoxCPM2 4bit 后即可播报。' : '本机识别和播报，下载完成后下次通话生效。';
+      help.textContent = !vox ? '原通话在当前平台仅支持识别与文字回复。' : !vox.ready ? '准备 VoxCPM2 4bit 后即可播报。' : '本机识别和播报，下载完成后下次通话生效。';
       // Never silently opt a previous transcription-only user into model submission.
       if (data.invalid || config.transcribe_only || (vox && config.tts==='off')) {
         help.textContent = data.invalid ? '原语音配置异常，已暂停语音。' : config.transcribe_only ? '已保留原来的仅本地转写设置。' : '已保留原来的关闭播报设置。';
@@ -165,7 +165,7 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
         try {await call('voice_preview',{});} catch {at('#message').textContent='试听失败，请检查模型、参考音色和扬声器';}
         finally {if(current()) void voiceSettings();}
       };
-      for (const pack of packs.filter(p=>['asr','discussion','voxcpm4'].includes(p.id))) {
+      for (const pack of packs.filter(p=>['llada3-live','asr','discussion','voxcpm4'].includes(p.id))) {
         const row = document.createElement('div'); row.className = 'row';
         const title = document.createElement('span'); title.textContent = pack.label;
         const info = document.createElement('small'); info.textContent = `${pack.ready?'已就绪':'未准备'} · ${size(pack.size)}`; title.append(info);
@@ -176,11 +176,11 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
           info.textContent = `${Math.floor(transfer.bytes/pack.size*100)}% · ${transfer.file || '校验中'}`;
         } else {
           action.disabled = !!active || !!running;
-          action.textContent = pack.ready ? '校验修复' : '下载';
+          action.textContent = pack.ready ? '校验修复' : pack.id==='llada3-live' ? '准备模型' : '下载';
           action.onclick = () => {
             if (action.dataset.confirm === 'yes') return void voiceSettings('voice_prepare',{pack:pack.id,confirmed:true});
             action.dataset.confirm = 'yes'; action.textContent = '确认下载';
-            at('#transfer').textContent = `缺失或损坏时将从模型源下载 ${pack.label}（最多 ${size(pack.size)}），保存到插件数据目录。`;
+            at('#transfer').textContent = pack.id==='llada3-live' ? `优先导入本机 ModelScope 缓存，否则从 Hugging Face 下载（最多 ${size(pack.size)}），校验后保存到插件数据目录。` : `缺失或损坏时将从模型源下载 ${pack.label}（最多 ${size(pack.size)}），保存到插件数据目录。`;
           };
         }
         row.append(title,action); at('#pack-list').append(row);

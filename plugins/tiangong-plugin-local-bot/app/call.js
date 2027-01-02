@@ -111,6 +111,7 @@
     }
   }
   let scene = null, sceneTimer, pendingVoice=null, desktopCall=false;
+  let liveAvailable=false;
   const clock = seconds => seconds == null ? '' : `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
   function acceptScene(next) {
     if (disposed || !Number.isSafeInteger(next?.epoch) || next.epoch < (scene?.epoch ?? 0)) return;
@@ -145,7 +146,8 @@
     at('#mode span').textContent=(scene.notes?.active?'● 记录 · ':'')+scene.label + (scene.hosting && scene.seconds!=null ? ` · ${clock(scene.seconds)}` : '');
     at('#mode').title = scene.reason;
     at('.dot').style.background = scene.meeting ? '#a78bfa' : scene.isolated ? '#38bdf8' : '#22c55e';
-    if (active && !active.listenOnly) find('#call-mode').textContent=scene.label;
+    if (active?.live) at('#mode span').textContent='LLaDA3.0-Live';
+    if (active && !active.listenOnly) find('#call-mode').textContent=active.live?'LLaDA3.0-Live':scene.label;
     if (reminder) pop(scene.reminder,2,`agenda-${scene.epoch}-${scene.reminder}`);
     const count=at('#note-count');
     if(count) count.textContent=String(scene.notes?.count||0);
@@ -239,6 +241,10 @@
     } catch { if(panel.isConnected) at('#scene-reason').textContent='未能核对发言，请检查称呼或重新打开。'; }
   }
   function renderScene(){
+    if (active?.live || (liveAvailable && !scene?.isolated)) {
+      details.innerHTML='<h3>LLaDA3.0-Live</h3><p>单人通话由本机处理。双方文字保存在中枢消息中，不保存录音。</p>';
+      return;
+    }
     details.innerHTML=`<h3>当前行为 · 自动判断</h3><p id="scene-reason"></p><p id="scene-privacy"></p><p id="scene-agenda"></p><div class="scene-actions"></div><div id="scene-rules"></div>`;
     at('#scene-reason').textContent=scene?.reason || '无需预选模式。正常交流即可，识别有误时在此纠正。';
     at('#scene-privacy').textContent=scene?.isolated ? '已显示的消息仍在列表中。模型不接收私人历史或工具。'+(scene.can_send?'可点名、同人短追问和确认补充。':scene.accepts_call?'说“天工，请发表意见”即可提问，只发送点名当句。':'语音仅在本机旁听。') : (active?.listenOnly?'仅本地转写':active&&!scene?.sensing?'当前仅按对话内容判断，未启用分声。':'可根据语义和发言关系调整，未授权不记录会议。');
@@ -306,7 +312,19 @@
     }
   }
   function renderDetails() {
-    if (open === 'mode') {
+    if (open === 'dial') {
+      details.innerHTML=`<h3>实时语音 · LLaDA3.0-Live</h3><p>单人通话，不区分本人和旁人。双方文字将保存在本机中枢消息中，不保存录音。请确认周围人同意，模型加载后才会开麦。</p><div class="scene-actions"><button class="choice" id="dial-live">接通单人通话</button></div>`;
+      const model=marker.model;
+      if(model) {
+        const label=document.createElement('label');
+        label.innerHTML='<input type="checkbox" id="share-live"> 允许 Bot 在文字追问时参考本次通话';
+        const info=document.createElement('p');
+        info.textContent=`最近 12 条定稿可按需发给 ${models.find(m=>m.key===model)?.label || '当前模型'}，可能离开本机并保留在对话历史中。不会发送录音。`;
+        at('#dial-live').parentElement.before(label,info);
+      }
+      at('#dial-live').onclick=()=>void start(null,true,!!model && model===marker.model && at('#share-live')?.checked===true);
+      at('#dial-live').focus();
+    } else if (open === 'mode') {
       renderScene();
     } else if (open === 'signal') {
       details.innerHTML = '<h3>本次通话</h3><p id="counts"></p><div id="asr-detail" hidden></div><div id="people"></div>' + (discussion ? '<p>可修改本次通话的发言人名称。未确认与重叠片段不强行归属。</p>' : '');
@@ -582,7 +600,36 @@
     // 保留已经显示的正文，不用过期轮次的取消事件覆盖它。
     if (job.row) setBody(job.row, job.received ? job.row.text : '已停止');
   }
+  let liveRevision=0, liveSyncing=false, liveWarning='';
+  function mergeLive(view) {
+    if(disposed || scene?.isolated || !Number.isSafeInteger(view?.revision) || view.revision<liveRevision) return;
+    const changed=view.revision>liveRevision;liveRevision=view.revision;
+    if(view.warning && view.warning!==liveWarning) pop(view.warning,1);
+    liveWarning=view.warning||'';if(!changed) return;
+    for(const item of view.rows || []) {
+      if(!item.id || !item.call_id || !['user','bot'].includes(item.role)) continue;
+      const idx=timeline.findIndex(r=>r.id===item.id);
+      if(!item.text) { if(idx>=0) timeline.splice(idx,1); continue; }
+      const row=storedRow({...item,voice:{live:true,call_id:item.call_id,interrupted:item.interrupted}});
+      if(idx>=0) { timeline[idx]=row; continue; }
+      const at=timeline.findIndex(r=>(r.orderAt || r.at || '').length>=19 && (r.orderAt || r.at)>item.at);
+      if(at<0)timeline.push(row);else timeline.splice(at,0,row);
+    }
+    paint();
+  }
+  async function syncLive() {
+    if(!liveAvailable || liveSyncing || !scene || scene.isolated || disposed) return;
+    const epoch=scene.epoch;
+    liveSyncing=true;
+    try {
+      const data=await call('sidecar.chat_live',{epoch,after:liveRevision});
+      if(scene?.epoch===epoch) mergeLive(data);
+    } catch { /* Retry on the next heartbeat, including after hangup. */ }
+    finally {liveSyncing=false;}
+  }
   function storedRow(item){
+    if(item.voice?.live) return {id:item.id,role:item.role==='user'?'user':'assistant',text:item.text,at:item.at,
+      label:item.role==='user'?'我':find('#title').textContent,badge:item.voice.interrupted?'语音 · 已打断':'语音'};
     if (item.role==='briefing') return {id:item.id,role:'assistant',text:item.text,at:item.at,
       label:find('#title').textContent,badge:item.reports?.length>1 ? `中枢汇报 · ${item.reports.length} 项` : '中枢汇报'};
     if (item.role==='task-report') {
@@ -621,7 +668,8 @@
     }
     const person=/^S\d+$/.test(id)?id:null;
     const role=id==='bot'?'assistant':id==='user'||addressed?'user':'notice';
-    const row={id:`live-${++serial}`,text:id==='重叠'?overlapNote:text,role,transient,person,
+    const now=new Date();
+    const row={id:`live-${++serial}`,orderAt:new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString().slice(0,-1).replace("T"," "),text:id==='重叠'?overlapNote:text,role,transient,person,
       call:active?.owner,retained,
       label:id==='bot'?find('#title').textContent:id==='user'?'我':caption(id),
       mention:addressed && discussion,
@@ -662,7 +710,7 @@
   }
   function renderCall(state) {
     let kind = 'listening', text = discussion ? `聆听中 · ${names.size} 人` : '等待发言';
-    if (!state.started) { kind = 'dialing'; text = '正在连接…'; }
+    if (!state.started) { kind = 'dialing'; text = state.live ? '正在加载本机模型…' : '正在连接…'; }
     else if (state.paused && !micMuted && !speakerMuted) text=state.playbackStatus;
     else if (state.playing && !speakerMuted) { kind = 'speaking'; text = '正在播报'; }
     else if (chatJob?.voice === state) { kind = 'thinking'; text = '正在回答…'; }
@@ -687,6 +735,8 @@
     timeline=timeline.filter(row=>!row.transient || row.call!==state.owner);
     marker.removeAttribute("data-in-call");
     active = null; pendingVoice=null; if (!disposed) refresh();
+    if (state.live) at('#mode span').textContent=scene?.label || '普通对话';
+    if(state.live) void syncLive();
     clearTimeout(state.timer);
     if (!state.remoteEnded) call('sidecar.stop',{owner:state.owner}).then(r=>{if(!active)acceptScene(r.scene);}).catch(()=>{});
     if (open) toggle('');
@@ -697,7 +747,22 @@
     if (!state.native || error) pop(message,error ? 0 : 2,'call-ended');
     if (!disposed && marker.hidden) marker.remove();
   }
-  function fail(state) { if (live(state)) stop('通话失败，请检查音频设备、权限和语音模型',true); }
+  const liveFailures = new Map(Object.entries({
+    window:'独立通话窗口未就绪，未启动麦克风', binding:'关联的 Bot 模型已变更，请重新选择或取消关联',
+    scene:'通话状态已变更，请重新打开中枢并确认语音设置', preview:'请先结束语音试听', storage:'请重新打开中枢后拨号',
+    start:'语音服务启动失败，请重新打开中枢', busy:'上次通话尚未释放资源，请稍后重试',
+    metal:'Metal 初始化失败，请关闭其他占用 GPU 的应用后重试', model:'LLaDA3.0-Live 权重加载失败，请在中枢设置中校验模型',
+    session:'语音会话初始化失败，请释放可用内存后重试', input:'麦克风输入流已关闭，请检查输入设备和权限',
+    context:'语音上下文已满，请重新拨号', metal_runtime:'Metal 推理中断，请释放 GPU 资源后重试',
+    inference:'模型推理中断，请重新拨号', worker:'语音引擎意外退出，请重新打开中枢', queue:'通话事件队列已满，请重新拨号',
+    dial:'无法连接拨号服务，请重新打开中枢', poll:'与通话服务的连接中断，请检查独立通话窗口', controls:'通话控制请求失败，请检查独立通话窗口',
+    ui:'通话界面更新失败，请重新打开中枢'
+  }));
+  function fail(state, code) {
+    if (!live(state)) return;
+    const reason = liveFailures.get(code) || '语音服务已中断，请重新打开中枢';
+    stop(state.live ? `本机 Live：${reason}` : '通话失败，请检查音频设备、权限和语音模型',true);
+  }
   function change(key, value) {
     const state = active;
     if (!state) return;
@@ -714,7 +779,7 @@
     renderCaption(state);
     controls();
     state.changing++;
-    call('sidecar.controls',{owner:state.owner,[key]:value}).catch(()=>fail(state)).finally(()=>state.changing--);
+    call('sidecar.controls',{owner:state.owner,[key]:value}).catch(()=>fail(state,'controls')).finally(()=>state.changing--);
   }
   mic.onclick = () => change('mic_muted',!micMuted);
   speaker.onclick = () => {
@@ -781,16 +846,32 @@
     if (!live(state)) return;
     try {
       const revision = state.micRevision;
-      const event = await call('sidecar.poll',{owner:state.owner,...(state.native ? {native_panel:true} : {})});
+      let event;
+      try {
+        event = await call('sidecar.poll',{owner:state.owner,...(state.native ? {native_panel:true} : {})});
+        state.pollFailures=0;
+      } catch {
+        // Only the native mirror is safe to poll again. Never retry a dial or a control.
+        if (live(state) && state.live && state.native && (state.pollFailures || 0)<2) {
+          state.pollFailures=(state.pollFailures || 0)+1;
+          state.timer=setTimeout(()=>poll(state),150*state.pollFailures);
+          return;
+        }
+        return fail(state,'poll');
+      }
       if (!live(state)) return;
       acceptScene(event.scene);
       if (event.kind === 'error' || event.kind === 'idle') {
+        if(state.live && event.kind === 'error') return fail(state,event.live_error);
         if (event.kind === 'idle') { discussion = false; at('#mode span').textContent = '普通对话'; at('.dot').style.background = ''; }
         return stop(event.text,event.kind === 'error');
       }
+      if(state.live && (event.kind || !state.nextSync || Date.now()>=state.nextSync)) {
+        state.nextSync=Date.now()+110;void syncLive();
+      }
       if(state.native){
         if(event.kind==='report_reply' && event.epoch===scene?.epoch && !scene.isolated) reportLine(event.text,event.reply_id);
-        if(event.kind==='ended') {state.remoteEnded=true;return stop('通话已结束');}
+        if(event.kind==='ended') {state.remoteEnded=true;return state.live && event.failed ? fail(state,event.live_error) : stop('通话已结束');}
         if(Number.isFinite(event.elapsed_ms)) state.started=Date.now()-event.elapsed_ms;
         if(!state.changing && revision===state.micRevision && typeof event.mic_muted==='boolean' && micMuted!==event.mic_muted){micMuted=event.mic_muted;state.micRevision++;clearCaption(state);controls();}
         if(!state.changing && typeof event.speaker_muted==='boolean' && speakerMuted!==event.speaker_muted){speakerMuted=event.speaker_muted;controls();}
@@ -878,9 +959,9 @@
       audio(state,event.audio,audible);
       renderCaption(state);
       if (live(state)) state.timer = setTimeout(()=>poll(state),state.native ? 90 : 35);
-    } catch { fail(state); }
+    } catch { fail(state,'ui'); }
   }
-  async function start(existing=null) {
+  async function start(existing=null,useLive=existing?.live===true,shareLive=false) {
     if (active || disposed) return;
     const ended = queue.findIndex(item => item.key === 'call-ended');
     if (ended !== -1) queue.splice(ended,1);
@@ -888,6 +969,8 @@
     toggle('');
     const state = {examples:new Map(), saved:new Set(), recognized:new Set(), manual:new Set(), micRevision:0, changing:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
     state.native=desktopCall;
+    state.live=useLive;
+    if(useLive) state.listenOnly=false;
     state.restored=existing?.restored || new Set();
     state.voiceRows=new Map();
     state.seenTurn=existing ? existing.seenTurn || 0 : 0;
@@ -903,7 +986,14 @@
     try {
       const result = existing || await call(state.native?'sidecar.dial':'sidecar.start',{
         owner:state.owner,discussion:discussion&&!scene,listen_only:state.listenOnly,speaker_muted:speakerMuted,
+        ...(useLive ? {live:true,epoch:scene?.epoch,share_live:shareLive} : {}),
         model:marker.model,...(state.native ? {name:find('#title').textContent,effort:marker.effort||'medium'} : {})});
+      if (state.live && result.live_error) {
+        state.remoteEnded=true;
+        return fail(state,result.live_error);
+      }
+      if(typeof result.live==='boolean') state.live=result.live;
+      if(live(state) && state.live && !state.native) {speakerMuted=!!result.speaker_muted;controls();}
       if(state.native && result.owner) state.owner=result.owner;
       if (live(state) && state.native) {
         micMuted=!!result.mic_muted;
@@ -914,17 +1004,18 @@
       }
       if(live(state)) {state.identity=result.identity===true; acceptScene(result.scene);}
       if (result.missing) {
-        if (live(state)) { stop('请先准备 Qwen3-ASR 1.7B，多人讨论还需分声资源',true); openSettings(); }
+        if (live(state)) { stop(state.live ? '请在中枢设置中准备 LLaDA3.0-Live 和 Qwen3-ASR' : '请先准备 Qwen3-ASR 1.7B，多人讨论还需分声资源',true); openSettings(); }
         return;
       }
       if (result.listen_only && live(state)) { state.listenOnly=true; find('#call-mode').textContent='仅本地转写'; controls(); }
       if (!live(state)) { if(!state.native || !disposed) await call('sidecar.stop',{owner:state.owner}); return; }
       poll(state);
-    } catch { fail(state); }
+    } catch { fail(state,'dial'); }
   }
   function toggleVoice() {
     if (active?.native) return;
     if (active) return stop();
+    if(liveAvailable && !scene?.isolated && !discussion) return toggle('dial');
     void start();
   }
   const releases = [() => messages.close()];
@@ -1007,6 +1098,7 @@
   async function checkAttention() {
     if (disposed) return;
     try {
+      if(connected && !active && !document.hidden) void syncLive();
       if (connected && !chatJob && !document.hidden) showAttention(await call('sidecar.chat_attention',{}));
     } catch { /* 临时断连不重置未读 */ }
     if (!disposed) attentionTimer = setTimeout(checkAttention, attention.maintenance ? 750 : active ? 1200 : 5000);
@@ -1030,8 +1122,8 @@
   function refresh() {
     if (disposed) return;
     if (active) renderCall(active);
-    input.update({isolated:!!scene?.isolated, busy:!!chatJob || !!attention.maintenance, connected, talking:!!active, usage, models, saving,
-      status:saving ? "保存中" : attention.maintenance ? "整理上下文中" : failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model ? '仅转写' : undefined,
+    input.update({liveAvailable,isolated:!!scene?.isolated, busy:!!chatJob || !!attention.maintenance, connected, talking:!!active, usage, models, saving,
+      status:saving ? "保存中" : attention.maintenance ? "整理上下文中" : failed ? '连接失败，请重新打开' : !connected ? '连接中' : !marker.model && !liveAvailable ? "仅转写" : undefined,
     });
   }
   function applyModel(view) {
@@ -1259,7 +1351,7 @@
       }
       return false;
     }
-    const job = {voice:event.share_notes ? null : state || active,audioTurn:turn,spoken:'',epoch:scene?.epoch,isolated:!!scene?.isolated};
+    const job = {voice:event.share_notes || active?.live ? null : state || active,audioTurn:turn,spoken:'',epoch:scene?.epoch,isolated:!!scene?.isolated};
     if (job.voice && !job.voice.listenOnly && job.voice.speakerOnline !== false && !speakerMuted) {
       if (job.voice.playback) stopSpeech(job.voice.playback);
       job.voice.playback = job;
@@ -1269,7 +1361,7 @@
     try {
       // 先提交给独立 Core，文字不依赖音频设备、播报队列或通话是否仍在线。
       const wantsSpeech = job.voice?.playback === job && !job.voice.ttsDisabled;
-      const result = await call('sidecar.chat_send',{text,model:marker.model,effort:marker.effort || 'medium',
+      const result = await call('sidecar.chat_send',{text,...(liveAvailable ? {single_live:true}:{}),model:marker.model,effort:marker.effort || 'medium',
         ...(scene ? {epoch:scene.epoch}:{}),
         ...(state && event.epoch ? {spoken:true,voice_owner:state.owner,audio_turn:turn,epoch:event.epoch} : {}),
         ...(event.share_review ? {share_review:true,epoch:event.epoch} : {}),
@@ -1314,11 +1406,15 @@
     acceptScene(view.scene); usage = view.usage; connected = true; updateManager(view);
     applyModel(view);
     desktopCall=view.desktop_call===true;
-    if (view.model_unavailable) pop("天工模型服务不可用，当前仅本地转写", 1);
+    liveAvailable=view.live_available===true;
+    if(liveAvailable && !scene?.isolated) {at("#mode").disabled=true;at("#mode").title="单人通话";}
+    if (liveAvailable && !marker.model) pop("实时语音可用，文字对话请先选择模型", 1);
+    else if (view.model_unavailable) pop("天工模型服务不可用，当前仅本地转写", 1);
     else if (view.missing_model) pop("原模型已不可用，请在中枢设置中重新选择。当前仅本地转写", 1);
     else if (!marker.model) pop("请在「设置 → 天工·中枢」选择对话模型", 1);
 
     timeline = view.history.map(storedRow);
+    if(liveAvailable) void syncLive();
     distinguishReports();
     if (view.reports_saved) reportHead=view.attention?.report_id;
     briefingHead=view.attention?.briefing_id;
@@ -1330,7 +1426,7 @@
       void start({...view.call,seenTurn:view.turn||0,restored});
     }
     if (view.busy && !view.attention?.maintenance) {
-      chatJob = {turn:view.turn,nativeSpeech:true,voice:active,epoch:scene?.epoch,isolated:!!view.isolated,received:!!view.text,row:line('bot',view.text || '正在回答…',false,!!view.isolated)};
+      chatJob = {turn:view.turn,nativeSpeech:true,voice:active?.live ? null : active,epoch:scene?.epoch,isolated:!!view.isolated,received:!!view.text,row:line('bot',view.text || '正在回答…',false,!!view.isolated)};
       void watch(chatJob);
     }
     refresh();

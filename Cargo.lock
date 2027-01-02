@@ -7195,9 +7195,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memmap2"
-version = "0.9.11"
+version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
 ]
@@ -11888,6 +11888,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-core"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "992652071bd134b0ce8e80c08ebf15560032513842e3916b35758dcd6db20a64"
+dependencies = [
+ "blake3",
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-cpu"
 version = "0.16.0"
 source = "git+https://github.com/tyrchen/tensa?rev=e093a710a6acc54e84cfc194d2af8df9f26624e3#e093a710a6acc54e84cfc194d2af8df9f26624e3"
@@ -11896,7 +11911,7 @@ dependencies = [
  "half",
  "pulp",
  "rayon",
- "tensa-core",
+ "tensa-core 0.16.0",
 ]
 
 [[package]]
@@ -11910,11 +11925,31 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "tensa-core",
+ "tensa-core 0.16.0",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "tensa-llada3-live"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "481d24e46b352ecd0b7791365fce114a2fefa824496d34433163dbee80d133f7"
+dependencies = [
+ "half",
+ "rand 0.9.5",
+ "realfft",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tensa-core 0.21.1",
+ "tensa-metal 0.20.2",
+ "tensa-ops 0.20.2",
+ "thiserror 2.0.20",
+ "tokenizers",
+ "tracing",
 ]
 
 [[package]]
@@ -11927,7 +11962,24 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "tensa-core",
+ "tensa-core 0.16.0",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-metal"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb0e3ca14037562f1b8c8e607b4a929bb8a30c6aaee8723c80ea457aaf68fcb"
+dependencies = [
+ "blake3",
+ "block2",
+ "dispatch2",
+ "memmap2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "tensa-core 0.21.1",
  "tracing",
 ]
 
@@ -11935,6 +11987,12 @@ dependencies = [
 name = "tensa-metal-build"
 version = "0.16.0"
 source = "git+https://github.com/tyrchen/tensa?rev=e093a710a6acc54e84cfc194d2af8df9f26624e3#e093a710a6acc54e84cfc194d2af8df9f26624e3"
+
+[[package]]
+name = "tensa-metal-build"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d4b0b618f37e7010cbe5814b3084c22a3ab79c7c6ed75ef7cb4a981663d00a1"
 
 [[package]]
 name = "tensa-ops"
@@ -11945,10 +12003,24 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "tensa-core",
+ "tensa-core 0.16.0",
  "tensa-cpu",
- "tensa-metal",
- "tensa-metal-build",
+ "tensa-metal 0.16.0",
+ "tensa-metal-build 0.16.0",
+]
+
+[[package]]
+name = "tensa-ops"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4110c4bb1e8bb94458776fef0c0d5fec02faa2cbff23ff56314349076c2d73e"
+dependencies = [
+ "half",
+ "serde",
+ "serde_json",
+ "tensa-core 0.21.1",
+ "tensa-metal 0.20.2",
+ "tensa-metal-build 0.20.2",
 ]
 
 [[package]]
@@ -11963,11 +12035,11 @@ dependencies = [
  "rubato",
  "serde",
  "serde_json",
- "tensa-core",
+ "tensa-core 0.16.0",
  "tensa-hub",
- "tensa-metal",
- "tensa-metal-build",
- "tensa-ops",
+ "tensa-metal 0.16.0",
+ "tensa-metal-build 0.16.0",
+ "tensa-ops 0.16.0",
  "tensa-voxcpm-au-timepitch",
  "thiserror 2.0.20",
  "tokenizers",
@@ -12751,6 +12823,10 @@ dependencies = [
  "sha2 0.11.3",
  "sherpa-onnx",
  "tempfile",
+ "tensa-llada3-live",
+ "tensa-metal 0.20.2",
+ "tensa-ops 0.16.0",
+ "tensa-ops 0.20.2",
  "tensa-voxcpm",
  "tiangong-core",
  "tiangong-llm",

@@ -121,6 +121,9 @@ pub(super) struct Chat {
     failed: bool,
     cancelled: bool,
     pending: bool,
+    pub(super) timeline: Arc<std::sync::Mutex<crate::transcript::Timeline>>,
+    live_context: Arc<std::sync::Mutex<Vec<Value>>>,
+    live_waiting: Vec<crate::transcript::Line>,
     unsent_voice: Vec<tiangong_types::Message>,
     anchor: Option<String>,
 }
@@ -154,18 +157,24 @@ impl Chat {
     fn history(s: &Session, before: Option<&str>) -> Result<Value> {
         let replies: std::collections::HashSet<_> =
             s.messages.iter().filter_map(|m| m.final_reply()).collect();
+        let mut ordered: Vec<_> = s.messages.iter().collect();
+        if ordered
+            .iter()
+            .any(|m| crate::scene::voice_data(m).is_some_and(|v| v["live"] == true))
+        {
+            ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        }
         let end = match before {
-            Some(id) => s
-                .messages
+            Some(id) => ordered
                 .iter()
                 .position(|m| m.id == id)
                 .context("历史已变化，请重新打开")?,
-            None => s.messages.len(),
+            None => ordered.len(),
         };
         let mut rows = Vec::new();
         let mut bytes = 0;
         let mut more = false;
-        for m in s.messages[..end].iter().rev() {
+        for m in ordered[..end].iter().rev() {
             let voice = crate::scene::voice_data(m);
             let display = m.meta.render.as_ref().filter(|r| {
                 m.role == tiangong_types::MessageRole::Notice && r.plugin == "local-bot"
@@ -179,7 +188,14 @@ impl Chat {
             } else if m.is_user_input() {
                 "user"
             } else if m.role == tiangong_types::MessageRole::Notice && voice.is_some() {
-                "voice"
+                match voice
+                    .filter(|v| v["live"] == true)
+                    .and_then(|v| v["speaker"].as_str())
+                {
+                    Some("user") => "user",
+                    Some("bot") => "bot",
+                    _ => "voice",
+                }
             } else if replies.contains(m.id.as_str()) {
                 "bot"
             } else {
@@ -254,7 +270,50 @@ impl Chat {
         );
         self.flush_voice();
     }
-    fn flush_voice(&mut self) {
+    // Core owns a snapshot while writing. Journal completed voice lines until
+    // that turn ends, then append display-only notices under the same Chat lock.
+    fn flush_live(&mut self) -> Result<()> {
+        let Some(root) = self.root.as_ref().filter(|_| self.lease.is_some()) else {
+            return Ok(());
+        };
+        let journal = root.join("live-pending.json");
+        let incoming = std::mem::take(&mut self.timeline.lock().unwrap().pending);
+        if !incoming.is_empty() {
+            self.live_waiting.extend(incoming);
+            tiangong_core::session::atomic_replace_file(
+                &journal,
+                &serde_json::to_vec(&self.live_waiting)?,
+            )?;
+        }
+        if self.live_waiting.is_empty()
+            || self.pending
+            || self.attention.maintenance
+            || tiangong_core::shared_runtime::is_running(BOT_SESSION_ID)
+        {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::new();
+        if root.join("sessions/primary.json").try_exists()? {
+            let s = Session::load_from_storage(root, BOT_SESSION_ID).map_err(anyhow::Error::msg)?;
+            seen.extend(s.messages.into_iter().map(|m| m.id));
+        }
+        self.live_waiting.sort_by(|a, b| a.at.cmp(&b.at));
+        let messages = self
+            .live_waiting
+            .iter()
+            .filter(|line| seen.insert(line.id.clone()))
+            .map(|line| line.message())
+            .collect();
+        Session::append_display_messages(root, BOT_SESSION_ID, messages)
+            .map_err(anyhow::Error::msg)?;
+        tiangong_core::session::atomic_replace_file(&journal, b"[]")?;
+        self.live_waiting.clear();
+        Ok(())
+    }
+    pub(super) fn flush_voice(&mut self) {
+        if self.flush_live().is_err() {
+            self.timeline.lock().unwrap().warning = Some("通话记录保存失败，正在重试");
+        }
         if self.unsent_voice.is_empty()
             || self.pending
             || self.attention.maintenance
@@ -383,7 +442,9 @@ impl Chat {
                     StreamEvent::ToolCalls { names, .. } => {
                         self.pending_tools = names.len();
                         manager_called |= names.iter().any(|name| {
-                            name.starts_with("core_manager__") || name == "inbox__recent"
+                            name.starts_with("core_manager__")
+                                || name == "inbox__recent"
+                                || name == "inbox__live"
                         });
                     }
                     StreamEvent::ContextCompressing { .. } => self.attention.compressing = true,
@@ -406,6 +467,9 @@ impl Chat {
         }
         // Non-streaming providers may only produce a persisted final reply.
         let completed = !busy && std::mem::take(&mut self.pending);
+        if completed {
+            self.live_context.lock().unwrap().clear();
+        }
         if completed && !self.cancelled && !self.failed {
             let reply = self
                 .root
@@ -509,6 +573,10 @@ impl Chat {
                 .open(root.join("bot.lock"))
                 .context("无法打开 Bot 锁")?;
             file.try_lock().context("Bot 已在其他进程运行")?;
+            let journal = root.join("live-pending.json");
+            if journal.try_exists()? {
+                self.live_waiting = serde_json::from_slice(&fs::read(journal)?)?;
+            }
             self.attention = attention::Attention::load(&root);
             self.lease = Some(file);
             self.root = Some(root.clone());
@@ -648,6 +716,20 @@ impl Chat {
     ) -> Result<Value> {
         if matches!(op, "chat_open" | "chat_settings") {
             return self.open(op == "chat_settings").await;
+        }
+        if op == "chat_live" {
+            let scene = self.scene.lock().unwrap();
+            ensure!(
+                !scene.public() && args["epoch"] == scene.epoch,
+                "通话状态已变化"
+            );
+            drop(scene);
+            self.storage()?;
+            return Ok(self
+                .timeline
+                .lock()
+                .unwrap()
+                .changes(args["after"].as_u64().unwrap_or(0)));
         }
         if op == "chat_attention" {
             if self.root.is_none() {
@@ -847,6 +929,11 @@ impl Chat {
                 ));
                 return Ok(json!({"turn":self.turn,"isolated":true}));
             }
+            let live_context = if args["spoken"] != true && args["single_live"] == true {
+                self.timeline.lock().unwrap().followup(&provider)
+            } else {
+                Vec::new()
+            };
             let model_id = provider.id.clone();
             let binding = tiangong_llm::ModelBinding::from(provider);
             #[cfg(test)]
@@ -875,7 +962,10 @@ impl Chat {
             let r = self.running.get_or_insert_with(|| {
                 let (tx, events) = mpsc::channel();
                 let mut plugins: Vec<_> = manager.into_iter().map(HostManager::plugin).collect();
-                plugins.push(Arc::new(report_reader::Reader(self.scene.clone())));
+                plugins.push(Arc::new(report_reader::Reader(
+                    self.scene.clone(),
+                    self.live_context.clone(),
+                )));
                 Running {
                     bot: BotRuntime::with_plugins(
                         root.clone(),
@@ -905,12 +995,16 @@ impl Chat {
             self.attention.compression = None;
             self.tool_failed = false;
             self.text.clear();
+            *self.live_context.lock().unwrap() = live_context;
             let render = (args["spoken"] == true)
                 .then(|| crate::scene::voice_render(args["voice_source"].clone()));
             core.deliver(
                 AgentInputKind::prepared(vec![ContentBlock::text(text)]).with_render(render),
             )
-            .map_err(|_| anyhow::anyhow!("Bot 无法开始对话"))?;
+            .map_err(|_| {
+                self.live_context.lock().unwrap().clear();
+                anyhow::anyhow!("Bot 无法开始对话")
+            })?;
             if let Some(n) = self.narrator.take() {
                 n.cancel();
             }
@@ -959,6 +1053,101 @@ mod speech_tests {
     use crate::{Control, Worker, narration::Narrator};
     use std::sync::atomic::Ordering;
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_followup_only_supplies_authorized_final_text_on_read() -> Result<()> {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let _guard = crate::PRIMARY_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let mut chat = Chat::default();
+        let server = MockServer::start().await;
+        let function = json!({"name":"inbox__live","arguments":"{}"});
+        for (message, reason) in [
+            (
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"read-voice","type":"function","function":function}]}),
+                "tool_calls",
+            ),
+            (json!({"role":"assistant","content":"可以继续。"}), "stop"),
+        ] {
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"reply","choices":[{"index":0,"message":message,"finish_reason":reason}]}))).up_to_n_times(1).mount(&server).await;
+        }
+        chat.replay_model(root.path().to_owned(), server.uri())?;
+        let mut line = crate::transcript::Line::new("call", "user", tiangong_types::now_text());
+        {
+            let mut timeline = chat.timeline.lock().unwrap();
+            timeline.begin_call("call", chat.models.first());
+            line.text = "临时字幕不应外发".into();
+            timeline.publish(line.clone(), false);
+            line.text = "春游主题定稿".into();
+            timeline.publish(line, true);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let epoch = chat.scene.lock().unwrap().epoch;
+        chat.handle("chat_send",&json!({"epoch":epoch,"text":"接着刚才电话里的内容写","model":"test","effort":"low","single_live":true}),None,None).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while chat.drain() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await?;
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(!String::from_utf8_lossy(&calls[0].body).contains("春游主题定稿"));
+        let result = String::from_utf8_lossy(&calls[1].body);
+        assert!(result.contains("春游主题定稿") && !result.contains("临时字幕不应外发"));
+        assert!(chat.live_context.lock().unwrap().is_empty());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn live_history_survives_busy_core_restart_and_late_transcription() -> Result<()> {
+        use crate::transcript::Line;
+        let _guard = crate::PRIMARY_TEST.lock().await;
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            let mut chat = Chat::default();
+            chat.root = Some(dir.path().to_owned());
+            chat
+        };
+        let mut chat = open();
+        chat.acquire_storage()?;
+        let mut user = Line::new("abc", "user", "2027-01-01 10:00:01".into());
+        user.text = "先说的话".into();
+        let mut bot = Line::new("abc", "bot", "2027-01-01 10:00:03".into());
+        bot.text = "回答".into();
+        chat.pending = true;
+        chat.timeline.lock().unwrap().publish(bot.clone(), false);
+        bot.text.push_str("到这里");
+        bot.interrupted = true;
+        chat.timeline.lock().unwrap().publish(bot.clone(), true);
+        chat.flush_live()?;
+        assert!(!dir.path().join("sessions/primary.json").exists());
+        drop(chat);
+        let mut chat = open();
+        chat.acquire_storage()?;
+        chat.timeline.lock().unwrap().publish(user.clone(), true);
+        chat.timeline.lock().unwrap().publish(bot.clone(), true);
+        chat.flush_live()?;
+        drop(chat);
+        let stored =
+            Session::load_from_storage(dir.path(), BOT_SESSION_ID).map_err(anyhow::Error::msg)?;
+        assert!(stored.context().is_empty());
+        let page = Chat::history(&stored, None)?;
+        let rows = page["history"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["role"], "user");
+        assert_eq!(rows[0]["id"], user.id);
+        assert_eq!(rows[1]["role"], "bot");
+        assert_eq!(rows[1]["text"], "回答到这里");
+        assert_eq!(rows[1]["voice"]["interrupted"], true);
+        assert_eq!(
+            Chat::history(&stored, Some(&bot.id))?["history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        Ok(())
+    }
     #[tokio::test]
     async fn private_voice_rejected_before_delivery_is_display_only_after_reopen() -> Result<()> {
         let dir = tempfile::tempdir()?;

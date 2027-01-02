@@ -133,6 +133,7 @@ impl Mirror {
         result["call_id"] = json!(c.call_id);
         result["native_panel"] = json!(true);
         result["identity"] = json!(self.identity);
+        result["live"] = json!(c.live);
         result["listen_only"] = json!(c.listen_only.load(Ordering::Acquire));
         result["audio"] = self.audio.clone();
         result["elapsed_ms"] = json!(self.started.map(|at| at.elapsed().as_millis()));
@@ -163,7 +164,12 @@ impl Bot {
             return Ok(mirror.snapshot(w, false));
         }
         let root = models::root()?;
-        if !resources::ready(&root, "asr")
+        if args["live"] == true
+            && (!resources::ready(&root, resources::LIVE) || !resources::ready(&root, "asr"))
+        {
+            return Ok(json!({"missing":true,"live":true}));
+        }
+        if (args["live"] != true && !resources::ready(&root, "asr"))
             || (args["discussion"] == true && !resources::ready(&root, "discussion"))
         {
             return Ok(json!({"missing":true}));
@@ -193,8 +199,16 @@ impl Bot {
             "拨号已取消"
         );
         gate.take();
-        let window = window?;
-        let mut result = self.handle("start", args.clone()).await?;
+        let window = match window {
+            Err(_) if args["live"] == true => return Ok(json!({"live_error":"window"})),
+            other => other?,
+        };
+        let mut result = match self.handle("start", args.clone()).await {
+            Err(e) if args["live"] == true => {
+                return Ok(json!({"live_error":dial_error(&e)}));
+            }
+            other => other?,
+        };
         if result["missing"] == true {
             return Ok(result);
         }
@@ -215,6 +229,7 @@ impl Bot {
         };
         result["native_panel"] = json!(true);
         result["owner"] = args["owner"].clone();
+        result["call_id"] = json!(c.call_id);
         tokio::spawn(serve(weak, c, window, args));
         Ok(result)
     }
@@ -239,7 +254,16 @@ impl Bot {
                     .as_ref()
                     .is_some_and(|w| w.owner == args["owner"] && w.ctrl.panel.get().is_some())
             {
-                return Ok(json!({"kind":"ended","scene":self.scene.lock().unwrap().view()}));
+                let code = self
+                    .failed_live_owner
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(id, _)| args["owner"] == *id)
+                    .map(|(_, code)| *code);
+                return Ok(
+                    json!({"kind":"ended","failed":code.is_some(),"live_error":code,"scene":self.scene.lock().unwrap().view()}),
+                );
             }
             if let Some(w) = slot.as_ref()
                 && let Some(panel) = w.ctrl.panel.get()
@@ -271,6 +295,15 @@ impl Bot {
     }
 }
 
+fn dial_error(error: &anyhow::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "请确认本次通话关联的对话模型" => "binding",
+        "当前场景不可用 Live，请重新确认" => "scene",
+        "请先结束试听" => "preview",
+        "请先打开中枢" | "缺少私有会话目录" => "storage",
+        _ => "start",
+    }
+}
 fn selected_input<'a>(frame: &'a Frame, action: &str) -> Option<&'a str> {
     let (generation, index) = action.strip_prefix("select:")?.split_once(':')?;
     if generation.parse::<u64>().ok()? != frame.device_generation {
@@ -302,6 +335,7 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
     let mut listing = false;
     let mut heartbeat = Instant::now();
     let mut caption_time = Instant::now();
+    let mut caption_revision = 0;
     let mut epoch = 0;
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -348,7 +382,12 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
             }
             _=interval.tick()=>bot.handle("poll",json!({"owner":owner})).await,
         };
-        let Ok(mut ev) = event else { break };
+        let Ok(mut ev) = event else {
+            if c.live && c.running() {
+                c.fail_live("worker");
+            }
+            break;
+        };
         let kind = ev["kind"].as_str().unwrap_or("").to_owned();
         if matches!(kind.as_str(), "error" | "idle") {
             break;
@@ -371,7 +410,9 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
         }
         let audio = ev["audio"].take();
         f.listen_only = c.listen_only.load(Ordering::Acquire);
-        f.voice_scope = if ev["scene"]["meeting"] == true {
+        f.voice_scope = if c.live {
+            "不区分发言人 · 仅本机 Live"
+        } else if ev["scene"]["meeting"] == true {
             "会议 · 多人发言"
         } else {
             c.identity.lock().unwrap().scope_label()
@@ -381,7 +422,9 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
         f.speaker_muted = c.speaker_muted.load(Ordering::Acquire);
         f.tts_disabled = audio["tts_disabled"] == true;
         f.retry = audio["speaker_online"] == false && !f.tts_disabled;
-        f.mode = if f.listen_only {
+        f.mode = if c.live {
+            "LLaDA3.0-Live"
+        } else if f.listen_only {
             "仅本地转写"
         } else {
             ev["scene"]["label"].as_str().unwrap_or("语音通话")
@@ -400,19 +443,44 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
                 .round()
                 .min(6.) as u8
         };
-        let caption = ev["partial"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| ev["rows"].as_array()?.last()?[1].as_str());
+        let user_caption = if c.live {
+            c.timeline
+                .lock()
+                .unwrap()
+                .caption(&c.call_id, &mut caption_revision)
+        } else {
+            None
+        };
+        let caption = if kind == "live_text" {
+            ev["text"].as_str()
+        } else {
+            user_caption.as_deref().or_else(|| ev["partial"].as_str())
+        }
+        .filter(|s| !s.is_empty())
+        .or_else(|| ev["rows"].as_array()?.last()?[1].as_str());
         if let Some(text) = caption {
-            f.caption = text
-                .chars()
-                .rev()
-                .take(100)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            f.caption = if c.live && text.chars().count() > 17 {
+                // The panel has a single 17-character line; don't make a long
+                // transcript look like the first syllables were never heard.
+                let head: String = text.chars().take(6).collect();
+                let tail: String = text
+                    .chars()
+                    .rev()
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("{head}…{tail}")
+            } else {
+                text.chars()
+                    .rev()
+                    .take(100)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            };
             caption_time = Instant::now();
         }
         if f.mic_muted
@@ -436,7 +504,19 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
             f.elapsed = mirror.started.map_or(0, |at| at.elapsed().as_secs());
             f.focus = mirror.focus;
             f.status = if mirror.started.is_none() {
-                "正在连接"
+                if c.live {
+                    #[cfg(target_arch = "aarch64")]
+                    let loaded = c.record.get().is_some();
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let loaded = false;
+                    if loaded {
+                        "等待麦克风 · 可切换"
+                    } else {
+                        "正在加载本机模型"
+                    }
+                } else {
+                    "正在连接"
+                }
             } else if audio["paused"] == true && !f.mic_muted && !f.speaker_muted {
                 "已暂停 · 正在听你说"
             } else if speaking {
@@ -462,7 +542,7 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
                 "input" if !f.listen_only && !f.mic_muted => {
                     tx.send_replace(ev);
                 }
-                "ready" | "notice" => mirror.push(ev),
+                "ready" | "notice" | "live_text" => mirror.push(ev),
                 "people" | "transcript" if !f.mic_muted => mirror.push(ev),
                 _ => {}
             }
@@ -470,6 +550,14 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
         if window.send().await.is_err() {
             break;
         }
+    }
+    // Live failures stop the worker before the panel can drain its last event.
+    if c.live
+        && !c.running()
+        && let Some(bot) = weak.upgrade()
+    {
+        let code = c.live_failure.get().copied().unwrap_or("worker");
+        *bot.failed_live_owner.lock().unwrap() = Some((owner.clone(), code));
     }
     c.stop.store(true, Ordering::Release);
     speech.abort();
@@ -570,10 +658,48 @@ mod tests {
         assert_eq!(selected_input(&f, "select:3:1"), None);
         assert_eq!(selected_input(&f, "select:4:2"), None);
     }
+    #[tokio::test]
+    async fn failed_live_call_only_notifies_its_owner() -> Result<()> {
+        let (bot, c) = fixture_with_live(true);
+        let window = Window::connect(
+            pipe("read -r frame; echo call:ready; read -r frame"),
+            "test".into(),
+        )
+        .await?;
+        let snapshot = bot.desktop("call_snapshot", json!({})).await?;
+        assert_eq!(snapshot["live"], true);
+        assert!(
+            bot.handle("begin_reply", json!({"owner":"demo"}))
+                .await
+                .is_err()
+        );
+        c.fail_live("metal");
+        serve(Arc::downgrade(&bot), c, window, json!({"owner":"demo"})).await;
+        for owner in ["demo", "other"] {
+            let event = bot
+                .desktop("poll", json!({"native_panel":true,"owner":owner}))
+                .await?;
+            assert_eq!(event["kind"], "ended");
+            assert_eq!(event["failed"], owner == "demo");
+            assert_eq!(
+                event["live_error"],
+                if owner == "demo" {
+                    json!("metal")
+                } else {
+                    Value::Null
+                }
+            );
+        }
+        Ok(())
+    }
     fn fixture() -> (Arc<Bot>, Arc<Control>) {
+        fixture_with_live(false)
+    }
+    fn fixture_with_live(live: bool) -> (Arc<Bot>, Arc<Control>) {
         let bot = Arc::new(Bot::default());
         let (tx, events) = tokio::sync::mpsc::channel(16);
         let mut ctrl = Control::new(tx, true);
+        ctrl.live = live;
         ctrl.scene = bot.scene.clone();
         ctrl.panel.get_or_init(Default::default);
         ctrl.input_online.store(true, Ordering::Release);

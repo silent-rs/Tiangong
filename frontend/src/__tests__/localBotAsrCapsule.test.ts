@@ -14,30 +14,40 @@ afterEach(() => {
 });
 
 // 执行插件真实控制器，仅替代繁星挂载接口和设备事件，不启动麦克风。
-async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = [], identity=false, desktop?: { resume?: boolean; briefings?: object[]; reports?: {id:string;text:string;at:string;status?:string;workspace?:{name:string;key:string}}[] }) {
+async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = [], identity=false, desktop?: { live?: boolean; dialError?: string; pollFailures?: number; shareLive?: boolean; resume?: boolean; briefings?: object[]; reports?: {id:string;text:string;at:string;status?:string;workspace?:{name:string;key:string}}[] }) {
   vi.useFakeTimers();
   document.body.innerHTML = '<div data-local-bot-active></div><star-mount-proxy><div></div></star-mount-proxy>';
   const root = document.querySelector('star-mount-proxy div')!.attachShadow({ mode: 'open' });
   root.innerHTML = new DOMParser().parseFromString(resource('workspace.html'), 'text/html').body.innerHTML;
   const get = (selector: string) => root.querySelector<HTMLElement>(selector)!;
   const events: object[] = ready ? [{ kind: 'ready' }] : [];
+  let revision=0;
+  const liveRows=new Map<string,object>();
   const responses: object[] = [], acknowledgements: object[] = [];
+  let failures=desktop?.pollFailures || 0;
   const call = vi.fn(async (method: string, _args: string) => {
     if (desktop?.reports && method==='sidecar.chat_reports') return JSON.stringify({epoch:JSON.parse(_args).epoch,briefings:desktop.briefings,items:desktop.reports,reports:desktop.reports.map(r=>r.text)});
     if (desktop?.reports && method==='sidecar.chat_attention') return JSON.stringify({revision:desktop.reports.length+(desktop.briefings?.length||0),briefing_id:(desktop.briefings?.[0] as {id?:string})?.id,unread:1,report_id:desktop.reports[0]?.id,notice:'任务完成'});
-    if (method === 'sidecar.dial') return JSON.stringify({owner:'native', native_panel:true, identity});
+    if (method === 'sidecar.dial' && desktop?.dialError) return JSON.stringify({live_error:desktop.dialError});
+    if (method === 'sidecar.dial') return JSON.stringify({owner:'native', native_panel:true, identity, live:desktop?.live});
     if (method === 'sidecar.start') return JSON.stringify({identity});
     if (method === 'sidecar.identity') { const args=JSON.parse(_args);return JSON.stringify({remembered:true,name:args.name||'我'}); }
     if (method === 'sidecar.reply') return JSON.stringify(acknowledgements.shift() ?? {});
     if (method === 'sidecar.chat_open') return JSON.stringify({
       ...(desktop?.reports && {attention:{revision:desktop.reports.length, unread:0,report_id:desktop.reports[0]?.id}}),
-      ...(desktop && {desktop_call:true, scene:{epoch:3,label:'普通对话'}}),
+      ...(desktop && {live_available:desktop?.live,desktop_call:true, scene:{epoch:3,label:'普通对话'}}),
       ...(desktop?.resume && {turn:8,call:{native_panel:true,owner:'native',call_id:'abc',elapsed_ms:12000,listen_only:false}}),
       models: [], history, default_model: model ? 'key:test' : null });
     if (method === 'sidecar.chat_send') return JSON.stringify({ turn: 7 });
     if (method === 'sidecar.chat_poll') return JSON.stringify(responses.shift() ?? { busy: true, text: '' });
     if (method === 'sidecar.begin_reply') return JSON.stringify({ turn: 42 });
-    if (method === 'sidecar.poll') return JSON.stringify({ audio: { input: 3 }, ...events.shift() });
+    if (method==='sidecar.chat_live') return JSON.stringify({revision,rows:[...liveRows.values()]});
+    if (method === 'sidecar.poll') {
+      if (failures>0) { failures--; throw new Error('private diagnostic'); }
+      const event=events.shift() as {kind?:string;id?:string} | undefined;
+      if(event?.kind==='live_text' && event.id) {liveRows.set(event.id,event);revision++;}
+      return JSON.stringify({audio:{input:3},...event});
+    }
     if (method === 'sidecar.input_devices') return JSON.stringify({ devices: ['USB 麦克风'], selected: '' });
     if (method === 'sidecar.select_input') return JSON.stringify({ revision: 2 });
     return '{}';
@@ -60,6 +70,16 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
   }
   expect(call.mock.calls.some(([op]) => op === 'sidecar.start')).toBe(false);
   if (!desktop?.resume) voice();
+  if (desktop?.live && !desktop.resume) {
+    expect(call.mock.calls.some(([op]) => op === 'sidecar.dial')).toBe(false);
+    expect(get('#details').textContent).toContain('不区分本人和旁人');
+    if (model) {
+      const share=get('#share-live') as HTMLInputElement;
+      expect(share.checked).toBe(false);
+      if (desktop.shareLive) share.click();
+    }
+    get('#dial-live').click();
+  }
   expect(call.mock.calls.filter(([op]) => op === (desktop?'sidecar.dial':'sidecar.start'))).toHaveLength(desktop?.resume?0:1);
   expect(get('#details').hidden).toBe(true);
   await vi.advanceTimersByTimeAsync(0);
@@ -1261,4 +1281,100 @@ it('半双工在分段间隔和尾音保护期间不提前提示等待发言', a
   }
   await push({audio:{mic_online:true,phase:1}});
   expect(get('#phase').textContent).toBe('检测到发言');
+});
+
+
+it('Live：字幕只展示，不改输入框，不派工，文字发送仍走原模型', async () => {
+  const { get, push, call, send, poll } = await mountCall(false, true, true, [], false, {live:true});
+  const marker = document.querySelector('[data-local-bot-active]') as HTMLElement & {draft?:string};
+  const dial = call.mock.calls.find(([op]) => op === 'sidecar.dial')!;
+  expect(JSON.parse(dial[1])).toMatchObject({live:true,epoch:3,listen_only:false});
+  marker.draft="写一篇八百字春游作文";
+  expect((get('#mode') as HTMLButtonElement).disabled).toBe(true);
+  const reply = {kind:'live_text',id:'bot-1',role:'bot',call_id:'abc',at:'2027-01-01 10:00:03'};
+  await push({...reply,text:'写一篇'});
+  await push({...reply,text:'写一篇春游作文'});
+  await vi.advanceTimersByTimeAsync(150);
+  expect(get('#history').querySelectorAll('.entry')).toHaveLength(1);
+  expect(get("#history").textContent).toContain("写一篇春游作文");
+  await push({...reply,id:'user-1',role:'user',at:'2027-01-01 10:00:01',text:'请帮我想想春游'});
+  await push({...reply,text:'写一篇春游作文',interrupted:true});
+  expect(get('#history').querySelectorAll('.entry')).toHaveLength(2);
+  expect(get('#history .entry:first-child').hasAttribute('data-user')).toBe(true);
+  expect(get('#history .entry:first-child').textContent).toContain('请帮我想想春游');
+  expect(get('#history .entry:last-child').textContent).toContain('已打断');
+  expect(marker.draft).toBe("写一篇八百字春游作文");
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+  await send(marker.draft!);
+  const [,raw]=call.mock.calls.find(([op])=>op==='sidecar.chat_send')!;
+  expect(JSON.parse(raw)).toMatchObject({text:marker.draft,model:'key:test'});
+  expect(JSON.parse(raw).native_speech).toBeUndefined();
+  await push({kind:'ended'});
+  await poll('春游作文正文。',false);
+  expect(get('#history').textContent).toContain('春游作文正文。');
+  expect(get('#history').textContent).not.toContain('Live · 本次通话');
+  expect(call.mock.calls.some(([op])=>['sidecar.reply','sidecar.begin_reply','sidecar.chat_cancel'].includes(op))).toBe(false);
+});
+
+it('Live：无需配置文字模型即可接通，推理失败不回退到旧语音', async () => {
+  const { get, push, call }=await mountCall(false,false,true,[],false,{live:true});
+  expect(JSON.parse(call.mock.calls.find(([op])=>op==='sidecar.dial')![1])).toMatchObject({live:true,listen_only:false});
+  await push({kind:'ended',failed:true});
+  expect(get('#notice').textContent).toContain('本机 Live');
+  expect(call.mock.calls.some(([op])=>op==='sidecar.start')).toBe(false);
+});
+
+
+it('内置 Live 模型由插件管理，确认后才准备资源', async () => {
+  vi.useFakeTimers();
+  const packs=[{id:'llada3-live',label:'LLaDA3.0-Live',size:22073393597,ready:false}];
+  const call=vi.fn(async (_op:string,_args:string)=>JSON.stringify({config:{},packs}));
+  const get=await mountSettings(call);
+  get('[data-pack=llada3-live]').click();
+  expect(get('#transfer').textContent).toContain('ModelScope');
+  expect(call.mock.calls.some(([op])=>op==='sidecar.voice_prepare')).toBe(false);
+  get('[data-pack=llada3-live]').click();
+  await vi.advanceTimersByTimeAsync(0);
+  const [,raw]=call.mock.calls.find(([op])=>op==='sidecar.voice_prepare')!;
+  expect(JSON.parse(raw)).toEqual({pack:'llada3-live',confirmed:true});
+});
+
+it('Live 关联仅限本次授权，语音本身不触发 Bot 请求', async () => {
+  const { call, push, send }=await mountCall(false,true,true,[],false,{live:true,shareLive:true});
+  const dial=call.mock.calls.find(([op])=>op==='sidecar.dial')!;
+  expect(JSON.parse(dial[1])).toMatchObject({share_live:true, model:'key:test'});
+  const row={kind:'live_text',id:'asr-1',role:'user',call_id:'abc',at:'2027-01-01 10:01:01'};
+  await push({...row,text:'天工'});
+  await push({...row,text:'天工，请帮我安排春游'});
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
+  await send('按刚才电话里的内容继续');
+  const requests=call.mock.calls.filter(([op])=>op==='sidecar.chat_send');
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(requests[0][1])).toMatchObject({single_live:true,text:'按刚才电话里的内容继续'});
+  expect(requests[0][1]).not.toContain('春游');
+});
+
+it('Live 短暂轮询失败不挂断，恢复后只显示本次通话的错误分类', async () => {
+  const {get,call,push}=await mountCall(false,true,true,[],false,{live:true,pollFailures:2});
+  await vi.advanceTimersByTimeAsync(450);
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.poll')).toHaveLength(3);
+  await push({kind:'ended',failed:true,live_error:'metal',text:'private diagnostic'});
+  expect(get('#notice').textContent).toContain('Metal 初始化失败');
+  expect(get('#notice').textContent).not.toContain('private');
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.dial')).toHaveLength(1);
+  expect(call.mock.calls.some(([op])=>op==='sidecar.stop')).toBe(false);
+});
+
+it('Live 轮询持续失败有重试上限，不重复拨号', async () => {
+  const {get,call}=await mountCall(false,true,true,[],false,{live:true,pollFailures:4});
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(get('#notice').textContent).toContain('连接中断');
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.poll')).toHaveLength(3);
+  expect(call.mock.calls.filter(([op])=>op==='sidecar.stop')).toHaveLength(1);
+});
+
+it('Live 拨号失败时提示 Bot 绑定错误，不开麦也不轮询', async () => {
+  const {get,call}=await mountCall(false,true,true,[],false,{live:true,shareLive:true,dialError:'binding'});
+  expect(get('#notice').textContent).toContain('关联的 Bot 模型已变更');
+  expect(call.mock.calls.some(([op])=>['sidecar.start','sidecar.poll','sidecar.stop'].includes(op))).toBe(false);
 });

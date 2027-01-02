@@ -27,7 +27,7 @@ type Options = {
   refresh(): void;
 };
 type View = {
-  connected: boolean; busy: boolean; talking: boolean; isolated: boolean;
+  liveAvailable?: boolean; connected: boolean; busy: boolean; talking: boolean; isolated: boolean;
   models?: {key:string; label:string; provider?:string}[]; saving?: boolean;
   status?: string; usage?: { tps?: number; total?: number;
     sample?: { id: string; first: number; tokens: number; ms: number } };
@@ -233,7 +233,7 @@ export function mount(node: HTMLElement, options: Options) {
       const data = isolated ? undefined : state.usage;
       const tps = speed(data);
       const locked = editor.disabled || busy || state.talking || !state.models?.length;
-      const voiceTitle = marker.model ? '语音通话' : '本地语音转写';
+      const voiceTitle = state.liveAvailable && !isolated ? "实时语音 · LLaDA3.0-Live" : marker.model ? '语音通话' : '本地语音转写';
       const width = (node.parentElement || bar).clientWidth;
       const compact = width > 0 && width < 500;
       const save = (model: string, effort: string) => {

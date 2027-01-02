@@ -108,9 +108,29 @@ impl Asr {
         }
     }
     pub fn preview(&self, turn: &mut Utterance, audio: &[f32]) -> Option<String> {
-        // Do not repeatedly decode a long speech or queue obsolete partials.
-        if audio.len() >= turn.next && audio.len() <= 16000 * 8 {
-            turn.next = audio.len() + 19200;
+        self.preview_at(turn, audio, 19200, 16000 * 8)
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn live_stream(&mut self, onset: usize) -> Utterance {
+        let mut turn = self.stream();
+        turn.next = onset + 8192;
+        turn
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn live_preview(&self, turn: &mut Utterance, audio: &[f32]) -> Option<String> {
+        // Count from VAD onset, not from the start of the pre-roll. Keep the
+        // whole prefix for decoding. Bound speculative work ahead of finals.
+        self.preview_at(turn, audio, 24000, 16000 * 5)
+    }
+    fn preview_at(
+        &self,
+        turn: &mut Utterance,
+        audio: &[f32],
+        step: usize,
+        max: usize,
+    ) -> Option<String> {
+        if audio.len() >= turn.next && audio.len() <= max {
+            turn.next = audio.len() + step;
             let _ = self.previews.try_send((turn.generation, audio.to_vec()));
         }
         self.results
@@ -224,6 +244,7 @@ pub struct Listener {
     last_voiced: Option<usize>,
     probing: bool,
     noise_floor: f32,
+    live: bool,
 }
 #[derive(Default)]
 pub struct Detection {
@@ -263,7 +284,14 @@ impl Listener {
             last_voiced: None,
             probing: false,
             noise_floor: 0.,
+            live: false,
         })
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn live(root: &Path) -> Result<Self> {
+        let mut listener = Self::new(root)?;
+        listener.live = true;
+        Ok(listener)
     }
     // Includes the bounded pre-roll and the frame that activated VAD.
     pub fn onset_audio(&self) -> &[f32] {
@@ -349,8 +377,9 @@ impl Listener {
             self.vad.pop();
         }
         if !self.active {
-            if self.buf.len() > 6144 {
-                self.buf.drain(..self.buf.len() - 6144);
+            let pre_roll = if self.live { 16384 } else { 6144 };
+            if self.buf.len() > pre_roll {
+                self.buf.drain(..self.buf.len() - pre_roll);
             }
             return Ok(d);
         }
@@ -371,15 +400,29 @@ impl Listener {
         let gap = self.pos.saturating_sub(self.end.unwrap_or(self.pos));
         let len = self.buf.len().saturating_sub(gap);
         // 保留 Smart Turn 句末确认，避免「不对，重新算一下」被切成两次抢话。
-        let mut done = self.buf.len() >= 480000 || gap >= 17600;
-        if !done && gap >= 11200 && !self.checked {
+        let (probe, limit) = if self.live {
+            (6144, 10240)
+        } else {
+            (11200, 17600)
+        };
+        let mut done = self.buf.len() >= 480000 || gap >= limit;
+        if !done && gap >= probe && !self.checked {
             self.checked = true;
             done = completion(&mut self.turn, &self.buf[..len])? >= 0.9;
         }
         if done {
             d.audio = Some(self.buf[..len].to_vec());
             d.gap = gap / 16;
-            self.clear_segment();
+            // Speech starting during the end-of-turn grace period may not have
+            // triggered Silero yet. Preserve only the uncommitted tail, never
+            // carry it across a mute, a device reset, or an explicit discard.
+            if self.live && gap > 0 {
+                let tail = self.buf.split_off(len);
+                self.clear_segment();
+                self.buf = tail;
+            } else {
+                self.clear_segment();
+            }
         }
         Ok(d)
     }

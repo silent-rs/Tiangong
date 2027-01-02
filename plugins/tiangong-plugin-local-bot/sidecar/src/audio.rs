@@ -361,7 +361,7 @@ fn selected_input(host: &cpal::Host, name: &str) -> Result<Device> {
 }
 
 // gap 标记紧跟缺口之后的第一帧，不能被 ASR 尚未取走的旧帧提前消费。
-type InputFrame = ([f32; 512], Instant, u32, bool);
+pub(super) type InputFrame = ([f32; 512], Instant, u32, bool);
 
 impl Framer {
     fn new(ctrl: &Arc<Control>, tx: SyncSender<Packet>) -> Self {
@@ -395,7 +395,9 @@ fn monitor_output<S>(
                     ctrl.check_output(last);
                     if !ctrl.speaker_online.swap(true, Ordering::AcqRel) {
                         if !ready {
-                            ctrl.emit(serde_json::json!({"kind":"ready"}));
+                            if !ctrl.live {
+                                ctrl.emit(serde_json::json!({"kind":"ready"}));
+                            }
                             ready = true;
                         } else {
                             ctrl.notice("扬声器已恢复，下一轮回复可播报");
@@ -415,7 +417,9 @@ fn monitor_output<S>(
         ctrl.output_level.store(0, Ordering::Release);
         ctrl.aec.store(false, Ordering::Release);
         if !ready {
-            ctrl.emit(serde_json::json!({"kind":"ready"}));
+            if !ctrl.live {
+                ctrl.emit(serde_json::json!({"kind":"ready"}));
+            }
             ready = true;
         }
         ctrl.notice("扬声器不可用，已保留转写和文字回复。检查系统输出后点击扬声器重试");
@@ -526,6 +530,87 @@ fn monitor_input<S>(
     }
 }
 
+// Live 没有用户转写，不能用旧管线的文字相似度检查。用麦克风原声和
+// 设备实际播放的参考做归一化互相关；检测到泄漏时丢弃 AEC3 的残留输出。
+const GUARD_FRAME: usize = 40; // 降至 4 kHz 后的 10 ms 帧
+const GUARD_WINDOW: usize = GUARD_FRAME * 4;
+const GUARD_TAIL: usize = 60; // 与播放器的 600 ms 尾音保护一致
+struct LiveEchoGuard {
+    render: Vec<f32>,
+    mic: [f32; GUARD_WINDOW],
+    tail: usize,
+    near: usize,
+}
+impl LiveEchoGuard {
+    fn new() -> Self {
+        Self {
+            render: vec![0.; GUARD_WINDOW + GUARD_TAIL * GUARD_FRAME],
+            mic: [0.; GUARD_WINDOW],
+            tail: 0,
+            near: 0,
+        }
+    }
+    fn append(history: &mut [f32], frame: &Block) {
+        history.copy_within(GUARD_FRAME.., 0);
+        let start = history.len() - GUARD_FRAME;
+        for (dst, group) in history[start..].iter_mut().zip(frame.as_chunks::<12>().0) {
+            *dst = group.iter().sum::<f32>() / 12.;
+        }
+    }
+    fn correlated(&self) -> bool {
+        // Normalized correlation handles speaker volume and polarity. Skip
+        // silence, and slide the energy sum rather than recomputing each lag.
+        let energy = |x: &[f32]| x.iter().map(|s| s * s).sum::<f32>();
+        let input = energy(&self.mic);
+        if input < GUARD_WINDOW as f32 * 1e-6 {
+            return false;
+        }
+        let mut power = energy(&self.render[..GUARD_WINDOW]);
+        for (i, reference) in self.render.windows(GUARD_WINDOW).enumerate() {
+            if i > 0 {
+                power += reference[GUARD_WINDOW - 1].powi(2) - self.render[i - 1].powi(2);
+            }
+            if power < GUARD_WINDOW as f32 * 1e-6 {
+                continue;
+            }
+            let dot = self
+                .mic
+                .iter()
+                .zip(reference)
+                .map(|(x, y)| x * y)
+                .sum::<f32>();
+            if dot * dot > 0.25 * input * power {
+                return true;
+            }
+        }
+        false
+    }
+    fn filter(&mut self, render: &Block, mic: &Block, clean: &mut Block, protected: bool) {
+        Self::append(&mut self.render, render);
+        Self::append(&mut self.mic, mic);
+        if render.iter().any(|s| s.abs() > 0.001) {
+            self.tail = GUARD_TAIL;
+        } else if self.tail > 0 {
+            self.tail -= 1;
+        }
+        if !protected && self.tail == 0 {
+            self.near = 0;
+            return;
+        }
+        // Admit sustained independent speech, not isolated residual peaks.
+        // Keep streaming zero frames so the model can finish its current turn.
+        let power = clean.iter().map(|v| v * v).sum::<f32>() / 480.;
+        if power > 0.008 * 0.008 && !self.correlated() {
+            self.near += 1;
+        } else {
+            self.near = 0;
+        }
+        if self.near < 5 {
+            clean.fill(0.);
+        }
+    }
+}
+
 // 每包 10ms。失步期间仍接收麦克风，但不允许外放音频进入识别。
 // 约 1 秒的持续异常才提示；稳定 200ms 后自动恢复，不重开设备。
 #[derive(Default)]
@@ -572,6 +657,9 @@ fn capture_session(
         sherpa_onnx::LinearResampler::create(48000, 16000).context("音频重采样初始化失败")?;
     let mut pending = VecDeque::new();
     let mut sync = ReferenceSync::default();
+    let mut live_guard = ctrl.live.then(LiveEchoGuard::new);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut recorder = ctrl.record.get().map(crate::transcript::Recorder::new);
     ctrl.resyncing.store(false, Ordering::Release);
     let mut gap = false;
     let mut last_packet = Instant::now();
@@ -596,7 +684,10 @@ fn capture_session(
             if !ctrl.running() || revision != ctrl.input_revision.load(Ordering::Acquire) {
                 break;
             }
-            ctrl.input_online.store(true, Ordering::Release);
+            let was_online = ctrl.input_online.swap(true, Ordering::AcqRel);
+            if ctrl.live && !was_online {
+                ctrl.emit(serde_json::json!({"kind":"ready"}));
+            }
             first = false;
         }
         let at = Instant::now() - Duration::from_millis(m.delay.max(10) as u64);
@@ -635,10 +726,13 @@ fn capture_session(
                 player.busy() || at < player.tail
             };
             let owner = ctrl.owner_audio.load(Ordering::Acquire);
-            let clean = match r {
-                Some(r) => e.process(&r.pcm, &m.pcm, r.delay + m.delay, owner)?,
-                None => e.process(&[0.; 480], &m.pcm, m.delay, owner)?,
-            };
+            let render = r.as_ref().map_or(&[0.; 480], |r| &r.pcm);
+            let delay = m.delay + r.as_ref().map_or(0, |r| r.delay);
+            let mut clean = e.process(render, &m.pcm, delay, owner)?;
+            if let Some(guard) = &mut live_guard {
+                let protected = at < ctrl.player.lock().unwrap().tail;
+                guard.filter(render, &m.pcm, &mut clean, protected);
+            }
             owner_frame = e.take_owner_frame();
             if suppress {
                 owner_frame = Some([0.; 160]);
@@ -668,6 +762,10 @@ fn capture_session(
             let mut frame = [0.; 512];
             for v in &mut frame {
                 *v = pending.pop_front().unwrap();
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(recorder) = &mut recorder {
+                recorder.push(ctrl, frame, at, revision);
             }
             // ASR 消费慢不代表设备失步；只重置缺口后的识别流，不扰动 AEC。
             match output.try_send((frame, at, revision, gap)) {
@@ -721,6 +819,38 @@ pub fn preview(root: &std::path::Path, stop: Arc<AtomicBool>) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn replay_live_echo(ctrl: &Control, playback: &[f32]) -> Result<Vec<InputFrame>> {
+    let (far, reference) = mpsc::sync_channel(4);
+    let (tx, mic) = mpsc::sync_channel(4);
+    let (output, rx) = mpsc::sync_channel(playback.len() / 1536 + 64);
+    let mut start = 0;
+    capture_session(ctrl, &reference, &output, &mic, 0, || {
+        if start >= playback.len() + 48000 {
+            return true;
+        }
+        let sample = |i| playback.get(i).copied().unwrap_or_default();
+        let render = std::array::from_fn(|j| sample(start + j));
+        let captured = std::array::from_fn(|j| {
+            let t = (start + j).wrapping_sub(183 * 48);
+            (sample(t) * 0.65 + sample(t.wrapping_sub(891)) * 0.19).clamp(-0.15, 0.15)
+        });
+        far.try_send(Packet {
+            pcm: render,
+            delay: 20,
+        })
+        .unwrap();
+        tx.try_send(Packet {
+            pcm: captured,
+            delay: 10,
+        })
+        .unwrap();
+        start += 480;
+        false
+    })?;
+    Ok(rx.try_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,6 +915,78 @@ mod tests {
             sync.update(&ctrl, true);
         }
         assert!(!ctrl.duplex());
+    }
+    #[test]
+    fn live_speaker_echo_does_not_reopen_mic() -> Result<()> {
+        // Simulate an external speaker whose real delay differs from CoreAudio's
+        // reported delay. Include clipping, reflections and a mid-call path change.
+        let (events, _ui) = tokio::sync::mpsc::channel(8);
+        let mut ctrl = Control::new(events, true);
+        ctrl.live = true;
+        ctrl.speaker_online.store(true, Ordering::Release);
+        let (far, reference) = mpsc::sync_channel(4);
+        let (tx, mic) = mpsc::sync_channel(4);
+        let (output, rx) = mpsc::sync_channel(256);
+        let voice = |i: usize| {
+            if i >= 480 * 320 {
+                return 0.;
+            }
+            let t = i as f32 / 48000.;
+            let phase = t * 1080. + (t * 21.).sin() * 9.;
+            (0.23 * phase.sin() + 0.11 * (phase * 2.1).sin() + 0.07 * (phase * 3.8).sin())
+                * (0.7 + 0.3 * (t * 33.).sin())
+        };
+        let mut n = 0;
+        capture_session(&ctrl, &reference, &output, &mic, 0, || {
+            if n == 490 {
+                return true;
+            }
+            let render = std::array::from_fn(|j| voice(n * 480 + j));
+            let samples = std::array::from_fn(|j| {
+                let t: usize = n * 480 + j;
+                let delay = if n < 140 { 97 * 48 } else { 263 * 48 };
+                let echo =
+                    0.75 * voice(t.wrapping_sub(delay)) + 0.24 * voice(t.wrapping_sub(delay + 703));
+                let near = if (220..300).contains(&n) || n >= 405 {
+                    0.32 * (t as f32 * 0.0603).sin()
+                } else {
+                    0.
+                };
+                echo.clamp(-0.12, 0.12) + near
+            });
+            far.try_send(Packet {
+                pcm: render,
+                delay: 20,
+            })
+            .unwrap();
+            tx.try_send(Packet {
+                pcm: samples,
+                delay: 10,
+            })
+            .unwrap();
+            n += 1;
+            false
+        })?;
+        let pcm: Vec<_> = rx.try_iter().flat_map(|(samples, ..)| samples).collect();
+        let count = |from: usize, to: usize| {
+            pcm[from * 160..to * 160]
+                .as_chunks::<800>()
+                .0
+                .iter()
+                .filter(|x| x.iter().map(|v| v * v).sum::<f32>() > 800. * 0.008f32.powi(2))
+                .count()
+        };
+        let counts = [
+            count(0, 220),
+            count(230, 300),
+            count(316, 395),
+            count(420, 480),
+        ];
+        println!("50ms active windows [echo, near, tail, resumed]: {counts:?}");
+        assert_eq!(counts[0], 0, "speaker reached Live");
+        assert_eq!(counts[2], 0, "echo tail reached Live");
+        assert!(counts[1] >= 5 && counts[3] >= 5, "near speech suppressed");
+        Ok(())
     }
     #[test]
     fn playback_during_reference_gap_only_forwards_silent_heartbeats() -> Result<()> {

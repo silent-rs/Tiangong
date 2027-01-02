@@ -208,6 +208,13 @@ debug = false
 # 调试构建下哈希类依赖未优化时极慢：sidecar 每次启动都要对解释器
 #（node 约 120MB）计算 SHA-256，宿主与 Launcher 各一次，未优化约 4s/次。
 # 只对这些纯计算 crate 开优化，不影响本地代码的调试体验。
+# The Live checkpoint is quantized on load. Debug scalar conversion of 8B
+# parameters otherwise exhausts the CPU budget before the microphone opens.
+[profile.dev.package."tensa-core:0.21.1"]
+opt-level = 3
+[profile.dev.package.tensa-llada3-live]
+opt-level = 3
+
 [profile.dev.package.sha2]
 opt-level = 3
 

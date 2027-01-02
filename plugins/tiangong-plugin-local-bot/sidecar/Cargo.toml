@@ -37,6 +37,11 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "
 tempfile = { workspace = true }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+tensa-llada3-live = "=0.20.0"
+tensa-metal = "=0.20.2"
+# Ship one Metal shader tier for Apple Silicon to stay within the 64 MiB archive limit.
+tensa-ops = { version = "=0.20.2", default-features = false, features = ["metal3-only"] }
+tensa-ops-legacy = { package = "tensa-ops", git = "https://github.com/tyrchen/tensa", rev = "e093a710a6acc54e84cfc194d2af8df9f26624e3", default-features = false, features = ["metal3-only"] }
 tensa-voxcpm = { git = "https://github.com/tyrchen/tensa", rev = "e093a710a6acc54e84cfc194d2af8df9f26624e3" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

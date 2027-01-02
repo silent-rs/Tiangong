@@ -7,6 +7,8 @@ mod chat;
 mod desktop_call;
 mod discussion;
 mod identity;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod live;
 mod models;
 mod narration;
 #[cfg(target_os = "macos")]
@@ -14,6 +16,7 @@ mod panel;
 mod resources;
 mod scene;
 mod speech;
+mod transcript;
 mod tts;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -36,6 +39,9 @@ use tiangong_plugin_sidecar::{
 use tokio::{sync::Mutex, time::timeout};
 
 struct Player {
+    // Position in the Live PCM stream actually consumed by the device. Cancel
+    // discards queued samples without advancing this counter.
+    played: u64,
     pcm: VecDeque<f32>,
     pending: bool,
     held: bool,
@@ -52,6 +58,7 @@ struct Player {
 impl Player {
     fn new() -> Self {
         Self {
+            played: 0,
             pcm: VecDeque::new(),
             pending: false,
             held: false,
@@ -69,7 +76,9 @@ impl Player {
         if self.held {
             return None;
         }
-        self.pcm.pop_front()
+        let sample = self.pcm.pop_front()?;
+        self.played += 1;
+        Some(sample)
     }
     fn busy(&self) -> bool {
         self.pending || !self.pcm.is_empty()
@@ -195,6 +204,11 @@ impl Drop for SpeechHold {
     }
 }
 struct Control {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    record: OnceLock<mpsc::SyncSender<transcript::Frame>>,
+    timeline: Arc<Lock<transcript::Timeline>>,
+    live: bool,
+    live_failure: OnceLock<&'static str>,
     #[cfg(target_os = "macos")]
     panel: OnceLock<Lock<desktop_call::Mirror>>,
     judge: Option<barge::Judge>,
@@ -232,6 +246,11 @@ struct Control {
 impl Control {
     fn new(events: tokio::sync::mpsc::Sender<Value>, aec: bool) -> Self {
         Self {
+            live: false,
+            live_failure: OnceLock::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            record: OnceLock::new(),
+            timeline: Arc::default(),
             #[cfg(target_os = "macos")]
             panel: OnceLock::new(),
             scene: Arc::default(),
@@ -338,11 +357,19 @@ impl Control {
             event["capture_revision"] = json!(self.input_revision.load(Ordering::Acquire));
         }
         if self.events.try_send(event).is_err() {
+            if self.live {
+                let _ = self.live_failure.set("queue");
+            }
             self.stop.store(true, Ordering::Release)
         }
     }
     fn notice(&self, text: &str) {
         self.emit(json!({"kind":"notice","text":text}))
+    }
+    #[cfg(target_os = "macos")]
+    fn fail_live(&self, code: &'static str) {
+        let _ = self.live_failure.set(code);
+        self.fail("本机 Live 已中断");
     }
     fn fail(&self, text: &str) {
         if !self.stop.swap(true, Ordering::AcqRel) {
@@ -1296,6 +1323,9 @@ impl Drop for Worker {
 impl Worker {
     // 只在输入和回声参考正常、真人让出发言权时播报。私人回报不打断正在生成的回答。
     fn speak_notice(&self, state: &mut scene::Scene, now: u64, chat_idle: bool) {
+        if self.ctrl.live {
+            return;
+        }
         let c = &self.ctrl;
         if !c.input_online.load(Ordering::Acquire) {
             state.speaking = false;
@@ -1335,11 +1365,14 @@ impl Worker {
         args: Value,
         scene: Arc<Lock<scene::Scene>>,
         judge: Option<barge::Judge>,
+        timeline: Arc<Lock<transcript::Timeline>>,
     ) -> Result<Self> {
         let (tx, events) = tokio::sync::mpsc::channel(64);
         let (replies, rx) = mpsc::sync_channel(128);
         let mut ctrl = Control::new(tx, args["aec"] == true);
         ctrl.scene = scene;
+        ctrl.live = args["live"] == true;
+        ctrl.timeline = timeline;
         ctrl.judge = judge;
         let ctrl = Arc::new(ctrl);
         ctrl.listen_only
@@ -1376,6 +1409,12 @@ impl Worker {
     }
 }
 fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply>) -> Result<()> {
+    if c.live {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return live::run(c, root);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        bail!("Live 需要 Apple Silicon");
+    }
     // 仅转写时不需要合成器，也不应访问外部语音服务。
     let mut pipeline = Pipeline::new(root, args)?;
     if cfg!(target_os = "macos") {
@@ -1471,6 +1510,8 @@ struct Bot {
     this: OnceLock<std::sync::Weak<Bot>>,
     #[cfg(target_os = "macos")]
     dial_gate: Mutex<Option<desktop_call::PendingDial>>,
+    #[cfg(target_os = "macos")]
+    failed_live_owner: Lock<Option<(String, &'static str)>>,
     scene: Arc<Lock<scene::Scene>>,
     rules_loaded: OnceLock<()>,
     resources: Lock<resources::Manager>,
@@ -1513,6 +1554,7 @@ impl Bot {
             ensure!(args["epoch"] == before, "状态已切换，请重试");
             if let Some(w) = w.as_ref() {
                 ensure!(args["owner"] == w.owner, "语音实例已变更");
+                ensure!(!w.ctrl.live, "单人通话不切换场景");
             }
             match op {
                 "notes_preview" | "notes_edit" | "notes_name" => {
@@ -1648,7 +1690,11 @@ impl Bot {
                 let slot = self.voice.lock().await;
                 let audio = slot
                     .as_ref()
-                    .filter(|w| w.ctrl.can_play() && !w.ctrl.mic_muted.load(Ordering::Acquire))
+                    .filter(|w| {
+                        !w.ctrl.live
+                            && w.ctrl.can_play()
+                            && !w.ctrl.mic_muted.load(Ordering::Acquire)
+                    })
                     .map(|_| self.scene.lock().unwrap().feedback_generation());
                 chat.enqueue_briefing(session.clone(), audio);
             }
@@ -1672,6 +1718,10 @@ impl Bot {
             let mut spoken_guard = None;
             if op == "chat_send" {
                 let w = self.voice.lock().await;
+                let live = w.as_ref().is_some_and(|w| w.ctrl.live);
+                if live {
+                    args["native_speech"] = json!(false);
+                }
                 let mut state = self.scene.lock().unwrap();
                 let now = state.now();
                 let before = state.epoch;
@@ -1733,7 +1783,10 @@ impl Bot {
                         "请先恢复私人对话"
                     );
                     ensure!(text.len() <= 65536, "消息过长");
-                    let action = if text.contains("【资料：") {
+                    let action = if live
+                        || (resources::NATIVE && args["single_live"] == true && !state.public())
+                        || text.contains("【资料：")
+                    {
                         scene::Action::Reply(text.to_owned())
                     } else {
                         state.hear(text, true, now)
@@ -1794,6 +1847,13 @@ impl Bot {
                 chat.retain_unsent(&args, &ctrl, revision);
             }
             let mut result = response?;
+            if op == "chat_open" {
+                result["live_available"] = json!(
+                    resources::NATIVE
+                        && resources::load(&models::root()?)
+                            .is_ok_and(|cfg| cfg["transcribe_only"] == false)
+                );
+            }
             if matches!(op, "chat_open" | "chat_poll") {
                 result["manager_available"] = json!(self.manager.get().is_some());
             }
@@ -1857,7 +1917,22 @@ impl Bot {
             .as_str()
             .filter(|x| !x.is_empty() && x.len() <= 80)
             .context("缺少语音实例标识")?;
-        let selected = if op == "start" {
+        let (timeline, share_model) = if op == "start" && args["live"] == true {
+            let chat = self.chat.lock().await;
+            chat.storage()?;
+            let model = if args["share_live"] == true {
+                Some(
+                    chat.voice_model(&args)
+                        .context("请确认本次通话关联的对话模型")?,
+                )
+            } else {
+                None
+            };
+            (chat.timeline.clone(), model)
+        } else {
+            (Arc::default(), None)
+        };
+        let selected = if op == "start" && args["live"] != true {
             self.chat.lock().await.voice_model(&args)
         } else {
             None
@@ -1872,6 +1947,46 @@ impl Bot {
             );
             self.load_rules()?;
             let cfg = resources::load(&root)?;
+            if args["live"] == true {
+                let mut state = self.scene.lock().unwrap();
+                ensure!(
+                    resources::NATIVE
+                        && !state.public()
+                        && cfg["transcribe_only"] == false
+                        && args["listen_only"] != true
+                        && args["discussion"] != true
+                        && args["epoch"] == state.epoch,
+                    "当前场景不可用 Live，请重新确认"
+                );
+                let resources = self.resources.lock().unwrap();
+                if resources.installing(resources::LIVE)
+                    || resources.installing("asr")
+                    || !resources::ready(&root, "asr")
+                    || !resources::ready(&root, resources::LIVE)
+                {
+                    return Ok(json!({"missing":true,"live":true}));
+                }
+                let muted = args["speaker_muted"] == true
+                    || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                        && cfg["tts"] == "off");
+                let start = json!({"live":true, "aec":true, "speaker_muted":muted});
+                *slot = Some(Worker::launch(
+                    root,
+                    owner.to_owned(),
+                    start.clone(),
+                    self.scene.clone(),
+                    None,
+                    timeline.clone(),
+                )?);
+                timeline
+                    .lock()
+                    .unwrap()
+                    .begin_call(&slot.as_ref().unwrap().ctrl.call_id, share_model.as_ref());
+                state.begin(&start);
+                return Ok(
+                    json!({"live":true,"call_id":slot.as_ref().unwrap().ctrl.call_id,"speaker_muted":start["speaker_muted"],"listen_only":false,"scene":state.view()}),
+                );
+            }
             let resources = self.resources.lock().unwrap();
             if resources.installing("asr")
                 || resources.installing(resources::TTS)
@@ -1902,6 +2017,7 @@ impl Bot {
                 selected
                     .filter(|_| cfg["judge_barge"] == true && start["listen_only"] != true)
                     .map(barge::Judge::new),
+                timeline,
             )?);
             state.begin(&start);
             return Ok(
@@ -1913,10 +2029,18 @@ impl Bot {
         match op {
             "stop" => {
                 if let Some(worker) = slot.take() {
+                    let was_live = worker.ctrl.live;
                     worker.stop().await;
-                    let mut state = self.scene.lock().unwrap();
-                    state.end();
-                    return Ok(json!({"scene":state.view()}));
+                    let view = {
+                        let mut state = self.scene.lock().unwrap();
+                        state.end();
+                        state.view()
+                    };
+                    drop(slot);
+                    if was_live {
+                        self.chat.lock().await.flush_voice();
+                    }
+                    return Ok(json!({"scene":view}));
                 }
             }
             "input_devices" => {
@@ -2019,6 +2143,7 @@ impl Bot {
                 }
             }
             "begin_reply" => {
+                ensure!(!w.ctrl.live, "Live 不朗读私人消息");
                 let c = &w.ctrl;
                 let mut p = c.player.lock().unwrap();
                 if args["cancel"] == true && args["turn"].as_u64().is_some_and(|id| id != p.turn) {
@@ -2031,6 +2156,7 @@ impl Bot {
                 }
             }
             "reply" => {
+                ensure!(!w.ctrl.live, "Live 不朗读私人消息");
                 let text = args["text"].as_str().context("缺少回复")?;
                 ensure!(text.len() <= 16384, "语音回复过长");
                 let turn = args["turn"].as_u64().context("缺少语音轮次")?;

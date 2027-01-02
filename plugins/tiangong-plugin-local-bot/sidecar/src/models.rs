@@ -1,6 +1,5 @@
 //! Voice data only. No interpreter, packages or executables in the model directory.
 use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
@@ -35,11 +34,16 @@ pub fn root() -> Result<PathBuf> {
     )
     .join("voice"))
 }
-pub(super) fn verify(path: &Path, expected: &str) -> Result<()> {
-    let mut hash = Sha256::new();
+pub(super) fn verify(
+    path: &Path,
+    expected: &str,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut f = fs::File::open(path)?;
     let mut buf = [0u8; 65536];
     loop {
+        check()?;
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -47,7 +51,8 @@ pub(super) fn verify(path: &Path, expected: &str) -> Result<()> {
         hash.update(&buf[..n]);
     }
     ensure!(
-        hash.finalize()
+        hash.finish()
+            .as_ref()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()

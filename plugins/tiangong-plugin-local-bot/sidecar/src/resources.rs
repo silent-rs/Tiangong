@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-const NATIVE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+pub const NATIVE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 const VOX4: &str = "https://huggingface.co/mlx-community/VoxCPM2-4bit/resolve/dc9e5c187858da5f4a13dc4c247e297339216381/";
 const VOX4_FILES: &[(&str, u64, &str)] = &[
     (
@@ -81,14 +81,61 @@ const QWEN_FILES: &[(&str, u64, &str)] = &[
         "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
     ),
 ];
+pub const LIVE: &str = "llada3-live";
+const LIVE_BASE: &str = "https://huggingface.co/inclusionAI/LLaDA3.0-Live/resolve/b084919936022d849b9405ed1f2bdbe54efb313f/";
+// Only files read by the native bundle. Never download or execute checkpoint Python code.
+const LIVE_FILES: &[(&str, u64, &str)] = &[
+    (
+        "config.json",
+        247,
+        "20cd6f2e622a0769e2fd2191ba2564e3a9e984ae3a8d11967dfadf506b57c297",
+    ),
+    (
+        "thinker/config.json",
+        7417,
+        "e26e1a9694f4de621df0dd74bf4d7b7927fbda298d31f7dd541d466e54a45782",
+    ),
+    (
+        "talker/config.json",
+        3612,
+        "951f3cea1da3903dc744e8203bee1601e46b7c8684ad10f102b23a775096cb0a",
+    ),
+    (
+        "router/stream_config.json",
+        244,
+        "1a2a0e20c2cbe7464dd827d0368bf7d2e6214984f6f39503583c3d414b4e8de2",
+    ),
+    (
+        "router/mapping.json",
+        1622392,
+        "80ac0845411663ec61ae6225748de86021151c89527ead2fe518dd6040a1eb23",
+    ),
+    (
+        "thinker/tokenizer.json",
+        12217437,
+        "2f2f3861f200979d6b857e2b1d98014e4905ac7fc0b320443ed3fe76a1cfb052",
+    ),
+    (
+        "talker/model.safetensors",
+        4974588948,
+        "a26e94305c53343ce392ff1a4c4ed78a232a9c9fe5b0a2fe528d59bd98e3fc6d",
+    ),
+    (
+        "thinker/model.safetensors",
+        17084573056,
+        "9d5763673ca1294a3f8bef503757e187ac946c5349253afe876206a76d9aff9e",
+    ),
+];
+const LIVE_DIRS: &[&str] = &["thinker", "talker", "router"];
 pub const TTS: &str = "voxcpm4";
 const PACKS: &[(&str, &str)] = &[
+    (LIVE, "LLaDA3.0-Live · 本机全双工"),
     ("asr", "Qwen3-ASR 1.7B · 语音识别"),
     ("discussion", "多人分声"),
     (TTS, "VoxCPM2 4bit · 语音播报"),
 ];
 fn supported(id: &str) -> bool {
-    matches!(id, "asr" | "discussion") || (NATIVE && id == TTS)
+    matches!(id, "asr" | "discussion") || (NATIVE && matches!(id, TTS | LIVE))
 }
 struct Asset {
     name: &'static str,
@@ -97,14 +144,19 @@ struct Asset {
     hash: &'static str,
 }
 fn assets(id: &str) -> Vec<Asset> {
-    if id == TTS {
-        return VOX4_FILES
+    if matches!(id, TTS | LIVE) {
+        let (files, base) = if id == LIVE {
+            (LIVE_FILES, LIVE_BASE)
+        } else {
+            (VOX4_FILES, VOX4)
+        };
+        return files
             .iter()
             .map(|&(name, size, hash)| Asset {
                 name,
                 size,
                 hash,
-                url: format!("{VOX4}{name}"),
+                url: format!("{base}{name}"),
             })
             .collect();
     }
@@ -144,8 +196,29 @@ fn regular(path: &Path) -> u64 {
 }
 fn dir(root: &Path, id: &str) -> std::path::PathBuf {
     let base = root.join("models");
-    if id == TTS { base.join(id) } else { base }
+    if matches!(id, TTS | LIVE) {
+        base.join(id)
+    } else {
+        base
+    }
 }
+fn live_cache() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    [
+        ".cache/modelscope/hub/models/inclusionAI/LLaDA3.0-Live",
+        ".cache/modelscope/hub/inclusionAI/LLaDA3.0-Live",
+    ]
+    .into_iter()
+    .map(|path| home.join(path))
+    .find(|dir| {
+        !dir.is_symlink()
+            && LIVE_DIRS.iter().all(|p| !dir.join(p).is_symlink())
+            && LIVE_FILES
+                .iter()
+                .all(|(name, size, _)| regular(&dir.join(name)) == *size)
+    })
+}
+
 pub fn ready(root: &Path, id: &str) -> bool {
     if !supported(id) {
         return false;
@@ -153,6 +226,7 @@ pub fn ready(root: &Path, id: &str) -> bool {
     let d = dir(root, id);
     if d.is_symlink()
         || root.join("models").is_symlink()
+        || (id == LIVE && LIVE_DIRS.iter().any(|p| d.join(p).is_symlink()))
         || (id == "asr"
             && (d.join("qwen3-asr").is_symlink() || d.join("qwen3-asr/tokenizer").is_symlink()))
     {
@@ -248,6 +322,13 @@ impl Transfer {
             "模型目录不可为符号链接"
         );
         fs::create_dir_all(&d)?;
+        if id == LIVE {
+            for name in LIVE_DIRS {
+                let path = d.join(name);
+                ensure!(!path.is_symlink(), "Live 目录不可为符号链接");
+                fs::create_dir_all(path)?;
+            }
+        }
         if id == "asr" {
             for folder in ["qwen3-asr", "qwen3-asr/tokenizer"] {
                 let folder = d.join(folder);
@@ -265,7 +346,7 @@ impl Transfer {
             self.check()?;
             self.progress(f.name, base);
             let path = d.join(f.name);
-            if regular(&path) != f.size || verify(&path, f.hash).is_err() {
+            if regular(&path) != f.size || verify(&path, f.hash, || self.check()).is_err() {
                 let part = path.with_file_name(format!(
                     ".{}.part",
                     path.file_name().unwrap().to_string_lossy()
@@ -277,19 +358,23 @@ impl Transfer {
                     fs2::available_space(&d)? >= needed,
                     "磁盘空间不足，请释放空间后重试"
                 );
-                if let Some(source) = cache
+                let source = cache
                     .map(|p| p.join(f.name))
-                    .filter(|p| regular(p) == f.size)
-                {
-                    verify(&source, f.hash)?;
+                    .filter(|p| regular(p) == f.size);
+                if let Some(source) = source {
+                    self.check()?;
                     fs::copy(source, &part)?;
+                    if let Err(e) = verify(&part, f.hash, || self.check()) {
+                        self.check()?;
+                        fs::remove_file(&part)?;
+                        if id != LIVE {
+                            return Err(e);
+                        }
+                        // A stale cache with the same file length must not block repair.
+                        self.fetch_verified(&client, &f, &part, base)?;
+                    }
                 } else {
-                    self.fetch(&client, &f, &part, base)?;
-                }
-                self.check()?;
-                if let Err(e) = verify(&part, f.hash) {
-                    fs::remove_file(&part)?;
-                    return Err(e);
+                    self.fetch_verified(&client, &f, &part, base)?;
                 }
                 self.check()?;
                 fs::rename(part, &path)?;
@@ -299,6 +384,22 @@ impl Transfer {
             self.progress(f.name, base);
         }
         ensure!(ready(root, id), "资源不完整");
+        Ok(())
+    }
+    fn fetch_verified(
+        &self,
+        client: &reqwest::blocking::Client,
+        f: &Asset,
+        part: &Path,
+        base: u64,
+    ) -> Result<()> {
+        self.fetch(client, f, part, base)?;
+        self.check()?;
+        if let Err(e) = verify(part, f.hash, || self.check()) {
+            self.check()?;
+            fs::remove_file(part)?;
+            return Err(e);
+        }
         Ok(())
     }
     fn fetch(
@@ -427,10 +528,16 @@ impl Transfer {
         self.check()
     }
 }
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn import_live_fixture(root: &Path) -> Result<()> {
+    let cache = live_cache().context("缺少 ModelScope Live 缓存")?;
+    Transfer::default().install(root, LIVE, Some(&cache))
+}
+
 pub fn prepare(root: &Path, cache: Option<&Path>) -> Result<()> {
     let task = Transfer::default();
     for &(id, _) in PACKS {
-        if supported(id) {
+        if supported(id) && id != LIVE {
             let local = cache.map(|c| if id == TTS { c.join(id) } else { c.to_owned() });
             task.install(root, id, local.as_deref())?;
         }
@@ -471,8 +578,11 @@ impl Manager {
                 std::thread::Builder::new()
                     .name("local-bot-models".into())
                     .spawn(move || {
-                        let result = std::panic::catch_unwind(|| worker.install(&path, &id, None))
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("资源准备意外中止")));
+                        let cache = if id == LIVE { live_cache() } else { None };
+                        let result = std::panic::catch_unwind(|| {
+                            worker.install(&path, &id, cache.as_deref())
+                        })
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("资源准备意外中止")));
                         let mut p = worker.progress.lock().unwrap();
                         p["running"] = json!(false);
                         p["message"] = json!(match result {
@@ -526,7 +636,7 @@ mod tests {
         let mut manager = Manager::default();
         let status = manager.handle(root.path(), "voice_settings", &json!({}), false)?;
         let packs = status["packs"].as_array().unwrap();
-        assert_eq!(packs.len(), if NATIVE { 3 } else { 2 });
+        assert_eq!(packs.len(), if NATIVE { 4 } else { 2 });
         assert!(
             packs.iter().any(
                 |p| p["id"] == "asr" && p["label"].as_str().unwrap().contains("Qwen3-ASR 1.7B")
@@ -561,6 +671,23 @@ mod tests {
         save(root.path(), &json!({"tts":"off"}))?;
         assert_eq!(load(root.path())?["transcribe_only"], true);
         assert_eq!(load(root.path())?["tts"], "off");
+        Ok(())
+    }
+    #[test]
+    #[ignore = "downloads pinned Live config from Hugging Face"]
+    fn live_download_config() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let f = assets(LIVE)
+            .into_iter()
+            .find(|a| a.name == "config.json")
+            .unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .https_only(true)
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let part = tmp.path().join(".config.json.part");
+        Transfer::default().fetch_verified(&client, &f, &part, 0)?;
+        assert_eq!(regular(&part), f.size);
         Ok(())
     }
     #[test]
@@ -762,8 +889,8 @@ mod tests {
                 0,
             )
             .unwrap();
-            verify(&part, item.hash).unwrap();
-            assert!(verify(&part, "bad").is_err());
+            verify(&part, item.hash, || Ok(())).unwrap();
+            assert!(verify(&part, "bad", || Ok(())).is_err());
             job.cancel.store(true, Ordering::Release);
             assert!(job.check().is_err());
         })
