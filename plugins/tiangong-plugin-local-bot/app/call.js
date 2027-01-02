@@ -111,6 +111,7 @@
     }
   }
   let scene = null, sceneTimer, pendingVoice=null, desktopCall=false;
+  let zooVoice=false;
   const clock = seconds => seconds == null ? '' : `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
   function acceptScene(next) {
     if (disposed || !Number.isSafeInteger(next?.epoch) || next.epoch < (scene?.epoch ?? 0)) return;
@@ -306,7 +307,21 @@
     }
   }
   function renderDetails() {
-    if (open === 'mode') {
+    if (open === 'dial') {
+      const model=marker.model, epoch=scene?.epoch;
+      details.innerHTML='<h3>单人通话 · TinyASR + Chotu</h3><p></p><div class="scene-actions"><button class="choice" id="dial-zoo">确认接通</button></div>';
+      const name=models.find(m=>m.key===model)?.label || '当前 Bot 模型';
+      at('#details p').textContent = model ? `本机识别，不保存录音。普通对话定稿将发送给 ${name} 并进入 Bot 历史，可能离开本机并产生费用。请确保周围人同意；仅转写设置优先。` : '仅在本机转写，不发送给模型，不保存录音。';
+      at('#dial-zoo').onclick=()=>{
+        if(model!==marker.model || epoch!==scene?.epoch || scene?.isolated || saving){
+          toggle('');pop('状态已变更，请重新确认通话',1);return;
+        }
+        void start(null,true);
+      };
+      at('#dial-zoo').focus();
+    } else if (open === 'mode' && active?.zoo) {
+      details.innerHTML='<h3>单人通话</h3><p>本机识别和播报，通话期间不切换模式。</p>';
+    } else if (open === 'mode') {
       renderScene();
     } else if (open === 'signal') {
       details.innerHTML = '<h3>本次通话</h3><p id="counts"></p><div id="asr-detail" hidden></div><div id="people"></div>' + (discussion ? '<p>可修改本次通话的发言人名称。未确认与重叠片段不强行归属。</p>' : '');
@@ -880,7 +895,7 @@
       if (live(state)) state.timer = setTimeout(()=>poll(state),state.native ? 90 : 35);
     } catch { fail(state); }
   }
-  async function start(existing=null) {
+  async function start(existing=null,zoo=existing?.zoo===true) {
     if (active || disposed) return;
     const ended = queue.findIndex(item => item.key === 'call-ended');
     if (ended !== -1) queue.splice(ended,1);
@@ -888,6 +903,7 @@
     toggle('');
     const state = {examples:new Map(), saved:new Set(), recognized:new Set(), manual:new Set(), micRevision:0, changing:0, listenOnly:!marker.model, owner:crypto.randomUUID(), levels:[0,0,0,0,0]};
     state.native=desktopCall;
+    state.zoo=zoo;
     state.restored=existing?.restored || new Set();
     state.voiceRows=new Map();
     state.seenTurn=existing ? existing.seenTurn || 0 : 0;
@@ -903,6 +919,7 @@
     try {
       const result = existing || await call(state.native?'sidecar.dial':'sidecar.start',{
         owner:state.owner,discussion:discussion&&!scene,listen_only:state.listenOnly,speaker_muted:speakerMuted,
+        ...(zoo ? {zoo:true,confirmed:true,epoch:scene?.epoch} : {}),
         model:marker.model,...(state.native ? {name:find('#title').textContent,effort:marker.effort||'medium'} : {})});
       if(state.native && result.owner) state.owner=result.owner;
       if (live(state) && state.native) {
@@ -914,7 +931,7 @@
       }
       if(live(state)) {state.identity=result.identity===true; acceptScene(result.scene);}
       if (result.missing) {
-        if (live(state)) { stop('请先准备 Qwen3-ASR 1.7B，多人讨论还需分声资源',true); openSettings(); }
+        if (live(state)) { stop('请先准备 TinyASR rvq3b，多人讨论还需分声资源',true); openSettings(); }
         return;
       }
       if (result.listen_only && live(state)) { state.listenOnly=true; find('#call-mode').textContent='仅本地转写'; controls(); }
@@ -925,6 +942,7 @@
   function toggleVoice() {
     if (active?.native) return;
     if (active) return stop();
+    if (zooVoice && !scene?.isolated && !discussion) return toggle('dial');
     void start();
   }
   const releases = [() => messages.close()];
@@ -1314,6 +1332,7 @@
     acceptScene(view.scene); usage = view.usage; connected = true; updateManager(view);
     applyModel(view);
     desktopCall=view.desktop_call===true;
+    zooVoice=view.zoo_voice===true;
     if (view.model_unavailable) pop("天工模型服务不可用，当前仅本地转写", 1);
     else if (view.missing_model) pop("原模型已不可用，请在中枢设置中重新选择。当前仅本地转写", 1);
     else if (!marker.model) pop("请在「设置 → 天工·中枢」选择对话模型", 1);

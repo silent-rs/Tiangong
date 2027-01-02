@@ -13,82 +13,18 @@ use std::{
     time::Duration,
 };
 
-const NATIVE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-const VOX4: &str = "https://huggingface.co/mlx-community/VoxCPM2-4bit/resolve/dc9e5c187858da5f4a13dc4c247e297339216381/";
-const VOX4_FILES: &[(&str, u64, &str)] = &[
-    (
-        "config.json",
-        5332,
-        "91bff6db1be27bc0f4f2a287cca7a8fbb8b1d7a0b026a5dc4a71bc5f2f1ddcfb",
-    ),
-    (
-        "tokenizer.json",
-        3676772,
-        "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20",
-    ),
-    (
-        "model.safetensors",
-        2297215329,
-        "25bddc99a7cc6d28214f12dd676ed0afa9b0a805d6477f85c275bb113cb8acee",
-    ),
-];
-// Qwen/Qwen3-ASR-1.7B (Apache-2.0), pinned sherpa-onnx export, including external decoder data.
-const QWEN: &str = "https://huggingface.co/chinayin/sherpa-onnx-qwen3-asr-1.7B-int8/resolve/6e24129ba1b2952c1219314da388725b9a4e11ac/";
-const QWEN_FILES: &[(&str, u64, &str)] = &[
-    (
-        "qwen3-asr/conv_frontend.onnx",
-        48079460,
-        "2380318bb3a77d2851e72d7abac7b33ae589da121c21588a8a404cbc13ab49ff",
-    ),
-    (
-        "qwen3-asr/decoder.int8.onnx",
-        5461937,
-        "9389efd90eb0fcab1d77beb96113f9fce2a351c84affaaa35501293a8ef93f6a",
-    ),
-    (
-        "qwen3-asr/decoder.int8.onnx.data",
-        2032082944,
-        "76b4d62c16265eaeacefdf9ee329b189b94647b70e7c79d74b2978ea6575ca21",
-    ),
-    (
-        "qwen3-asr/encoder.int8.onnx",
-        314249262,
-        "c398a0edd089cc457299e5e32136e3293ec83745d55de1eb4e77a82d0ca0e27a",
-    ),
-    (
-        "qwen3-asr/tokenizer/config.json",
-        6194,
-        "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f",
-    ),
-    (
-        "qwen3-asr/tokenizer/generation_config.json",
-        142,
-        "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c",
-    ),
-    (
-        "qwen3-asr/tokenizer/merges.txt",
-        1671853,
-        "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
-    ),
-    (
-        "qwen3-asr/tokenizer/tokenizer_config.json",
-        12487,
-        "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
-    ),
-    (
-        "qwen3-asr/tokenizer/vocab.json",
-        2776833,
-        "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
-    ),
-];
-pub const TTS: &str = "voxcpm4";
+pub const TTS: &str = "chotu";
+pub const ASR_FILE: &str = "tinyasr_zh_rvq3b.tzf.gz";
+pub const TTS_FILE: &str = "chotu_v0_3_stream_i8.ctts";
+const HF: &str = "https://huggingface.co/mlpupil/tensa-zoo-models/resolve/2c7417175e5a092b322e733d3b02133b7267f829/";
+const STUDIO: &str = "https://raw.githubusercontent.com/tyrchen/tensa-zoo/1ef975c62f4538657eb39b6840739970dc53cb73/studio/public/";
 const PACKS: &[(&str, &str)] = &[
-    ("asr", "Qwen3-ASR 1.7B · 语音识别"),
+    ("asr", "TinyASR rvq3b · 语音识别"),
     ("discussion", "多人分声"),
-    (TTS, "VoxCPM2 4bit · 语音播报"),
+    (TTS, "Chotu-TTS · 语音播报"),
 ];
 fn supported(id: &str) -> bool {
-    matches!(id, "asr" | "discussion") || (NATIVE && id == TTS)
+    matches!(id, "asr" | "discussion") || id == TTS
 }
 struct Asset {
     name: &'static str,
@@ -98,15 +34,58 @@ struct Asset {
 }
 fn assets(id: &str) -> Vec<Asset> {
     if id == TTS {
-        return VOX4_FILES
-            .iter()
-            .map(|&(name, size, hash)| Asset {
-                name,
-                size,
-                hash,
-                url: format!("{VOX4}{name}"),
-            })
-            .collect();
+        return [
+            (
+                TTS_FILE,
+                HF,
+                "",
+                931304,
+                "b4e98ffa283160fdc45fab072484fb5485bd608b9498f125925e5e2d35f99191",
+            ),
+            (
+                "vocab.json",
+                STUDIO,
+                "models/",
+                1144,
+                "5a648d3e7d4e2a961671c5e01b1a183341fd73859d160ad5b4d6efb9e4624835",
+            ),
+            (
+                "zh_pinyin_ipa.json",
+                STUDIO,
+                "data/",
+                29951,
+                "8a748a8a2008deca83911381d7b370d11becc155a8638d382369ee8b4d2f90f5",
+            ),
+            (
+                "en_lexicon.clex",
+                STUDIO,
+                "data/",
+                321570,
+                "70ec5d24507afa3163022815da256a4d57a0b803d32f09ac03656891b9e17988",
+            ),
+            (
+                "zf_wenjing.bin",
+                STUDIO,
+                "models/voices/",
+                896,
+                "01d4e821ebf3363b0b85cdc13674dd7e51fca751d09a22b727217d197b87c5a6",
+            ),
+            (
+                "zm_zheyuan.bin",
+                STUDIO,
+                "models/voices/",
+                896,
+                "511f13b4583ef9b60b43d1c896f46024a15da661f2503ac90d25266b08b615b3",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, base, folder, size, hash)| Asset {
+            name,
+            url: format!("{base}{folder}{name}"),
+            size,
+            hash,
+        })
+        .collect();
     }
     let mut files: Vec<_> = FILES
         .iter()
@@ -127,14 +106,37 @@ fn assets(id: &str) -> Vec<Asset> {
         })
         .collect();
     if id == "asr" {
-        files.extend(QWEN_FILES.iter().map(|&(name, size, hash)| Asset {
-            name,
-            size,
-            hash,
-            url: format!("{QWEN}{}", name.trim_start_matches("qwen3-asr/")),
-        }));
+        files.push(Asset {
+            name: ASR_FILE,
+            url: format!("{HF}{ASR_FILE}"),
+            size: 26320563,
+            hash: "1837921981d83977f859ad6545805d04d67cfd5436a4f6c8269eb442ad2988d2",
+        });
     }
     files
+}
+// Verify the exact bytes consumed, including the compact, untrusted binary lexicon.
+pub(super) fn read_asset(root: &Path, id: &str, name: &str) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let asset = assets(id)
+        .into_iter()
+        .find(|f| f.name == name)
+        .context("未知语音资源")?;
+    let path = dir(root, id).join(name);
+    ensure!(regular(&path) == asset.size, "请准备 {name}");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(asset.size + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            == asset.hash,
+        "{name} 校验失败，请修复语音资源"
+    );
+    Ok(bytes)
 }
 fn regular(path: &Path) -> u64 {
     path.symlink_metadata()
@@ -151,11 +153,7 @@ pub fn ready(root: &Path, id: &str) -> bool {
         return false;
     }
     let d = dir(root, id);
-    if d.is_symlink()
-        || root.join("models").is_symlink()
-        || (id == "asr"
-            && (d.join("qwen3-asr").is_symlink() || d.join("qwen3-asr/tokenizer").is_symlink()))
-    {
+    if d.is_symlink() || root.join("models").is_symlink() {
         return false;
     }
     let files = assets(id);
@@ -163,7 +161,7 @@ pub fn ready(root: &Path, id: &str) -> bool {
 }
 // Never silently re-enable cloud submission or playback for an existing local-only/muted user.
 fn defaults() -> Value {
-    json!({"tts":if NATIVE {TTS} else {"off"},"aec":true,"commands":true,"transcribe_only":false,"sense":true})
+    json!({"tts":TTS,"aec":true,"commands":true,"transcribe_only":false,"sense":true})
 }
 pub fn load(root: &Path) -> Result<Value> {
     let mut cfg = defaults();
@@ -202,10 +200,7 @@ fn save(root: &Path, value: &Value) -> Result<()> {
         cfg["judge_barge"] = json!(v.as_bool().context("无效的插话偏好")?);
     }
     if let Some(v) = value.get("tts") {
-        ensure!(
-            v == "off" || (NATIVE && v == TTS),
-            "播报仅支持 VoxCPM2 4bit"
-        );
+        ensure!(v == "off" || v == TTS, "播报仅支持 Chotu-TTS");
         cfg["tts"] = v.clone();
     }
     fs::create_dir_all(root)?;
@@ -248,16 +243,9 @@ impl Transfer {
             "模型目录不可为符号链接"
         );
         fs::create_dir_all(&d)?;
-        if id == "asr" {
-            for folder in ["qwen3-asr", "qwen3-asr/tokenizer"] {
-                let folder = d.join(folder);
-                ensure!(!folder.is_symlink(), "识别目录不可为符号链接");
-                fs::create_dir_all(folder)?;
-            }
-        }
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(120))
             .https_only(true)
             .build()?;
         let mut base = 0;
@@ -526,16 +514,16 @@ mod tests {
         let mut manager = Manager::default();
         let status = manager.handle(root.path(), "voice_settings", &json!({}), false)?;
         let packs = status["packs"].as_array().unwrap();
-        assert_eq!(packs.len(), if NATIVE { 3 } else { 2 });
+        assert_eq!(packs.len(), 3);
         assert!(
             packs.iter().any(
-                |p| p["id"] == "asr" && p["label"].as_str().unwrap().contains("Qwen3-ASR 1.7B")
+                |p| p["id"] == "asr" && p["label"].as_str().unwrap().contains("TinyASR rvq3b")
             )
         );
         assert!(
             assets("asr")
                 .iter()
-                .any(|a| a.name.ends_with("decoder.int8.onnx.data"))
+                .any(|a| a.name.ends_with("tinyasr_zh_rvq3b.tzf.gz"))
         );
         for id in ["voxcpm", "piper", "cosy", "external"] {
             assert!(

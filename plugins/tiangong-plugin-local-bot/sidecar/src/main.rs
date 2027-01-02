@@ -198,6 +198,7 @@ struct Control {
     #[cfg(target_os = "macos")]
     panel: OnceLock<Lock<desktop_call::Mirror>>,
     judge: Option<barge::Judge>,
+    zoo: bool,
     identity: Lock<identity::Call>,
     scene: Arc<Lock<scene::Scene>>,
     accepted: Lock<Option<(u64, u64, String, Value)>>,
@@ -236,6 +237,7 @@ impl Control {
             panel: OnceLock::new(),
             scene: Arc::default(),
             judge: None,
+            zoo: false,
             identity: Lock::default(),
             accepted: Lock::default(),
             call_id: scru128::new_string(),
@@ -844,7 +846,7 @@ impl Pipeline {
             && !busy
             && (self.playback_at_onset.is_none() || self.interrupted)
             && !owner_only
-            && !personal
+            && (!personal || self.diarizer.is_none())
             && (!single || speaking)
             && let Some(stream) = self.stream.as_mut()
             && let Some(text) = self.asr.preview(stream, self.vad.onset_audio())
@@ -897,7 +899,7 @@ impl Pipeline {
         let mut hold = self.hold.take();
         ctrl.activity.store(2, Ordering::Release);
         ctrl.preview(String::new());
-        let Some(_) = self.stream.take() else {
+        let Some(stream) = self.stream.take() else {
             return Ok(());
         };
         if ctrl.mic_muted.load(Ordering::Acquire) || ctrl.reset.load(Ordering::Acquire) {
@@ -1021,7 +1023,7 @@ impl Pipeline {
                 },
             )
         } else {
-            let full_text = self.asr.text(&audio);
+            let full_text = self.asr.finish(stream, &audio);
             (
                 (!echo(&full_text)).then(|| vec![("me".into(), full_text)]),
                 1,
@@ -1222,7 +1224,15 @@ impl Pipeline {
             {
                 command = Some(name);
             } else {
-                let action = state.hear(&raw, false, now);
+                let action = if ctrl.zoo && !protected {
+                    if state.private_instruction(&raw) {
+                        scene::Action::Local("单人通话期间不切换模式，未发送本句".into())
+                    } else {
+                        scene::Action::Reply(raw.clone())
+                    }
+                } else {
+                    state.hear(&raw, false, now)
+                };
                 retain = !matches!(action, scene::Action::Local(_));
                 match action {
                     scene::Action::Local(msg) => {
@@ -1340,6 +1350,7 @@ impl Worker {
         let (replies, rx) = mpsc::sync_channel(128);
         let mut ctrl = Control::new(tx, args["aec"] == true);
         ctrl.scene = scene;
+        ctrl.zoo = args["zoo"] == true;
         ctrl.judge = judge;
         let ctrl = Arc::new(ctrl);
         ctrl.listen_only
@@ -1381,6 +1392,9 @@ fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply
     if cfg!(target_os = "macos") {
         match identity::Call::load(root) {
             Ok(mut call) => {
+                if c.zoo && call.owner_only() && resources::ready(root, "discussion") {
+                    pipeline.diarizer = Some(discussion::Diarizer::new(root)?);
+                }
                 if call.owner_only() && pipeline.diarizer.is_none() {
                     call.unavailable();
                     c.notice("本人识别需要分声资源，已暂停非会议语音，请启用分声后重新通话");
@@ -1399,7 +1413,7 @@ fn run(c: Arc<Control>, root: &Path, args: &Value, replies: mpsc::Receiver<Reply
     let has_voice = requested && resources::ready(root, resources::TTS);
     c.tts_disabled.store(!has_voice, Ordering::Release);
     if requested && !has_voice {
-        c.notice("VoxCPM2 4bit 未就绪，保留转写和文字回复。请在中枢设置中下载");
+        c.notice("Chotu-TTS 未就绪，保留转写和文字回复。请在中枢设置中下载");
     }
     if !c.running() {
         return Ok(());
@@ -1513,6 +1527,7 @@ impl Bot {
             ensure!(args["epoch"] == before, "状态已切换，请重试");
             if let Some(w) = w.as_ref() {
                 ensure!(args["owner"] == w.owner, "语音实例已变更");
+                ensure!(!w.ctrl.zoo, "请先结束单人通话");
             }
             match op {
                 "notes_preview" | "notes_edit" | "notes_name" => {
@@ -1735,6 +1750,12 @@ impl Bot {
                     ensure!(text.len() <= 65536, "消息过长");
                     let action = if text.contains("【资料：") {
                         scene::Action::Reply(text.to_owned())
+                    } else if w.as_ref().is_some_and(|w| w.ctrl.zoo) && !state.public() {
+                        if state.private_instruction(text) {
+                            scene::Action::Local("单人通话期间不切换模式，未发送本句".into())
+                        } else {
+                            scene::Action::Reply(text.to_owned())
+                        }
                     } else {
                         state.hear(text, true, now)
                     };
@@ -1794,6 +1815,9 @@ impl Bot {
                 chat.retain_unsent(&args, &ctrl, revision);
             }
             let mut result = response?;
+            if op == "chat_open" {
+                result["zoo_voice"] = json!(true);
+            }
             if matches!(op, "chat_open" | "chat_poll") {
                 result["manager_available"] = json!(self.manager.get().is_some());
             }
@@ -1894,6 +1918,22 @@ impl Bot {
                 return Ok(json!({"missing":true}));
             }
             let mut state = self.scene.lock().unwrap();
+            if args["zoo"] == true {
+                ensure!(
+                    args["confirmed"] == true
+                        && args["epoch"] == state.epoch
+                        && !state.public()
+                        && args["discussion"] != true,
+                    "请确认本次单人通话"
+                );
+                ensure!(
+                    start["listen_only"] == true || selected.is_some(),
+                    "请重新确认 Bot 模型"
+                );
+                // Never bypass an existing speaker lock. Without a saved owner the
+                // single-speaker path does not need diarization or scene detection.
+                start["sense"] = json!(false);
+            }
             *slot = Some(Worker::launch(
                 root,
                 owner.to_owned(),

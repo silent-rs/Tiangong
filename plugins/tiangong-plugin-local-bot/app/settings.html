@@ -138,21 +138,21 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
       const { config, packs, transfer } = data;
       const running = transfer?.running;
 
-      const vox = packs.find(pack=>pack.id==='voxcpm4');
+      const vox = packs.find(pack=>pack.id==='chotu');
       judge.checked=config.judge_barge===true;
       judge.disabled=!!active || !!running || !!config.transcribe_only || !!data.invalid || !vox || config.tts==='off';
       judge.onchange=()=>void voiceSettings('voice_save',{judge_barge:judge.checked});
       host.innerHTML = `<p id="voice-help"></p><button id="preview">试听声音</button>
         <div id="pack-list"></div><p id="transfer" role="status"></p>`;
       const help=at('#voice-help');
-      help.textContent = !vox ? '当前平台仅支持识别与文字回复。' : !vox.ready ? '准备 VoxCPM2 4bit 后即可播报。' : '本机识别和播报，下载完成后下次通话生效。';
+      help.textContent = !vox ? '当前平台仅支持识别与文字回复。' : !vox.ready ? '准备 Chotu-TTS 后即可播报。' : '本机识别和播报，下载完成后下次通话生效。';
       // Never silently opt a previous transcription-only user into model submission.
       if (data.invalid || config.transcribe_only || (vox && config.tts==='off')) {
         help.textContent = data.invalid ? '原语音配置异常，已暂停语音。' : config.transcribe_only ? '已保留原来的仅本地转写设置。' : '已保留原来的关闭播报设置。';
         const restore=document.createElement('button');
         restore.textContent=config.transcribe_only||data.invalid?'启用语音对话并将定稿发给模型':'恢复语音播报';
         restore.disabled=!!active || !!running;
-        restore.onclick=()=>void voiceSettings('voice_save',{transcribe_only:false,tts:vox?'voxcpm4':'off'});
+        restore.onclick=()=>void voiceSettings('voice_save',{transcribe_only:false,tts:vox?'chotu':'off'});
         help.after(restore);
       }
       const preview=at('#preview');
@@ -165,7 +165,7 @@ progress{display:block;width:150px;height:6px}#voice-prefs h3{margin-top:24px}#m
         try {await call('voice_preview',{});} catch {at('#message').textContent='试听失败，请检查模型、参考音色和扬声器';}
         finally {if(current()) void voiceSettings();}
       };
-      for (const pack of packs.filter(p=>['asr','discussion','voxcpm4'].includes(p.id))) {
+      for (const pack of packs.filter(p=>['asr','discussion','chotu'].includes(p.id))) {
         const row = document.createElement('div'); row.className = 'row';
         const title = document.createElement('span'); title.textContent = pack.label;
         const info = document.createElement('small'); info.textContent = `${pack.ready?'已就绪':'未准备'} · ${size(pack.size)}`; title.append(info);

@@ -14,7 +14,7 @@ afterEach(() => {
 });
 
 // 执行插件真实控制器，仅替代繁星挂载接口和设备事件，不启动麦克风。
-async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = [], identity=false, desktop?: { resume?: boolean; briefings?: object[]; reports?: {id:string;text:string;at:string;status?:string;workspace?:{name:string;key:string}}[] }) {
+async function mountCall(discussion: boolean, model = false, ready = true, history: object[] = [], identity=false, desktop?: { zoo?: boolean; resume?: boolean; briefings?: object[]; reports?: {id:string;text:string;at:string;status?:string;workspace?:{name:string;key:string}}[] }) {
   vi.useFakeTimers();
   document.body.innerHTML = '<div data-local-bot-active></div><star-mount-proxy><div></div></star-mount-proxy>';
   const root = document.querySelector('star-mount-proxy div')!.attachShadow({ mode: 'open' });
@@ -31,7 +31,7 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
     if (method === 'sidecar.reply') return JSON.stringify(acknowledgements.shift() ?? {});
     if (method === 'sidecar.chat_open') return JSON.stringify({
       ...(desktop?.reports && {attention:{revision:desktop.reports.length, unread:0,report_id:desktop.reports[0]?.id}}),
-      ...(desktop && {desktop_call:true, scene:{epoch:3,label:'普通对话'}}),
+      ...(desktop && {zoo_voice:desktop.zoo,desktop_call:true, scene:{epoch:3,label:'普通对话'}}),
       ...(desktop?.resume && {turn:8,call:{native_panel:true,owner:'native',call_id:'abc',elapsed_ms:12000,listen_only:false}}),
       models: [], history, default_model: model ? 'key:test' : null });
     if (method === 'sidecar.chat_send') return JSON.stringify({ turn: 7 });
@@ -60,6 +60,11 @@ async function mountCall(discussion: boolean, model = false, ready = true, histo
   }
   expect(call.mock.calls.some(([op]) => op === 'sidecar.start')).toBe(false);
   if (!desktop?.resume) voice();
+  if (desktop?.zoo && !desktop.resume) {
+    expect(call.mock.calls.some(([op])=>op==="sidecar.dial")).toBe(false);
+    expect(get("#details").textContent).toContain(model?"发送给":"不发送给模型");
+    get("#dial-zoo").click();
+  }
   expect(call.mock.calls.filter(([op]) => op === (desktop?'sidecar.dial':'sidecar.start'))).toHaveLength(desktop?.resume?0:1);
   expect(get('#details').hidden).toBe(true);
   await vi.advanceTimersByTimeAsync(0);
@@ -699,23 +704,23 @@ it('设置页按引用区分同名模型，保存思考强度，失败还原，�
 });
 it('语音仅展示固定模型资源，二次确认下载，支持取消，不保存调参', async () => {
   vi.useFakeTimers();
-  const config={tts:'voxcpm4',transcribe_only:false};
-  const packs=[{id:'asr',label:'Qwen3-ASR 1.7B',size:2415000000,ready:true},
-    {id:'voxcpm4',label:'VoxCPM2 4bit',size:2300000000,ready:false},
+  const config={tts:'chotu',transcribe_only:false};
+  const packs=[{id:'asr',label:'TinyASR rvq3b',size:37203848,ready:true},
+    {id:'chotu',label:'Chotu-TTS',size:1285761,ready:false},
     {id:'cosy',label:'旧引擎',size:1,ready:true}];
   const call=vi.fn(async (op:string,_args:string)=>JSON.stringify({config,packs,
-    transfer:op==='sidecar.voice_prepare'?{running:true,pack:'voxcpm4',bytes:100}:null}));
+    transfer:op==='sidecar.voice_prepare'?{running:true,pack:'chotu',bytes:100}:null}));
   const get=await mountSettings(call);
   expect(get('#voice-prefs').querySelector('select,input')).toBeNull();
-  expect(get('#voice-prefs').textContent).toContain('Qwen3-ASR 1.7B');
+  expect(get('#voice-prefs').textContent).toContain('TinyASR rvq3b');
   expect(get('#voice-prefs').textContent).not.toContain('旧引擎');
   expect((get('#preview') as HTMLButtonElement).disabled).toBe(true);
-  get('[data-pack=voxcpm4]').click();
-  expect(get('#transfer').textContent).toContain('2.30 GB');
+  get('[data-pack=chotu]').click();
+  expect(get('#transfer').textContent).toContain('2 MB');
   expect(call.mock.calls.some(([op])=>op==='sidecar.voice_prepare')).toBe(false);
-  get('[data-pack=voxcpm4]').click();await vi.advanceTimersByTimeAsync(0);
-  expect(get('[data-pack=voxcpm4]').textContent).toBe('取消');
-  get('[data-pack=voxcpm4]').click();await vi.advanceTimersByTimeAsync(0);
+  get('[data-pack=chotu]').click();await vi.advanceTimersByTimeAsync(0);
+  expect(get('[data-pack=chotu]').textContent).toBe('取消');
+  get('[data-pack=chotu]').click();await vi.advanceTimersByTimeAsync(0);
   expect(call.mock.calls.some(([op])=>op==='sidecar.voice_cancel')).toBe(true);
   expect(call.mock.calls.some(([op])=>op==='sidecar.voice_save')).toBe(false);
 });
@@ -732,7 +737,7 @@ it('原生播报不向 Sidecar 重发正文；本地挂断不请求模型', asyn
 });
 it('插话判断默认关闭，只有用户操作才保存授权',async()=>{
   vi.useFakeTimers();
-  const call=vi.fn(async (_op:string,args:string)=>JSON.stringify({config:{tts:'voxcpm4',...JSON.parse(args)},packs:[{id:'voxcpm4',ready:true}]}));
+  const call=vi.fn(async (_op:string,args:string)=>JSON.stringify({config:{tts:'chotu',...JSON.parse(args)},packs:[{id:'chotu',ready:true}]}));
   const get=await mountSettings(call);
   const judge=get('#judge-barge') as HTMLInputElement;
   expect(judge.checked).toBe(false);
@@ -1261,4 +1266,12 @@ it('半双工在分段间隔和尾音保护期间不提前提示等待发言', a
   }
   await push({audio:{mic_online:true,phase:1}});
   expect(get('#phase').textContent).toBe('检测到发言');
+});
+
+it.each([true,false])('轻量单人通话确认后才开麦，预览不调用模型（模型：%s）',async model=>{
+  const {call,push}=await mountCall(false,model,true,[],false,{zoo:true});
+  const dial=call.mock.calls.find(([op])=>op==='sidecar.dial')!;
+  expect(JSON.parse(dial[1])).toMatchObject({zoo:true,confirmed:true,epoch:3,listen_only:!model});
+  await push({partial:'天工，请帮我'});
+  expect(call.mock.calls.some(([op])=>op==='sidecar.chat_send')).toBe(false);
 });

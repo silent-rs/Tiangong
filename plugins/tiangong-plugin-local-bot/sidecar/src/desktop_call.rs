@@ -131,6 +131,7 @@ impl Mirror {
         result["scene"] = scene.view();
         result["owner"] = json!(w.owner);
         result["call_id"] = json!(c.call_id);
+        result["zoo"] = json!(c.zoo);
         result["native_panel"] = json!(true);
         result["identity"] = json!(self.identity);
         result["listen_only"] = json!(c.listen_only.load(Ordering::Acquire));
@@ -405,14 +406,26 @@ async fn serve(weak: std::sync::Weak<Bot>, c: Arc<Control>, mut window: Window, 
             .filter(|s| !s.is_empty())
             .or_else(|| ev["rows"].as_array()?.last()?[1].as_str());
         if let Some(text) = caption {
-            f.caption = text
-                .chars()
-                .rev()
-                .take(100)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            f.caption = if c.zoo && text.chars().count() > 17 {
+                let head: String = text.chars().take(6).collect();
+                let tail: String = text
+                    .chars()
+                    .rev()
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("{head}…{tail}")
+            } else {
+                text.chars()
+                    .rev()
+                    .take(100)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            };
             caption_time = Instant::now();
         }
         if f.mic_muted
@@ -571,9 +584,13 @@ mod tests {
         assert_eq!(selected_input(&f, "select:4:2"), None);
     }
     fn fixture() -> (Arc<Bot>, Arc<Control>) {
+        fixture_for(false)
+    }
+    fn fixture_for(zoo: bool) -> (Arc<Bot>, Arc<Control>) {
         let bot = Arc::new(Bot::default());
         let (tx, events) = tokio::sync::mpsc::channel(16);
         let mut ctrl = Control::new(tx, true);
+        ctrl.zoo = zoo;
         ctrl.scene = bot.scene.clone();
         ctrl.panel.get_or_init(Default::default);
         ctrl.input_online.store(true, Ordering::Release);
@@ -588,6 +605,121 @@ mod tests {
             thread: None,
         });
         (bot, ctrl)
+    }
+    #[tokio::test]
+    #[ignore = "offline speech models, synthetic voice, wiremock, temporary private session"]
+    async fn zoo_core_roundtrip() -> Result<()> {
+        // Real local ASR and synthesizer, isolated Core storage and a loopback-only provider.
+        let _guard = crate::PRIMARY_TEST.lock().await;
+        let dir = tempfile::tempdir()?;
+        let root = PathBuf::from(std::env::var("LOCAL_BOT_TEST_VOICE")?);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"role":"assistant","content":"出门记得带伞。"},"finish_reason":"stop"}]}))).mount(&server).await;
+        let (bot, c) = fixture_for(true);
+        bot.chat
+            .lock()
+            .await
+            .replay_model(dir.path().into(), server.uri())?;
+        let args = json!({"owner":"demo","model":"test","effort":"low","tts":resources::TTS});
+        c.scene.lock().unwrap().begin(&args);
+        let epoch = c.scene.lock().unwrap().epoch;
+        let local = bot
+            .handle(
+                "chat_send",
+                json!({"epoch":epoch,"model":"test","text":"开始会议"}),
+            )
+            .await?;
+        assert!(local["local"].is_string());
+        assert!(!c.scene.lock().unwrap().public());
+        c.panel
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .clear_stale(&c, epoch);
+        c.speaker_online.store(true, Ordering::Release);
+        let (replies, rx) = mpsc::sync_channel(8);
+        bot.voice.lock().await.as_mut().unwrap().replies = replies;
+        let mut pipeline = Pipeline::new(&root, &args)?;
+        let mut wav =
+            hound::WavReader::open(PathBuf::from(std::env::var("ZOO_FIXTURES")?).join("head.wav"))?;
+        let mut x = wav
+            .samples::<i16>()
+            .map(|v| v.unwrap() as f32 / 32768.)
+            .collect::<Vec<_>>();
+        x.extend([0.; 32000]);
+        let mut at = pipeline.origin;
+        for frame in x.as_chunks::<512>().0 {
+            at += Duration::from_millis(32);
+            pipeline.feed(&c, frame, at, 0)?;
+        }
+        let mut inputs = Vec::new();
+        while let Ok(e) = bot.voice.lock().await.as_mut().unwrap().events.try_recv() {
+            if e["kind"] == "input" {
+                inputs.push(e);
+            }
+        }
+        assert_eq!(inputs.len(), 1);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let text = inputs[0]["text"].clone();
+        assert!(text.as_str().unwrap().contains("上海"));
+        let (send, recv) = tokio::sync::watch::channel(Value::Null);
+        let worker = tokio::spawn(converse(Arc::downgrade(&bot), c.clone(), args, recv));
+        send.send_replace(inputs.pop().unwrap());
+        timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if let Ok(view) = bot.handle("chat_poll", json!({"turn":1})).await
+                    && view["busy"] == false
+                    && view["text"] == "出门记得带伞。"
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+        drop(send);
+        worker.await?;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(String::from_utf8_lossy(&requests[0].body).contains("上海"));
+        let mut voice = tts::Voice::load(&root)?;
+        let mut spoken = String::new();
+        for r in rx.try_iter() {
+            spoken.push_str(&r.text);
+            voice.feed(&r.text, &c.stop, |pcm| c.enqueue(r.turn, pcm))?;
+        }
+        assert_eq!(spoken, "出门记得带伞。");
+        let playback: Vec<_> = c.player.lock().unwrap().pcm.drain(..).collect();
+        let count = playback.len();
+        assert!(count > 4800);
+        let echo = audio::replay_zoo_echo(&c, &playback)?;
+        assert!(!echo.is_empty());
+        for (samples, _, revision, _) in &echo {
+            at += Duration::from_millis(32);
+            pipeline.feed(&c, samples, at, *revision)?;
+        }
+        let mut slot = bot.voice.lock().await;
+        while let Ok(ev) = slot.as_mut().unwrap().events.try_recv() {
+            assert_ne!(ev["kind"], "input", "echo must not submit a second turn");
+        }
+        drop(slot);
+        println!("speaker echo: {} frames, no new input", echo.len());
+        bot.handle("stop", json!({"owner":"demo"})).await?;
+        drop(bot);
+        let reopened = Bot::default();
+        reopened.rules_loaded.set(()).unwrap();
+        reopened
+            .chat
+            .lock()
+            .await
+            .replay_model(dir.path().into(), server.uri())?;
+        let history = reopened.desktop("chat_open", json!({})).await?["history"].clone();
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        assert_eq!(history[0]["text"], text);
+        assert_eq!(history[1]["text"], spoken);
+        println!("Core: 1 request, 2 restored messages, {count} samples at 48 kHz");
+        Ok(())
     }
     #[tokio::test]
     #[ignore = "offline speech models, synthetic voice, wiremock, temporary private session"]

@@ -16,111 +16,81 @@ pub fn session(root: &Path, name: &str) -> Result<Session> {
         .commit_from_file(file(root, name)?)?)
 }
 
-use std::sync::{Arc, Mutex, mpsc};
+use crate::resources;
+use std::{io::Read, sync::Arc};
+use tinyasr_core::{AsrDecodeOptions, AsrStream, TinyAsrEngine};
 
-// Qwen3-ASR uses one offline recognizer per call. A bounded, best-effort preview
-// shares that instance with final decoding, never blocking the capture loop.
-pub struct Asr {
-    model: Arc<Mutex<so::OfflineRecognizer>>,
-    previews: mpsc::SyncSender<(u64, Vec<f32>)>,
-    results: mpsc::Receiver<(u64, String)>,
-    generation: u64,
+pub struct Asr(Arc<TinyAsrEngine>);
+self_cell::self_cell! {
+    struct Decoder {
+        owner: Arc<TinyAsrEngine>,
+        #[covariant]
+        dependent: AsrStream,
+    }
 }
 pub struct Utterance {
-    generation: u64,
-    next: usize,
-}
-fn recognize(model: &so::OfflineRecognizer, x: &[f32]) -> String {
-    if x.is_empty() {
-        return String::new();
-    }
-    let stream = model.create_stream();
-    let mut padded = Vec::with_capacity(x.len() + 5600);
-    padded.resize(2400, 0.);
-    padded.extend_from_slice(x);
-    padded.resize(x.len() + 5600, 0.);
-    stream.accept_waveform(16000, &padded);
-    model.decode(&stream);
-    stream
-        .get_result()
-        .map(|r| crate::discussion::normalize_call(r.text.trim()))
-        .unwrap_or_default()
+    decoder: Decoder,
+    consumed: usize,
+    previous: String,
 }
 impl Asr {
     pub fn new(root: &Path) -> Result<Self> {
-        // 留出采集、回声消除与播报的调度余量，避免大核机器仍固定四线程。
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get().saturating_sub(2).clamp(4, 8).min(n.get()));
-        Self::with_threads(root, threads as i32)
-    }
-    pub fn with_threads(root: &Path, threads: i32) -> Result<Self> {
-        ensure!(
-            crate::resources::ready(root, "asr"),
-            "请先准备 Qwen3-ASR 1.7B"
-        );
-        let mut cfg = so::OfflineRecognizerConfig::default();
-        cfg.feat_config.feature_dim = 128;
-        cfg.model_config.num_threads = threads;
-        cfg.model_config.provider = Some("cpu".into());
-        cfg.decoding_method = Some("greedy_search".into());
-        cfg.model_config.qwen3_asr = so::OfflineQwen3ASRModelConfig {
-            conv_frontend: Some(file(root, "qwen3-asr/conv_frontend.onnx")?),
-            encoder: Some(file(root, "qwen3-asr/encoder.int8.onnx")?),
-            decoder: Some(file(root, "qwen3-asr/decoder.int8.onnx")?),
-            tokenizer: Some(
-                root.join("models/qwen3-asr/tokenizer")
-                    .to_str()
-                    .context("分词目录编码无效")?
-                    .into(),
-            ),
-            max_total_len: 1024,
-            max_new_tokens: 320,
-            hotwords: Some("天工".into()),
-            ..Default::default()
-        };
-        let model = Arc::new(Mutex::new(
-            so::OfflineRecognizer::create(&cfg).context("Qwen3-ASR 初始化失败")?,
-        ));
-        let (previews, rx) = mpsc::sync_channel::<(u64, Vec<f32>)>(0);
-        let (tx, results) = mpsc::sync_channel(1);
-        let shared = model.clone();
-        std::thread::Builder::new()
-            .name("local-bot-asr-preview".into())
-            .spawn(move || {
-                while let Ok((id, x)) = rx.recv() {
-                    if let Ok(m) = shared.try_lock() {
-                        let _ = tx.try_send((id, recognize(&m, &x)));
-                    }
-                }
-            })?;
-        Ok(Self {
-            model,
-            previews,
-            results,
-            generation: 0,
-        })
+        ensure!(resources::ready(root, "asr"), "请先准备 TinyASR");
+        let data = resources::read_asset(root, "asr", resources::ASR_FILE)?;
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(data.as_slice())
+            .take(32 * 1024 * 1024)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() == 28_144_463, "TinyASR 解压长度错误");
+        Ok(Self(Arc::new(
+            TinyAsrEngine::from_bytes(&bytes).map_err(anyhow::Error::msg)?,
+        )))
     }
     pub fn stream(&mut self) -> Utterance {
-        self.generation += 1;
         Utterance {
-            generation: self.generation,
-            next: 16000,
+            decoder: Decoder::new(self.0.clone(), |m| {
+                m.create_stream(&AsrDecodeOptions {
+                    streaming_chunk_size: Some(16),
+                    ..Default::default()
+                })
+            }),
+            consumed: 0,
+            previous: String::new(),
         }
     }
     pub fn preview(&self, turn: &mut Utterance, audio: &[f32]) -> Option<String> {
-        // Do not repeatedly decode a long speech or queue obsolete partials.
-        if audio.len() >= turn.next && audio.len() <= 16000 * 8 {
-            turn.next = audio.len() + 19200;
-            let _ = self.previews.try_send((turn.generation, audio.to_vec()));
+        let tail = audio.get(turn.consumed..)?;
+        if tail.is_empty() {
+            return None;
         }
-        self.results
-            .try_recv()
-            .ok()
-            .filter(|(id, _)| *id == turn.generation)
-            .map(|(_, text)| text)
+        turn.consumed = audio.len();
+        let result = turn.decoder.with_dependent_mut(|_, s| s.accept(tail));
+        let text = crate::discussion::normalize_call(result.text.trim());
+        if text == turn.previous || !crate::discussion::has_words(&text) {
+            return None;
+        }
+        turn.previous.clone_from(&text);
+        Some(text)
     }
-    pub fn text(&self, x: &[f32]) -> String {
-        recognize(&self.model.lock().unwrap(), x)
+    pub fn finish(&self, mut turn: Utterance, audio: &[f32]) -> String {
+        // VAD trims trailing silence. Never carry an uncommitted next utterance into a final.
+        if turn.consumed > audio.len() {
+            return self.text(audio);
+        }
+        let result = turn.decoder.with_dependent_mut(|_, s| {
+            if turn.consumed < audio.len() {
+                let _ = s.accept(&audio[turn.consumed..]);
+            }
+            s.finish()
+        });
+        crate::discussion::normalize_call(result.text.trim())
+    }
+    pub fn text(&self, audio: &[f32]) -> String {
+        if audio.is_empty() {
+            return String::new();
+        }
+        let result = self.0.transcribe(audio, &AsrDecodeOptions::default());
+        crate::discussion::normalize_call(result.text.trim())
     }
 }
 // Whisper 80-bin Slaney log-mel, normalized last 8 seconds, left padded.
@@ -349,8 +319,8 @@ impl Listener {
             self.vad.pop();
         }
         if !self.active {
-            if self.buf.len() > 6144 {
-                self.buf.drain(..self.buf.len() - 6144);
+            if self.buf.len() > 16384 {
+                self.buf.drain(..self.buf.len() - 16384);
             }
             return Ok(d);
         }
@@ -371,15 +341,28 @@ impl Listener {
         let gap = self.pos.saturating_sub(self.end.unwrap_or(self.pos));
         let len = self.buf.len().saturating_sub(gap);
         // 保留 Smart Turn 句末确认，避免「不对，重新算一下」被切成两次抢话。
-        let mut done = self.buf.len() >= 480000 || gap >= 17600;
-        if !done && gap >= 11200 && !self.checked {
+        let (probe, limit) = if personal && !playing {
+            (6144, 10240)
+        } else {
+            (11200, 17600)
+        };
+        let mut done = self.buf.len() >= 480000 || gap >= limit;
+        if !done && gap >= probe && !self.checked {
             self.checked = true;
             done = completion(&mut self.turn, &self.buf[..len])? >= 0.9;
         }
         if done {
             d.audio = Some(self.buf[..len].to_vec());
             d.gap = gap / 16;
-            self.clear_segment();
+            // The next weak onset may fall inside the trailing silence window.
+            // Keep only uncommitted samples; reset/mute still discard everything.
+            if personal && !playing && gap > 0 {
+                let tail = self.buf.split_off(len);
+                self.clear_segment();
+                self.buf = tail;
+            } else {
+                self.clear_segment();
+            }
         }
         Ok(d)
     }

@@ -217,7 +217,7 @@ fn native_roundtrip() -> Result<()> {
             true
         },
     )?;
-    println!("VoxCPM2 samples {}", pcm.len());
+    println!("Chotu-TTS samples {}", pcm.len());
     assert!(pcm.len() > 24000 && pcm.iter().any(|s| s.abs() > 0.01));
     Ok(())
 }
@@ -479,7 +479,7 @@ fn native_live_preview_mute_and_discussion() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires local VoxCPM2 4bit model"]
+#[ignore = "requires local Chotu-TTS model"]
 fn native_stream_before_end() -> Result<()> {
     let dir = root();
     let (ctrl, _notices) = control();
@@ -504,7 +504,7 @@ fn native_stream_before_end() -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     };
     println!(
-        "VoxCPM2 before EOF: {first} samples in {:?}",
+        "Chotu-TTS before EOF: {first} samples in {:?}",
         start.elapsed()
     );
     tx.send(Reply {
@@ -601,7 +601,7 @@ fn native_selected_engine() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Qwen3-ASR and a local 16 kHz mono speech fixture"]
+#[ignore = "requires TinyASR and a local 16 kHz mono speech fixture"]
 fn native_fixed_asr_preview_and_final() -> Result<()> {
     let mut asr = speech::Asr::new(&root())?;
     let base = PathBuf::from(
@@ -1112,7 +1112,7 @@ fn speech_pause_preserves_samples_and_never_restores_a_replaced_turn() {
     assert!(!c.player.lock().unwrap().busy());
 }
 #[test]
-#[ignore = "local Qwen ASR and synthetic 16 kHz mono PCM16 clips; no devices"]
+#[ignore = "local TinyASR and synthetic 16 kHz mono PCM16 clips; no devices"]
 fn native_backchannel_replay() -> Result<()> {
     let base = PathBuf::from(std::env::var_os("LOCAL_BOT_BARGE_CLIPS").unwrap());
     let args = json!({"commands":true});
@@ -1491,7 +1491,7 @@ fn native_flush_pipeline() -> Result<()> {
 }
 
 #[test]
-#[ignore = "local VoxCPM2 + ASR; 48k virtual sink, no physical devices"]
+#[ignore = "local Chotu-TTS + ASR; 48k virtual sink, no physical devices"]
 fn native_long_reply_then_followup() -> Result<()> {
     let dir = root();
     let (ctrl, events) = control();
@@ -1599,8 +1599,8 @@ fn native_long_reply_then_followup() -> Result<()> {
 fn native_followup_cost() -> Result<()> {
     let base = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").unwrap());
     let mut expected = Vec::new();
-    for threads in [4, 6, 8] {
-        let asr = speech::Asr::with_threads(&root(), threads)?;
+    for pass in 1..=3 {
+        let asr = speech::Asr::new(&root())?;
         let mut times = Vec::new();
         let mut texts = Vec::new();
         for n in [2, 7, 5, 2, 7] {
@@ -1613,7 +1613,7 @@ fn native_followup_cost() -> Result<()> {
             times.push(t.elapsed().as_millis());
         }
         println!(
-            "threads={threads} ms={times:?} total={} equal={}",
+            "pass={pass} ms={times:?} total={} equal={}",
             times.iter().sum::<u128>(),
             expected.is_empty() || texts == expected
         );
@@ -1987,7 +1987,7 @@ fn native_barge_decision_boundaries() -> Result<()> {
 }
 
 #[test]
-#[ignore = "offline VoxCPM2 and Qwen ASR, no audio devices"]
+#[ignore = "offline Chotu-TTS and TinyASR, no audio devices"]
 fn native_punctuation_roundtrip() -> Result<()> {
     let root = root();
     let mut voice = tts::Voice::load(&root)?;
@@ -2104,7 +2104,7 @@ fn punctuation_in_stream_never_ends_turn_before_final_text() {
 }
 
 #[test]
-#[ignore = "local Qwen ASR, CAM++ and 16 kHz synthetic question, no devices"]
+#[ignore = "local TinyASR, CAM++ and 16 kHz synthetic question, no devices"]
 fn native_workspace_question() -> Result<()> {
     let query = PathBuf::from(std::env::var_os("LOCAL_BOT_QUERY").context("query fixture")?);
     let voices = PathBuf::from(std::env::var_os("LOCAL_BOT_VARIATIONS").context("voices")?);
@@ -2175,5 +2175,76 @@ fn native_workspace_question() -> Result<()> {
     )?;
     check(run(&mut pipe, &audio)?);
     assert!(run(&mut pipe, &other)?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "paced synthetic 16k mono fixtures, no microphone"]
+fn zoo_paced() -> Result<()> {
+    let dir = PathBuf::from(std::env::var("ZOO_FIXTURES")?);
+    for (name, weak) in [("head", false), ("head", true), ("task", false)] {
+        let mut f = hound::WavReader::open(dir.join(format!("{name}.wav")))?;
+        assert_eq!((f.spec().channels, f.spec().sample_rate), (1, 16000));
+        let mut pcm = f
+            .samples::<i16>()
+            .map(|v| v.unwrap() as f32 / 32768.)
+            .collect::<Vec<_>>();
+        let onset = pcm.iter().position(|x| x.abs() > 0.01).context("silent")?;
+        let end = pcm.iter().rposition(|x| x.abs() > 0.01).unwrap();
+        pcm.truncate(end + 1);
+        pcm.drain(..onset);
+        let speech = pcm.len() / 16;
+        let lead = if weak { 1500 } else { 0 };
+        if weak {
+            for x in pcm.iter_mut().take(9600) {
+                *x *= 0.1;
+            }
+            pcm.splice(..0, std::iter::repeat_n(0., lead * 16));
+        }
+        pcm.resize(pcm.len() + 32000, 0.);
+        let (tx, mut events) = tokio::sync::mpsc::channel(32);
+        let mut ctrl = Control::new(tx, true);
+        ctrl.zoo = true;
+        let c = Arc::new(ctrl);
+        c.input_online.store(true, Ordering::Release);
+        let args = json!({"sense":false});
+        c.scene.lock().unwrap().begin(&args);
+        let load = Instant::now();
+        let mut pipe = Pipeline::new(&root(), &args)?;
+        let init = load.elapsed();
+        let start = Instant::now();
+        let mut first = None;
+        let mut updates = 0;
+        let mut rows = vec![];
+        for (i, frame) in pcm.as_chunks::<512>().0.iter().enumerate() {
+            thread::sleep(
+                Duration::from_millis((i as u64 + 1) * 32).saturating_sub(start.elapsed()),
+            );
+            pipe.feed(&c, frame, Instant::now(), 0)?;
+            if let Some(text) = c.partial.lock().unwrap().take()
+                && !text.is_empty()
+            {
+                updates += 1;
+                first.get_or_insert(start.elapsed().as_millis().saturating_sub(lead as u128));
+            }
+            while let Ok(ev) = events.try_recv() {
+                if ev["kind"] == "input" {
+                    rows.push((start.elapsed().as_millis(), ev["text"].clone()));
+                }
+            }
+        }
+        println!(
+            "{name} weak={weak} init={init:?} speech={speech} first={first:?} previews={updates} lag={:?} inputs={rows:?}",
+            rows.first().map(|r| r.0 as i64 - (lead + speech) as i64)
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(updates > 1 && first.is_some_and(|v| v < speech as u128));
+        let text = rows[0].1.as_str().unwrap();
+        assert!(if name == "head" {
+            text.starts_with("天工") && text.contains("上海")
+        } else {
+            text.contains("春游")
+        });
+    }
     Ok(())
 }

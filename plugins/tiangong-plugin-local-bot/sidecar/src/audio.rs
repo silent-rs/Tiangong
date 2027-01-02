@@ -395,7 +395,9 @@ fn monitor_output<S>(
                     ctrl.check_output(last);
                     if !ctrl.speaker_online.swap(true, Ordering::AcqRel) {
                         if !ready {
-                            ctrl.emit(serde_json::json!({"kind":"ready"}));
+                            if !ctrl.zoo {
+                                ctrl.emit(serde_json::json!({"kind":"ready"}));
+                            }
                             ready = true;
                         } else {
                             ctrl.notice("扬声器已恢复，下一轮回复可播报");
@@ -415,7 +417,9 @@ fn monitor_output<S>(
         ctrl.output_level.store(0, Ordering::Release);
         ctrl.aec.store(false, Ordering::Release);
         if !ready {
-            ctrl.emit(serde_json::json!({"kind":"ready"}));
+            if !ctrl.zoo {
+                ctrl.emit(serde_json::json!({"kind":"ready"}));
+            }
             ready = true;
         }
         ctrl.notice("扬声器不可用，已保留转写和文字回复。检查系统输出后点击扬声器重试");
@@ -443,7 +447,9 @@ pub fn run(ctrl: Arc<Control>, output: SyncSender<InputFrame>, has_voice: bool) 
             });
         } else {
             ctrl.aec.store(false, Ordering::Release);
-            ctrl.emit(serde_json::json!({"kind":"ready"}));
+            if !ctrl.zoo {
+                ctrl.emit(serde_json::json!({"kind":"ready"}));
+            }
         }
         monitor_input(
             &ctrl,
@@ -596,7 +602,10 @@ fn capture_session(
             if !ctrl.running() || revision != ctrl.input_revision.load(Ordering::Acquire) {
                 break;
             }
-            ctrl.input_online.store(true, Ordering::Release);
+            let first_online = !ctrl.input_online.swap(true, Ordering::AcqRel);
+            if first_online && ctrl.zoo {
+                ctrl.emit(serde_json::json!({"kind":"ready"}));
+            }
             first = false;
         }
         let at = Instant::now() - Duration::from_millis(m.delay.max(10) as u64);
@@ -721,6 +730,38 @@ pub fn preview(root: &std::path::Path, stop: Arc<AtomicBool>) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn replay_zoo_echo(ctrl: &Control, playback: &[f32]) -> Result<Vec<InputFrame>> {
+    let (far, reference) = mpsc::sync_channel(4);
+    let (tx, mic) = mpsc::sync_channel(4);
+    let (output, rx) = mpsc::sync_channel(playback.len() / 1536 + 64);
+    let mut start = 0;
+    capture_session(ctrl, &reference, &output, &mic, 0, || {
+        if start >= playback.len() + 48000 {
+            return true;
+        }
+        let sample = |i| playback.get(i).copied().unwrap_or_default();
+        let render = std::array::from_fn(|j| sample(start + j));
+        let captured = std::array::from_fn(|j| {
+            let t = (start + j).wrapping_sub(183 * 48);
+            (sample(t) * 0.65 + sample(t.wrapping_sub(891)) * 0.19).clamp(-0.15, 0.15)
+        });
+        far.try_send(Packet {
+            pcm: render,
+            delay: 20,
+        })
+        .unwrap();
+        tx.try_send(Packet {
+            pcm: captured,
+            delay: 10,
+        })
+        .unwrap();
+        start += 480;
+        false
+    })?;
+    Ok(rx.try_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

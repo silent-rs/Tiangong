@@ -1007,14 +1007,14 @@ mod speech_tests {
         for config in [
             json!({"tts":"off"}),
             json!({"tts":"external"}),
-            json!({"tts":"voxcpm4","listen_only":true}),
-            json!({"tts":"voxcpm4","discussion":true}),
+            json!({"tts":"chotu","listen_only":true}),
+            json!({"tts":"chotu","discussion":true}),
         ] {
             scene.begin(&config);
             assert!(!scene.allow_attachment_speech(scene.epoch));
             scene.end();
         }
-        scene.begin(&json!({"tts":"voxcpm4"}));
+        scene.begin(&json!({"tts":"chotu"}));
         let epoch = scene.epoch;
         assert!(scene.allow_attachment_speech(epoch));
         scene.uncertain(1);
@@ -1023,7 +1023,7 @@ mod speech_tests {
         assert!(scene.allow_attachment_speech(scene.epoch));
         scene.end();
         assert!(!scene.allow_attachment_speech(scene.epoch));
-        scene.begin(&json!({"tts":"voxcpm4"}));
+        scene.begin(&json!({"tts":"chotu"}));
         assert!(!scene.allow_attachment_speech(epoch));
         assert!(scene.allow_attachment_speech(scene.epoch));
     }
@@ -1093,7 +1093,7 @@ mod speech_tests {
     }
     #[test]
     fn attachment_and_manager_final_only_then_ordinary_speech() {
-        let (mut chat, w, rx) = call("voxcpm4", 8);
+        let (mut chat, w, rx) = call("chotu", 8);
         let attach = || Narrator::attach(&w, &json!({"voice_owner":"call"}));
         chat.turn_epoch = Some(chat.scene.lock().unwrap().epoch);
         chat.final_only = true;

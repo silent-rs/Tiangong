@@ -1,27 +1,7 @@
-//! Only the in-process 4-bit VoxCPM2 synthesizer is supported.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+//! Local Chotu streaming synthesis. Audio is emitted at the 48 kHz mixer rate.
 mod native;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use native::Voice;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub struct Voice;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-impl Voice {
-    pub fn load(_: &std::path::Path) -> anyhow::Result<Self> {
-        anyhow::bail!("当前平台不支持 VoxCPM2 4bit")
-    }
-    pub fn feed(
-        &mut self,
-        _: &str,
-        _: &std::sync::atomic::AtomicBool,
-        _: impl FnMut(&[f32]) -> bool,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("当前平台不支持 VoxCPM2 4bit")
-    }
-}
 
-// 多句合成有时只读出开头，流式接口仍返回成功。每句独立合成，继续使用同一播放轮次。
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn sentences(mut text: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         while !text.is_empty() {
